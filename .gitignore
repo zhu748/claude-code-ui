@@ -1,0 +1,27 @@
+development-docs
+# No trailing slash: a node_modules symlink (a worktree linking the main checkout's) is ignored too.
+node_modules
+dist/
+.playwright-cli/
+__pycache__/
+
+# Third-party skills used locally, not redistributed
+.claude/skills/banner-design/
+.claude/skills/brand/
+.claude/skills/design/
+.claude/skills/design-system/
+.claude/skills/slides/
+.claude/skills/ui-styling/
+.claude/skills/ui-ux-pro-max/
+*.tsbuildinfo
+.gitconfig
+
+# VitePress docs site (docs/site): build output is dist/ (ignored above), plus its cache
+docs/site/.vitepress/cache/
+.claude/memory.db*
+.claude/settings.local.json
+.claude/scout-report.json
+CLAUDE.local.md
+.vitest/
+.worktrees/
+.env

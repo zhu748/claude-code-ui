@@ -1,0 +1,30 @@
+Feature: Merge and Rebase from the branch menu, and the conflict banner of the Changes tab (GH-560)
+
+  Scenario: A merge that conflicts shows the banner instead of the commit box on a desktop and a phone, then Continue finishes it after the file is resolved
+    Given the viewport is 1440x900
+    And the scratch project is a git repository with an origin inside the allowed roots
+    And the scratch project has the branch "feature" that conflicts with main on "a.txt"
+    And a Haiku session with one finished reply
+    When I open the Graph tab of the side panel
+    And I choose "All branches" in the Graph branch filter
+    And I open the branch menu on the chip "refs/heads/feature"
+    And I pick the branch menu item "merge" and confirm its dialog
+    And I open the Changes tab of the side panel
+    And I choose the "Uncommitted" diff mode
+    Then the conflict banner says "Merge in progress" and lists "a.txt"
+    And the commit box is not shown
+    And the project has a merge in progress
+    And I capture "merge-banner"
+    Given the viewport is 390x844
+    When I open the Changes tab of the side panel
+    Then the conflict banner and its buttons are inside the viewport
+    And the page has no horizontal scroll
+    And I capture "merge-banner-phone"
+    Given the viewport is 1440x900
+    When I open the Changes tab of the side panel
+    When I resolve "a.txt" on disk
+    And I click "Continue" in the conflict banner
+    Then the Changes result line says "Continued the merge"
+    And the conflict banner is not shown
+    And the last commit of the project is a merge of "feature"
+    And I capture "merge-continued"

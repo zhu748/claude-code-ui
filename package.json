@@ -1,0 +1,34 @@
+{
+  "name": "claude-ui",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @claude-ui/web",
+    "prestart": "npm run build -w claude-code-ui",
+    "start": "tsx packages/daemon/src/main.ts",
+    "dev": "npm run dev -w @claude-ui/daemon & npm run dev -w @claude-ui/web",
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc -p docs/site",
+    "e2e": "npm run e2e -w @claude-ui/e2e --",
+    "e2e:steps": "npm run steps -w @claude-ui/e2e",
+    "e2e:stop": "npm run stop -w @claude-ui/e2e --",
+    "test": "vitest run",
+    "docs:shots": "tsx docs/site/shots/capture.ts",
+    "docs:shortcuts": "tsx docs/site/scripts/gen-shortcuts.ts",
+    "docs:dev": "npm run docs:shortcuts && vitepress dev docs/site",
+    "docs:build": "npm run docs:shortcuts && vitepress build docs/site",
+    "docs:preview": "vitepress preview docs/site"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.3",
+    "fake-indexeddb": "^6.2.8",
+    "jsdom": "^30.1.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitepress": "^1.6.4",
+    "vitepress-plugin-llms": "^1.14.0",
+    "vitest": "^5.0.3"
+  }
+}

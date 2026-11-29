@@ -1,0 +1,284 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { alwaysOf, modeBlock, modeOf, splitLabels } from "../src/opencode-engine.ts";
+import { mapTool, OpenCodeMapper, openCodeParts, type OpenCodeMessage } from "../src/opencode-parts.ts";
+import { olderThan, parseVersion } from "../src/opencode-server.ts";
+
+const history = JSON.parse(readFileSync(new URL("./fixtures/opencode/history.json", import.meta.url), "utf8")) as OpenCodeMessage[];
+
+describe("openCodeParts", () => {
+  it("maps a user message to one user_text with the message id, text, reasoning and tool parts with Claude card names; skips the other part types", () => {
+    expect(openCodeParts(history)).toEqual([
+      { type: "user_text", id: "msg_u1", text: "list the files", images: [] },
+      { type: "thinking", id: "prt_a1", text: "I should run ls", streaming: false },
+      { type: "tool_call", id: "call_1", toolUseId: "call_1", tool: "Bash", input: { command: "ls" }, status: "done", startedAt: 1, endedAt: 2 },
+      { type: "tool_result", id: "call_1:result", toolUseId: "call_1", output: "a.txt\nb.txt", isError: false },
+      { type: "tool_call", id: "call_2", toolUseId: "call_2", tool: "Read", input: { file_path: "/nope" }, status: "error", startedAt: 1, endedAt: 2 },
+      { type: "tool_result", id: "call_2:result", toolUseId: "call_2", output: "file not found", isError: true },
+      { type: "tool_call", id: "call_3", toolUseId: "call_3", tool: "Bash", input: { command: "sleep 9" }, status: "running", startedAt: 1 },
+      { type: "assistant_text", id: "prt_a6", text: "There are two files.", streaming: false },
+    ]);
+  });
+});
+
+describe("openCodeParts: a failed assistant message (GH-683)", () => {
+  const assistant = (id: string, error?: { name: string; data?: object }): OpenCodeMessage => ({
+    info: { id, role: "assistant", parentID: "msg_u", providerID: "stub", modelID: "m1", time: { completed: 2 }, ...(error && { error }) },
+    parts: [{ id: `prt_${id}`, type: "text", text: "partial", messageID: id }],
+  });
+  const user: OpenCodeMessage = { info: { id: "msg_u", role: "user" }, parts: [{ id: "prt_u", type: "text", text: "hi", messageID: "msg_u" }] };
+
+  it("a stored assistant message with an API error shows its error notice after its parts; an aborted one shows none", () => {
+    const failed = openCodeParts([user, assistant("msg_a", { name: "APIError", data: { message: "Rate limit reached for m1", statusCode: 429 } })]);
+    expect(failed.map((p) => p.type)).toEqual(["user_text", "assistant_text", "notice"]);
+    expect(failed[2]).toMatchObject({ type: "notice", id: "error:msg_a", level: "warning", text: "Rate limit reached for m1 (HTTP 429)" });
+    expect(openCodeParts([user, assistant("msg_b", { name: "MessageAbortedError", data: { message: "Aborted" } })]).map((p) => p.type)).toEqual(["user_text", "assistant_text"]);
+    expect(openCodeParts([user, assistant("msg_c")]).map((p) => p.type)).toEqual(["user_text", "assistant_text"]);
+  });
+});
+
+describe("mapTool", () => {
+  it("renames the tools and their inputs to the Claude cards; other tools stay as sent", () => {
+    expect(mapTool("edit", { filePath: "/a", oldString: "x", newString: "y", replaceAll: true })).toEqual({ tool: "Edit", input: { file_path: "/a", old_string: "x", new_string: "y", replace_all: true } });
+    expect(mapTool("grep", { pattern: "p", include: "*.ts" })).toEqual({ tool: "Grep", input: { pattern: "p", glob: "*.ts" } });
+    expect(mapTool("question", { questions: [{ question: "q", multiple: true }, { question: "r" }] }).input).toEqual({ questions: [{ question: "q", multiSelect: true }, { question: "r", multiSelect: false }] });
+    expect(mapTool("apply_patch", { patchText: "x" })).toEqual({ tool: "apply_patch", input: { patchText: "x" } });
+  });
+});
+
+describe("OpenCodeMapper (live)", () => {
+  const tool = (state: object, extra = {}) => ({ id: "prt_t", messageID: "msg_a", sessionID: "ses_1", type: "tool", tool: "bash", callID: "call_x", state, ...extra }) as never;
+  const ready = () => {
+    const m = new OpenCodeMapper();
+    m.message({ id: "msg_a", role: "assistant" });
+    return m;
+  };
+
+  it("a text part streams: deltas extend it, its end time finishes it", () => {
+    const m = ready();
+    expect(m.part({ id: "prt_x", messageID: "msg_a", type: "text", text: "", time: { start: 1 } })).toEqual([{ type: "assistant_text", id: "prt_x", text: "", streaming: true }]);
+    expect(m.delta("prt_x", "Hel")).toEqual([{ type: "assistant_text", id: "prt_x", text: "Hel", streaming: true }]);
+    expect(m.part({ id: "prt_x", messageID: "msg_a", type: "text", text: "Hello", time: { start: 1, end: 2 } })).toEqual([{ type: "assistant_text", id: "prt_x", text: "Hello", streaming: false }]);
+    expect(m.delta("prt_unknown", "x")).toEqual([]);
+  });
+
+  it("a denied call stays denied when its error update comes", () => {
+    const m = ready();
+    m.part(tool({ status: "running", input: { command: "pwd" } }));
+    expect(m.deny("call_x")).toMatchObject({ tool: "Bash", status: "denied" });
+    expect(m.part(tool({ status: "error", input: { command: "pwd" }, error: "rejected" }))).toEqual([
+      expect.objectContaining({ type: "tool_call", status: "denied" }),
+      { type: "tool_result", id: "call_x:result", toolUseId: "call_x", output: "rejected", isError: true },
+    ]);
+  });
+
+  it("a stored tool error with OpenCode's rejection text is denied, also in a restored history; another error stays an error", () => {
+    const rejected = tool({ status: "error", input: { command: "rm x" }, error: "The user rejected permission to use this specific tool call." });
+    expect(ready().part(rejected)[0]).toMatchObject({ type: "tool_call", status: "denied" });
+    expect(ready().part(tool({ status: "error", input: { command: "rm x" }, error: "command not found" }))[0]).toMatchObject({ type: "tool_call", status: "error" });
+  });
+
+  it("a task call is a subagent part; the parts of its child session carry its call id; todo status cancelled counts as completed", () => {
+    const m = ready();
+    const [sub] = m.part(tool({ status: "running", input: { description: "dig" }, metadata: { sessionId: "ses_kid" }, time: { start: 7 } }, { tool: "task", callID: "call_task" }));
+    expect(sub).toEqual({ type: "subagent", id: "call_task", toolUseId: "call_task", description: "dig", status: "running", startedAt: 7 });
+    m.message({ id: "msg_k", role: "assistant" });
+    expect(m.part({ id: "prt_k", messageID: "msg_k", sessionID: "ses_kid", type: "text", text: "hi", time: { start: 1, end: 2 } })).toEqual([{ type: "assistant_text", id: "prt_k", text: "hi", streaming: false, parentId: "call_task" }]);
+    expect(m.todos("ses_1", [{ content: "a", status: "cancelled" }, { content: "b", status: "in_progress" }])).toEqual({ type: "todo_update", id: "ses_1:todos", items: [{ content: "a", status: "completed" }, { content: "b", status: "in_progress" }] });
+  });
+
+  describe("a background task call (GH-1014)", () => {
+    const call = (extra: Record<string, unknown> = {}) => tool({ status: "completed", input: { description: "dig" }, output: '<task id="ses_kid" state="running">', metadata: { sessionId: "ses_kid", background: true }, time: { start: 7, end: 8 }, ...extra }, { tool: "task", callID: "call_bg" });
+    const card = (status: string, endedAt?: number) => ({ type: "subagent", id: "call_bg", toolUseId: "call_bg", description: "dig", status, startedAt: 7, ...(endedAt && { endedAt }) });
+
+    it("the call returns at once but the card runs until the child ends; the end shows how, the first end stays", () => {
+      const m = ready();
+      expect(m.part(call())).toEqual([card("running")]);
+      expect(m.backgroundRunning()).toBe(true);
+      expect(m.childEnded("ses_kid", "done", 50)).toEqual([card("done", 50)]);
+      expect(m.backgroundRunning()).toBe(false);
+      expect(m.childEnded("ses_kid", "error", 60)).toEqual([]);
+      // A later update of the call keeps the end.
+      expect(m.part(call())).toEqual([card("done", 50)]);
+    });
+
+    it("an end that came before the call's update is applied when the call arrives", () => {
+      const early = ready();
+      expect(early.childEnded("ses_kid", "stopped", 40)).toEqual([]);
+      expect(early.part(call())).toEqual([card("stopped", 40)]);
+    });
+
+    it("a restored history ends the card from the child's last assistant message: completed = done, aborted = stopped, error = error, unfinished = running", () => {
+      const parent: OpenCodeMessage = { info: { id: "msg_p", role: "assistant" }, parts: [{ id: "prt_bg", type: "tool", messageID: "msg_p", callID: "call_bg", tool: "task", state: { status: "completed", input: { description: "dig" }, metadata: { sessionId: "ses_kid", background: true }, time: { start: 7, end: 8 } } }] };
+      const kid = (info: Partial<OpenCodeMessage["info"]>): Record<string, OpenCodeMessage[]> => ({ ses_kid: [{ info: { id: "msg_k", role: "assistant", ...info }, parts: [] }] });
+      const last = (children: Record<string, OpenCodeMessage[]>) => openCodeParts([parent], children).filter((p) => p.type === "subagent").at(-1);
+      expect(last(kid({ time: { completed: 55 } }))).toEqual(card("done", 55));
+      expect(last(kid({ time: { completed: 55 }, error: { name: "MessageAbortedError" } }))).toEqual(card("stopped", 55));
+      expect(last(kid({ time: { completed: 55 }, error: { name: "APIError" } }))).toEqual(card("error", 55));
+      expect(last(kid({ time: {} }))).toEqual(card("running"));
+      expect(last(kid({ time: { completed: 55 }, finish: "tool-calls" }))).toEqual(card("running"));
+      expect(last(kid({ time: { completed: 55 }, finish: "tool-calls", error: { name: "MessageAbortedError" } }))).toEqual(card("stopped", 55));
+    });
+  });
+
+  it("the echo of an own user message adds nothing; a user message of OpenCode's own UI is one user_text with its text and images; synthetic parts are left out", () => {
+    const m = new OpenCodeMapper();
+    m.own.add("msg_own");
+    m.message({ id: "msg_own", role: "user" });
+    expect(m.part({ id: "prt_1", messageID: "msg_own", type: "text", text: "mine" })).toEqual([]);
+    // A part may come before its message.updated: it waits.
+    expect(m.part({ id: "prt_2", messageID: "msg_tui", type: "text", text: "from tui" })).toEqual([]);
+    expect(m.message({ id: "msg_tui", role: "user" })).toEqual([{ type: "user_text", id: "msg_tui", text: "from tui", images: [] }]);
+    expect(m.part({ id: "prt_3", messageID: "msg_tui", type: "file", mime: "image/png", url: "data:image/png;base64,AA" })).toEqual([{ type: "user_text", id: "msg_tui", text: "from tui", images: ["data:image/png;base64,AA"] }]);
+    expect(m.part({ id: "prt_4", messageID: "msg_tui", type: "text", text: "hidden", synthetic: true })).toEqual([{ type: "user_text", id: "msg_tui", text: "from tui", images: ["data:image/png;base64,AA"] }]);
+  });
+
+  it("a compaction marker of a user message is a compaction part (manual or auto), also when it comes before its message", () => {
+    const m = new OpenCodeMapper();
+    m.message({ id: "msg_c1", role: "user" });
+    expect(m.part({ id: "prt_c1", messageID: "msg_c1", type: "compaction", auto: false })).toEqual([{ type: "compaction", id: "prt_c1", trigger: "manual" }]);
+    expect(m.part({ id: "prt_c2", messageID: "msg_c2", type: "compaction", auto: true })).toEqual([]);
+    expect(m.message({ id: "msg_c2", role: "user" })).toEqual([{ type: "compaction", id: "prt_c2", trigger: "auto" }]);
+  });
+
+  it("step-finish tokens and cost are summed per turn", () => {
+    const m = ready();
+    m.part({ id: "prt_s1", messageID: "msg_a", type: "step-finish", tokens: { input: 10, output: 2, reasoning: 1, cache: { read: 5, write: 3 } }, cost: 0.5 });
+    m.part({ id: "prt_s2", messageID: "msg_a", type: "step-finish", tokens: { input: 1, output: 1, cache: { read: 0, write: 0 } }, cost: 0.25 });
+    m.part({ id: "prt_s2", messageID: "msg_a", type: "step-finish", tokens: { input: 1, output: 1, cache: { read: 0, write: 0 } }, cost: 0.25 });
+    expect(m.turn()).toEqual({ usage: { inputTokens: 11, outputTokens: 4, cacheReadTokens: 5, cacheCreationTokens: 3 }, cost: 0.75 });
+    m.resetTurn();
+    expect(m.turn().cost).toBe(0);
+    // Stored history is not part of the running turn.
+    m.part({ id: "prt_old", messageID: "msg_a", type: "step-finish", tokens: { input: 99 }, cost: 9 }, false);
+    expect(m.turn().cost).toBe(0);
+  });
+});
+
+describe("permission blocks", () => {
+  const rule = (permission: string, pattern: string, action = "allow") => ({ permission, pattern, action }) as never;
+  it("denials come again after the always rules, behind a denials marker; alwaysOf stops at it (GH-705)", () => {
+    const deny = rule("edit", "*", "deny");
+    const block = modeBlock("config", [rule("edit", "*")], [deny], { readOnly: true });
+    expect(block.slice(-5)).toEqual([rule("claude-ui", "always"), rule("edit", "*"), rule("claude-ui", "denials"), deny, deny]);
+    // A block without always rules has nothing to repeat.
+    expect(modeBlock("config", [], [deny]).at(-1)).toEqual(rule("claude-ui", "always"));
+    // A persisted always rule is written as a fresh always section, followed by the denials again.
+    const rules = [...block, rule("claude-ui", "always"), rule("edit", "*"), rule("bash", "ls *"), rule("claude-ui", "denials"), deny];
+    expect(alwaysOf(block)).toEqual([rule("edit", "*")]);
+    expect(alwaysOf(rules)).toEqual([rule("edit", "*"), rule("bash", "ls *")]);
+    expect(rules.filter((r: { permission: string }) => r.permission === "edit").at(-1)).toEqual(deny);
+  });
+
+  it("a block carries its mode and always marker; alwaysOf and modeOf read the last ones back", () => {
+    const block = modeBlock("acceptEdits", [rule("bash", "ls *")], []);
+    expect(block[0]).toEqual(rule("claude-ui", "mode:acceptEdits"));
+    expect(block).toContainEqual(rule("edit", "*"));
+    const rules = [rule("bash", "old *"), ...block, ...modeBlock("default", [rule("bash", "ls *"), rule("bash", "cat *")], [])];
+    expect(modeOf(rules)).toBe("default");
+    expect(alwaysOf(rules)).toEqual([rule("bash", "ls *"), rule("bash", "cat *")]);
+    expect(modeOf([rule("bash", "x")])).toBeUndefined();
+    // bypass also allows outside-folder access and repeated calls; other modes do not.
+    expect(modeBlock("bypassPermissions", [], [])).toEqual(expect.arrayContaining([rule("external_directory", "*"), rule("doom_loop", "*")]));
+    expect(modeBlock("default", [], []).filter((r) => ["external_directory", "doom_loop"].includes(r.permission))).toEqual([]);
+    expect(alwaysOf([rule("bash", "x")])).toEqual([]);
+    // readOnly: the edit deny comes after the mode's edit rule and before the always marker.
+    const ro = modeBlock("bypassPermissions", [], [], { readOnly: true });
+    expect(ro.slice(-2)).toEqual([rule("edit", "*", "deny"), rule("claude-ui", "always")]);
+  });
+
+  it("config: a new-session block has no tool rules; a later one re-applies the agent's rules after every earlier block", () => {
+    expect(modeBlock("config", [], [], { agent: "build" }).map((r) => `${r.permission}:${r.pattern}`)).toEqual(["claude-ui:mode:config", "claude-ui:agent:build", "claude-ui-*:*", "orchestration-*:*", "claude-ui:always"]);
+    const last = (rules: { permission: string; pattern: string; action: string }[], perm: string, pat: string) => [...rules].reverse().find((r) => (r.permission === "*" || r.permission === perm) && (r.pattern === "*" || r.pattern === pat))?.action ?? "ask";
+    const A = [rule("*", "*"), rule("external_directory", "*", "ask")];
+    const after = (earlier: ReturnType<typeof modeBlock>, cfg = A) => [...cfg, ...earlier, ...modeBlock("config", [], [], { agent: "build", config: cfg })];
+    for (const earlier of [modeBlock("default", [], []), modeBlock("bypassPermissions", [], [])]) {
+      const rules = after(earlier);
+      expect(["bash", "edit"].map((p) => last(rules, p, "x"))).toEqual(["allow", "allow"]);
+      expect(last(rules, "external_directory", "/x")).toBe("ask");
+    }
+    expect(last(after(modeBlock("default", [], []), [rule("*", "*"), rule("bash", "*", "ask")]), "bash", "ls")).toBe("ask");
+    const denied = [rule("*", "*"), rule("edit", "*", "deny")];
+    expect(last([...denied, ...modeBlock("config", [], denied.slice(1), { config: denied })], "edit", "x")).toBe("deny");
+    expect(modeBlock("config", [], [], { mcp: "orchestration-abcdefghij" })).toContainEqual(rule("orchestration-abcdefghij_worker_start", "*", "ask"));
+  });
+
+  it("orchestration rules: every block hides all orchestration servers; an attached one allows its own tools and asks for worker_start except in bypass", () => {
+    expect(modeBlock("default", [], [])).toContainEqual(rule("orchestration-*", "*", "deny"));
+    expect(modeBlock("default", [], [], { mcp: "orchestration-abcdefghij" }).slice(-4, -1)).toEqual([rule("orchestration-*", "*", "deny"), rule("orchestration-abcdefghij_*", "*"), rule("orchestration-abcdefghij_worker_start", "*", "ask")]);
+    expect(modeBlock("bypassPermissions", [], [], { mcp: "orchestration-abcdefghij" }).slice(-3, -1)).toEqual([rule("orchestration-*", "*", "deny"), rule("orchestration-abcdefghij_*", "*")]);
+    expect(mapTool("orchestration-abcdefghij_worker_list", { tree: true })).toEqual({ tool: "mcp__orchestration__worker_list", input: { tree: true } });
+  });
+
+  it("claude-ui rules: every block hides all claude-ui servers; an attached one gets its own rules before the orchestration ones", () => {
+    expect(modeBlock("default", [], [])).toContainEqual(rule("claude-ui-*", "*", "deny"));
+    const own = [rule("claude-ui-abcdefghij_terminal_list", "*"), rule("claude-ui-abcdefghij_terminal_run", "*", "ask")];
+    const block = modeBlock("default", [], [], { daemon: own });
+    const at = block.findIndex((r) => r.permission === "claude-ui-*");
+    expect(block.slice(at, at + 4)).toEqual([rule("claude-ui-*", "*", "deny"), ...own, rule("orchestration-*", "*", "deny")]);
+    expect(mapTool("claude-ui-abcdefghij_terminal_run", { command: "ls" })).toEqual({ tool: "mcp__claude-ui__terminal_run", input: { command: "ls" } });
+  });
+});
+
+describe("version compare", () => {
+  it("reads x.y.z from any text and compares numbers, not strings", () => {
+    expect(parseVersion("opencode 1.18.34\n")).toEqual([1, 18, 34]);
+    expect(parseVersion("opencode v2.3.0\n")).toEqual([2, 3, 0]);
+    expect(parseVersion("dev")).toBeUndefined();
+    expect(olderThan([1, 9, 0], [1, 18, 0])).toBe(true);
+    expect(olderThan([1, 18, 0], [1, 18, 0])).toBe(false);
+    expect(olderThan([2, 0, 0], [1, 18, 0])).toBe(false);
+  });
+});
+
+describe("splitLabels", () => {
+  it("cuts a multi-select answer at the option labels, keeps a label with a comma whole and the rest as one text", () => {
+    expect(splitLabels("Red, Blue", ["Red", "Blue"])).toEqual(["Red", "Blue"]);
+    expect(splitLabels("Yes, always, Blue", ["Yes", "Yes, always", "Blue"])).toEqual(["Yes, always", "Blue"]);
+    expect(splitLabels("Red, my own idea", ["Red", "Blue"])).toEqual(["Red", "my own idea"]);
+    expect(splitLabels("", ["Red"])).toEqual([]);
+  });
+});
+
+describe("openCodeParts: a Fork run (docs/spec.md \"Fork runs\")", () => {
+  const user = (id: string, text: string): OpenCodeMessage => ({ info: { id, role: "user" }, parts: [{ id: `prt_${id}`, type: "text", text, messageID: id }] });
+  const reply = (id: string, text: string): OpenCodeMessage => ({ info: { id, role: "assistant", time: { completed: 2 } }, parts: [{ id: `prt_${id}`, type: "text", text, messageID: id, time: { start: 1, end: 2 } }] });
+  const forkCall: OpenCodeMessage = {
+    info: { id: "msg_a2", role: "assistant" },
+    parts: [{ id: "prt_c", type: "tool", messageID: "msg_a2", callID: "call_fork", tool: "claude-ui-abcdefghij_fork", state: { status: "completed", input: { description: "map it", prompt: "go" }, output: "{}", time: { start: 5, end: 9 } } }],
+  };
+  const parent = [user("msg_u1", "hello"), reply("msg_a1", "hi"), user("msg_u2", "dig in"), forkCall];
+
+  it("the fork call is a subagent part with agentType fork", () => {
+    expect(openCodeParts(parent).find((p) => p.type === "subagent")).toEqual({ type: "subagent", id: "call_fork", toolUseId: "call_fork", description: "map it", status: "done", startedAt: 5, endedAt: 9, agentType: "fork" });
+  });
+
+  it("its fork session shows only the steps after the copied history (prefix), under the call; the fork prompt is no step", () => {
+    // the fork copied 3 messages (msg_u1, msg_a1, msg_u2), then ran its prompt
+    const fork = [user("msg_f1", "history copy"), reply("msg_f2", "history copy reply"), user("msg_f3", "copy"), user("msg_f4", "You are a fork: go"), reply("msg_f5", "the answer")];
+    const parts = openCodeParts(parent, {}, undefined, [{ forkId: "ses_fork", callId: "call_fork", prefix: 3, messages: fork }]);
+    expect(parts.filter((p) => p.parentId === "call_fork")).toEqual([{ type: "assistant_text", id: "prt_msg_f5", text: "the answer", streaming: false, parentId: "call_fork" }]);
+    expect(parts.some((p) => p.type === "user_text" && p.text.includes("fork"))).toBe(false);
+    expect(parts.filter((p) => p.type === "assistant_text").map((p) => (p as { text: string }).text)).toEqual(["hi", "the answer"]);
+  });
+
+  it("a linked inline task's session shows its assistant steps under the inline_task call (its prompt is no step)", () => {
+    const call: OpenCodeMessage = { info: { id: "msg_a3", role: "assistant" }, parts: [{ id: "prt_i", type: "tool", messageID: "msg_a3", callID: "call_inline", tool: "claude-ui-abcdefghij_inline_task", state: { status: "completed", input: { prompt: "find foo" }, output: "{}", time: { start: 5, end: 9 } } }] };
+    const inline = [user("msg_i1", "find foo"), reply("msg_i2", "foo is in a.txt")];
+    const parts = openCodeParts([...parent, call], {}, undefined, [], [{ inlineId: "ses_inline", callId: "call_inline", messages: inline }]);
+    expect(parts.filter((p) => p.parentId === "call_inline")).toEqual([{ type: "assistant_text", id: "prt_msg_i2", text: "foo is in a.txt", streaming: false, parentId: "call_inline" }]);
+    expect(parts.some((p) => p.type === "user_text" && p.text === "find foo")).toBe(false);
+  });
+});
+
+
+describe("runningCall: the fallback to the only running call", () => {
+  const m = new OpenCodeMapper();
+  m.part({ id: "prt_i", type: "tool", messageID: "msg_a", callID: "call_i", tool: "claude-ui-abcdefghij_inline_task", state: { status: "running", input: { prompt: "other" } } });
+  it("takes the only running call of another input when no other run waits; with one waiting it takes an equal-input call only", () => {
+    const tool = "mcp__claude-ui__inline_task";
+    expect(m.runningCall(tool, { prompt: "mine" }, new Set())).toBe("call_i");
+    expect(m.runningCall(tool, { prompt: "mine" }, new Set(), false)).toBeUndefined();
+    expect(m.runningCall(tool, { prompt: "other" }, new Set(), false)).toBe("call_i");
+  });
+});
