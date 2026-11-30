@@ -378,9 +378,33 @@ describe("OpenCode 2 sessions", { timeout: TEST_MS }, () => {
   it("models.list gives the default and the connected models with their effort levels", async () => {
     const d = await boot();
     const models = (await d.ok({ type: "models.list", cwd: d.project, engine: "opencode" })).models;
-    expect(models[0]).toMatchObject({ value: "default", displayName: "Default (fake Fake M)", supportedEffortLevels: ["low", "high"] });
+    expect(models[0]).toMatchObject({ value: "default", displayName: "Default (fake Fake M)", contextWindow: 1000, supportedEffortLevels: ["low", "high"] });
     expect(models.slice(1)).toMatchObject([{ value: "fake/m", displayName: "Fake M", group: "fake", supportedEffortLevels: ["low", "high"] }, { value: "fake/n", displayName: "Fake N", group: "fake" }]);
     expect(models[2].supportsEffort).toBeUndefined();
+  });
+
+  it("shows only the active OpenCode endpoint models and restores the native list when deselected", async () => {
+    const d = await boot();
+    const list = async () => (await d.ok({ type: "models.list", cwd: d.project, engine: "opencode" })).models;
+    expect((await list()).map((m: { value: string }) => m.value)).toEqual(["default", "fake/m", "fake/n"]);
+    const saved = await d.ok({ type: "cli.configure", engine: "opencode", change: { action: "save", profile: {
+      name: "Gateway", endpoint: "https://gateway.example.com:8443/v1", auth: "bearer", format: "openai",
+      defaultModel: "gateway/large", models: [{ id: "gateway/large", name: "Gateway Large", context: 420_123, output: 8192 }, { id: "small" }],
+    } } });
+    const id = saved.engines.opencode.profiles[0].id;
+    await d.ok({ type: "cli.configure", engine: "opencode", change: { action: "select", id } });
+    expect(await list()).toMatchObject([
+      { value: "default", profileDefault: true },
+      { value: `claude-ui-${id}/gateway/large`, displayName: "Gateway Large", group: "Gateway", profileDefault: true, contextWindow: 420_123 },
+      { value: `claude-ui-${id}/small`, displayName: "small" },
+    ]);
+    expect(await d.request({ type: "session.create", cwd: d.project, engine: "opencode", model: "fake/m" })).toMatchObject({ type: "error", code: "bad_model" });
+    const session = await d.open({ model: `claude-ui-${id}/gateway/large` });
+    await session.prompt("hello");
+    await until(() => !!session.find("turn_result"));
+    expect(d.requests("POST", `/api/session/${session.id}/model`)[0]?.body).toEqual({ model: { providerID: `claude-ui-${id}`, id: "gateway/large" } });
+    await d.ok({ type: "cli.configure", engine: "opencode", change: { action: "select", id: null } });
+    expect((await list()).map((m: { value: string }) => m.value)).toEqual(["default", "fake/m", "fake/n"]);
   });
 });
 

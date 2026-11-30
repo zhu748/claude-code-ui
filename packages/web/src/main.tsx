@@ -6,6 +6,7 @@ import "./index.css";
 import { applyColorTheme, applyTheme, loadColorTheme, loadPref } from "./theme.ts";
 import { reloadOnStalePage } from "./preload-reload.ts";
 import { adoptToken } from "./pairing.ts";
+import { initializeLocale } from "./i18n.ts";
 import { startBrowserLogs } from "./browser-logs.ts";
 import { stallLog } from "./stall-log.ts";
 import { consumeLaunches } from "./launch-queue.ts";
@@ -34,7 +35,7 @@ reloadOnStalePage();
 void navigator.serviceWorker?.register("/sw.js").catch((e) => console.error("service worker:", e));
 
 // A `#token=` fragment is adopted before the first connect (it may need one GET /auth); without a fragment this resolves at once.
-void adoptToken().finally(() =>
+void Promise.allSettled([adoptToken(), initializeLocale()]).then(() =>
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <App />

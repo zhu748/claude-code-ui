@@ -433,6 +433,20 @@ describe("sides", () => {
     c.ws.close();
   });
 
+  it("identifies the host whose CLI model list changed", async () => {
+    const c = await client();
+    const side = "wsl:Ubuntu";
+    try {
+      await c.request({ type: "side.start", side });
+      const reply = await c.request({ type: "cli.configure", side, engine: "claude", change: { action: "runtime", runtime: { disableAutoMemory: true } } });
+      expect(reply).toMatchObject({ type: "reply" });
+      expect(c.inbox).toContainEqual({ type: "config.changed", kind: "models", cwd: "", side });
+    } finally {
+      await c.request({ type: "cli.configure", side, engine: "claude", change: { action: "runtime", runtime: {} } });
+      c.ws.close();
+    }
+  });
+
   it("finds a side session of a project that is not added on the side, and adds the project", async () => {
     const c = await client();
     await c.request({ type: "side.start", side: "wsl:Ubuntu" });

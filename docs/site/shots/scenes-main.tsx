@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "../../../packages/web/src/App.tsx";
 import { fakeEmitted, useFakeDaemon } from "../../../packages/web/src/fake-client.ts";
 import { GUIDE_KEY, takeFirstUseSnapshot } from "../../../packages/web/src/guide.ts";
+import { LOCALE_STORAGE_KEY, setLocalePref } from "../../../packages/web/src/i18n.ts";
 import "./shots.css";
 import { applyTheme } from "../../../packages/web/src/theme.ts";
 import { daemonFor } from "./defaults.ts";
@@ -19,6 +20,7 @@ if (!scene) throw new Error(`unknown scene "${name}"; known: ${Object.keys(SCENE
 localStorage.clear();
 const storage = { [GUIDE_KEY]: JSON.stringify({ v: 1, origin: "existing", basics: "done", session: "done" }), ...scene.storage };
 for (const [k, v] of Object.entries(storage)) localStorage.setItem(k, v);
+await setLocalePref(localStorage.getItem(LOCALE_STORAGE_KEY) ?? "en");
 takeFirstUseSnapshot();
 applyTheme(params.get("theme") === "dark" ? "dark" : "light")();
 if (location.hash !== scene.hash) location.hash = scene.hash;

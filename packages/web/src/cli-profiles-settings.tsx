@@ -2,11 +2,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { PlusIcon, RotateCcwIcon, Trash2Icon } from "lucide-react";
 import { LOCAL_SIDE, type CliChange, type CliModel, type CliProfile, type CliProfilesResult, type CliRuntime, type Engine, type SideInfo } from "@claude-ui/protocol";
 import { Button } from "@/components/ui/button";
-import type { Request } from "./client.ts";
-import { useT } from "./i18n.ts";
+import type { Request, RequestOptions } from "./client.ts";
+import { useT, type Key } from "./i18n.ts";
+import { tokenWindowLabel } from "./model-catalogue.ts";
 import { ConfirmDialog } from "./session-actions.tsx";
 
-type Ask = <T>(message: Request) => Promise<T>;
+type Ask = <T>(message: Request, options?: RequestOptions) => Promise<T>;
 type FormProfile = Omit<CliProfile, "id"> & { id?: string };
 const input = "w-full min-w-0 rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:min-h-11 max-md:text-base";
 const control = "cursor-pointer max-md:min-h-11";
@@ -26,7 +27,39 @@ function Field({ label, children, hint }: { label: string; children: ReactNode; 
   );
 }
 
-export function CliProfilesSettings({ request, sides, initialSide }: { request: Ask; sides?: SideInfo[]; initialSide?: string }) {
+const contextSizes = [128_000, 200_000, 256_000, 512_000, 1_000_000];
+const outputSizes = [8_192, 16_384, 32_768, 65_536];
+
+function NumberField({ label, hint, value, min, max, presets, percent, required, onChange }: {
+  label: string; hint?: string; value?: number; min: number; max?: number; presets?: number[]; percent?: boolean; required?: boolean; onChange: (value?: number) => void;
+}) {
+  const t = useT();
+  return (
+    <div className="min-w-0 space-y-1">
+      <Field label={label} hint={hint}>
+        <input className={input} aria-label={label} type="number" min={min} max={max} step={1} required={required} placeholder={t(presets ? "settings.cli.customNumber" : "settings.cli.inherit")} value={value ?? ""} onChange={(e) => onChange(numberOf(e.target.value))} />
+      </Field>
+      {presets && <div role="group" aria-label={label} className="flex flex-wrap gap-1">
+        {presets.map((n) => (
+          <Button key={n} type="button" size="xs" variant={n === value ? "secondary" : "outline"} className={control} aria-pressed={n === value} onClick={() => onChange(n === value ? undefined : n)}>
+            {percent ? `${n}%` : tokenWindowLabel(n)}
+          </Button>
+        ))}
+      </div>}
+    </div>
+  );
+}
+
+function RuntimeToggle({ label, hint, checked, onChange }: { label: string; hint?: string; checked?: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="flex min-h-11 min-w-0 cursor-pointer items-center gap-3 rounded-md border px-3 py-2 text-sm">
+      <input className="size-4 shrink-0 accent-primary" type="checkbox" checked={!!checked} onChange={(e) => onChange(e.target.checked)} />
+      <span className="min-w-0">{label}{hint && <span className="block text-muted-foreground text-xs">{hint}</span>}</span>
+    </label>
+  );
+}
+
+export function CliProfilesSettings({ request, sides, initialSide, initialEngine = "claude" }: { request: Ask; sides?: SideInfo[]; initialSide?: string; initialEngine?: Engine }) {
   const t = useT();
   const [side, setSide] = useState(initialSide ?? LOCAL_SIDE);
   const targets = (sides ?? []).filter((s) => s.id !== LOCAL_SIDE);
@@ -43,51 +76,67 @@ export function CliProfilesSettings({ request, sides, initialSide }: { request: 
           {targets.map((s) => <option key={s.id} value={s.id} disabled={s.state !== "ready"}>{s.label}</option>)}
         </select>
       </Field>}
-      <HostProfiles key={side} request={request} side={side} />
+      <HostProfiles key={side} request={request} side={side} initialEngine={initialEngine} />
     </section>
   );
 }
 
-function HostProfiles({ request, side }: { request: Ask; side: string }) {
+function HostProfiles({ request, side, initialEngine }: { request: Ask; side: string; initialEngine: Engine }) {
   const t = useT();
   const ask = useRef(request);
   ask.current = request;
-  const [engine, setEngine] = useState<Engine>("claude");
+  const [engine, setEngine] = useState(initialEngine);
   const [result, setResult] = useState<CliProfilesResult>();
   const [error, setError] = useState<string>();
   const [status, setStatus] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
   const [revision, setRevision] = useState(0);
   const [editor, setEditor] = useState<FormProfile>();
   const [key, setKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const mutation = useRef<AbortController>(undefined);
+  const errorBox = useRef<HTMLParagraphElement>(null);
+  const locked = busy || refreshing;
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    setRefreshing(true);
     setError(undefined);
-    void ask.current<CliProfilesResult>({ type: "cli.get", side }).then(
-      (value) => { if (active) setResult(value); },
-      (err: Error) => { if (active) setError(err.message); },
-    );
-    return () => { active = false; };
+    void ask.current<CliProfilesResult>({ type: "cli.get", side }, { signal: controller.signal, timeoutMs: 12_000 }).then(
+      (value) => { if (!controller.signal.aborted) setResult(value); },
+      (err: Error) => {
+        if (!controller.signal.aborted) setError(err.message === "disconnected" || err.message === "timed out" ? t("settings.cli.connectionLost") : err.message);
+      },
+    ).finally(() => { if (!controller.signal.aborted) setRefreshing(false); });
+    return () => controller.abort();
   }, [side, revision]);
+  useEffect(() => () => mutation.current?.abort(), []);
+  useEffect(() => { if (error) errorBox.current?.scrollIntoView?.({ block: "nearest" }); }, [error]);
 
   const write = async (change: CliChange) => {
-    if (busy) return false;
+    if (locked || mutation.current) return false;
+    const controller = new AbortController();
+    mutation.current = controller;
     setBusy(true);
     setError(undefined);
     setStatus(undefined);
     try {
-      const reply = await ask.current<CliProfilesResult>({ type: "cli.configure", side, engine, change });
+      const reply = await ask.current<CliProfilesResult>({ type: "cli.configure", side, engine, change }, { signal: controller.signal, timeoutMs: 20_000 });
+      if (controller.signal.aborted) return false;
       setResult(reply);
       setStatus(t(reply.appliesWhenIdle ? "settings.cli.pending" : "settings.cli.saved"));
       return true;
     } catch (err) {
-      setError((err as Error).message);
+      if (!controller.signal.aborted) {
+        const message = (err as Error).message;
+        setError(message === "disconnected" || message === "timed out" ? t("settings.cli.connectionLost") : message);
+      }
       return false;
     } finally {
-      setBusy(false);
+      mutation.current = undefined;
+      if (!controller.signal.aborted) setBusy(false);
     }
   };
   const begin = (profile?: FormProfile) => {
@@ -105,16 +154,16 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
     <>
       <div className="flex flex-wrap items-center gap-2">
         {(["claude", "opencode"] as const).map((target) => (
-          <Button key={target} type="button" variant={target === engine ? "secondary" : "ghost"} className={control} aria-pressed={target === engine} disabled={busy} onClick={() => {
+          <Button key={target} type="button" variant={target === engine ? "secondary" : "ghost"} className={control} aria-pressed={target === engine} disabled={locked} onClick={() => {
             setEngine(target);
             begin(undefined);
           }}>{target === "claude" ? "Claude Code" : "OpenCode"}</Button>
         ))}
-        <Button type="button" variant="ghost" size="icon" title={t("settings.cli.refresh")} aria-label={t("settings.cli.refresh")} className={`${control} ml-auto max-md:w-11`} disabled={busy} onClick={() => setRevision((value) => value + 1)}><RotateCcwIcon /></Button>
+        <Button type="button" variant="ghost" size="icon" title={t("settings.cli.refresh")} aria-label={t("settings.cli.refresh")} className={`${control} ml-auto max-md:w-11`} disabled={locked} onClick={() => setRevision((value) => value + 1)}><RotateCcwIcon /></Button>
       </div>
-      {error && <p role="alert" className="break-words text-destructive text-sm">{error}</p>}
+      {error && <p ref={errorBox} role="alert" className="break-words text-destructive text-sm">{error}</p>}
       {status && <p role="status" className="text-muted-foreground text-sm">{status}</p>}
-      {!current && !error && <p role="status" className="text-muted-foreground text-sm">{t("settings.cli.loading")}</p>}
+      {refreshing && <p role="status" className="text-muted-foreground text-sm">{t("settings.cli.loading")}</p>}
       {current && (
         <>
           <div className="space-y-2">
@@ -123,33 +172,34 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
               <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
                 <div className="min-w-0 text-sm">{t("settings.cli.system")}</div>
                 {current.active
-                  ? <Button type="button" variant="outline" size="sm" className={control} disabled={busy} onClick={() => void write({ action: "select", id: null })}>{t("settings.cli.activate")}</Button>
+                  ? <Button type="button" variant="outline" size="sm" className={control} disabled={locked} onClick={() => void write({ action: "select", id: null })}>{t("settings.cli.activate")}</Button>
                   : <span className="text-muted-foreground text-xs">{t("settings.cli.active")}</span>}
               </div>
               {current.profiles.map((p) => (
                 <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
                   <div className="min-w-0 flex-1 basis-36">
                     <p className="break-words font-medium text-sm [overflow-wrap:anywhere]">{p.name}</p>
-                    <p className="break-all text-muted-foreground text-xs">{p.defaultModel}</p>
+                    <p className="break-all text-muted-foreground text-xs">{p.endpoint}</p>
+                    <p className="break-all text-muted-foreground text-xs">{p.models.find((model) => model.id === p.defaultModel)?.name ?? p.defaultModel}</p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button type="button" size="sm" variant="ghost" className={control} disabled={busy} onClick={() => begin(p)} aria-label={t("settings.cli.editNamed", { name: p.name })}>{t("settings.cli.edit")}</Button>
+                    <Button type="button" size="sm" variant="ghost" className={control} disabled={locked} onClick={() => begin(p)} aria-label={t("settings.cli.editNamed", { name: p.name })}>{t("settings.cli.edit")}</Button>
                     {current.active === p.id
                       ? <span className="text-muted-foreground text-xs">{t("settings.cli.active")}</span>
-                      : <Button type="button" size="sm" variant="outline" className={control} disabled={busy} onClick={() => void write({ action: "select", id: p.id })} aria-label={t("settings.cli.activateNamed", { name: p.name })}>{t("settings.cli.activate")}</Button>}
+                      : <Button type="button" size="sm" variant="outline" className={control} disabled={locked} onClick={() => void write({ action: "select", id: p.id })} aria-label={t("settings.cli.activateNamed", { name: p.name })}>{t("settings.cli.activate")}</Button>}
                   </div>
                 </div>
               ))}
             </div>
-            {!editor && <Button type="button" variant="outline" className={control} disabled={busy} onClick={() => begin(newProfile(engine))}><PlusIcon />{t("settings.cli.new")}</Button>}
+            {!editor && <Button type="button" variant="outline" className={control} disabled={locked} onClick={() => begin(newProfile(engine))}><PlusIcon />{t("settings.cli.new")}</Button>}
           </div>
           {editor && (
             <form className="space-y-3 rounded-lg border p-3" data-testid="cli-profile-editor" onSubmit={(e) => {
               e.preventDefault();
               const defaultModel = editor.defaultModel || editor.models[0]?.id || "";
-              const { id, name, endpoint, format, auth, models, aliases } = editor;
+              const { id, name, endpoint, format, auth, models, aliases, disableGatewayBetas } = editor;
               const credential = key.trim() || (clearKey ? null : undefined);
-              void write({ action: "save", profile: { id, name, endpoint, format, auth, models, aliases, defaultModel }, ...(credential !== undefined && { key: credential }) }).then((ok) => {
+              void write({ action: "save", profile: { id, name, endpoint, format, auth, models, aliases, defaultModel, disableGatewayBetas }, ...(credential !== undefined && { key: credential }) }).then((ok) => {
                 if (ok) {
                   setEditor(undefined);
                   setKey("");
@@ -158,7 +208,7 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
               });
             }}>
               <h4 className="font-medium text-sm">{t(editor.id ? "settings.cli.edit" : "settings.cli.new")}</h4>
-              <fieldset disabled={busy} className="min-w-0 space-y-3">
+              <fieldset disabled={locked} className="min-w-0 space-y-3">
                 <Field label={t("settings.cli.name")}><input className={input} value={editor.name} maxLength={80} required onChange={(e) => edit({ name: e.target.value })} /></Field>
                 <Field label={t("settings.cli.endpoint")} hint={t(engine === "claude" ? "settings.cli.claudeEndpoint" : "settings.cli.openCodeEndpoint")}>
                   <input className={input} type="url" inputMode="url" placeholder={t(engine === "claude" ? "settings.cli.claudeEndpointPlaceholder" : "settings.cli.openCodeEndpointPlaceholder")} value={editor.endpoint} required onChange={(e) => edit({ endpoint: e.target.value })} />
@@ -183,7 +233,10 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
                     {t("settings.cli.clearKey")}
                   </label>
                 )}
-                <ProfileModels profile={editor} engine={engine} onChange={edit} />
+                {engine === "claude" && result?.advancedOptions && (
+                  <RuntimeToggle label={t("settings.cli.disableGatewayBetas")} hint={t("settings.cli.disableGatewayBetasHint")} checked={editor.disableGatewayBetas} onChange={(disableGatewayBetas) => edit({ disableGatewayBetas })} />
+                )}
+                <ProfileModels profile={editor} engine={engine} presets={!!result?.presetOptions} onChange={edit} />
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="submit" className={control}>{t("settings.cli.saveProfile")}</Button>
                   <Button type="button" variant="ghost" className={control} onClick={() => begin(undefined)}>{t("sidebar.cancel")}</Button>
@@ -192,7 +245,7 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
               </fieldset>
             </form>
           )}
-          <RuntimeForm key={engine} engine={engine} runtime={current.runtime} allowBypass={result!.allowBypass} busy={busy} onSave={(runtime) => void write({ action: "runtime", runtime })} />
+          <RuntimeForm key={engine} engine={engine} runtime={current.runtime} allowBypass={result!.allowBypass} presets={!!result?.presetOptions} advanced={!!result?.advancedOptions} busy={locked} onSave={(runtime) => write({ action: "runtime", runtime })} />
           {saved && (
             <ConfirmDialog open={confirm} testId="delete-cli-profile" title={t("settings.cli.delete")} description={t("settings.cli.deleteDescription", { name: saved.name })} confirm={t("settings.cli.delete")} destructive onCancel={() => setConfirm(false)} onConfirm={() => {
               setConfirm(false);
@@ -205,7 +258,7 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
   );
 }
 
-function ProfileModels({ profile, engine, onChange }: { profile: FormProfile; engine: Engine; onChange: (patch: Partial<FormProfile>) => void }) {
+function ProfileModels({ profile, engine, presets, onChange }: { profile: FormProfile; engine: Engine; presets: boolean; onChange: (patch: Partial<FormProfile>) => void }) {
   const t = useT();
   const choices = profile.models.filter((m) => m.id);
   const change = (index: number, patch?: Partial<CliModel>) => {
@@ -219,15 +272,20 @@ function ProfileModels({ profile, engine, onChange }: { profile: FormProfile; en
   return (
     <div className="space-y-2">
       <h5 className="font-medium text-sm">{t("settings.cli.models")}</h5>
+      {(engine === "opencode" || presets) && <p className="text-xs text-muted-foreground">{t("settings.cli.customNumberHint")}</p>}
       {profile.models.map((model, index) => (
-        <div key={index} className="grid min-w-0 grid-cols-1 items-end gap-2 rounded-md border p-2 min-[600px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        <div key={index} className="grid min-w-0 grid-cols-1 items-start gap-2 rounded-md border p-2 min-[600px]:grid-cols-2">
           <Field label={t("settings.cli.modelId")}><input className={input} required value={model.id} spellCheck={false} onChange={(e) => change(index, { id: e.target.value })} /></Field>
           <Field label={t("settings.cli.modelName")}><input className={input} value={model.name ?? ""} onChange={(e) => change(index, { name: e.target.value })} /></Field>
-          {engine === "opencode" && <>
-            <Field label={t("settings.cli.context")}><input className={input} type="number" min={1} value={model.context ?? ""} onChange={(e) => change(index, { context: numberOf(e.target.value) })} /></Field>
-            <Field label={t("settings.cli.output")}><input className={input} type="number" min={1} value={model.output ?? ""} onChange={(e) => change(index, { output: numberOf(e.target.value) })} /></Field>
-          </>}
-          {profile.models.length > 1 && <Button type="button" variant="ghost" size="icon" className={`${control} max-md:w-11`} aria-label={t("settings.cli.removeModel", { number: index + 1 })} onClick={() => change(index)}><Trash2Icon /></Button>}
+          {(engine === "opencode" || presets) && <NumberField label={t("settings.cli.context")} hint={engine === "claude" ? t("settings.cli.modelContextHint") : undefined} value={model.context} min={1} max={10_000_000} presets={contextSizes} required={engine === "opencode" && model.output !== undefined} onChange={(context) => change(index, { context })} />}
+          {engine === "opencode" && <NumberField label={t("settings.cli.output")} value={model.output} min={1} max={model.context ?? 10_000_000} presets={outputSizes.filter((n) => n <= (model.context ?? Infinity))} required={model.context !== undefined} onChange={(output) => change(index, { output })} />}
+          {engine === "claude" && presets && model.id.trim() && (
+            <RuntimeToggle label={t("settings.cli.extendedVariant")} hint={t("settings.cli.extendedVariantHint")} checked={/\[1m\]$/i.test(model.id.trim())} onChange={(checked) => {
+              const id = model.id.trim().replace(/\[1m\]$/i, "");
+              change(index, { id: checked ? `${id}[1m]` : id });
+            }} />
+          )}
+          {profile.models.length > 1 && <Button type="button" variant="ghost" size="icon" className={`${control} justify-self-end max-md:w-11 min-[600px]:col-span-2`} aria-label={t("settings.cli.removeModel", { number: index + 1 })} onClick={() => change(index)}><Trash2Icon /></Button>}
         </div>
       ))}
       <Button type="button" variant="ghost" className={control} disabled={profile.models.length >= 30} onClick={() => onChange({ models: [...profile.models, { id: "" }] })}><PlusIcon />{t("settings.cli.addModel")}</Button>
@@ -251,22 +309,25 @@ function ProfileModels({ profile, engine, onChange }: { profile: FormProfile; en
   );
 }
 
-function RuntimeForm({ engine, runtime, allowBypass, busy, onSave }: { engine: Engine; runtime: CliRuntime; allowBypass: boolean; busy: boolean; onSave: (value: CliRuntime) => void }) {
+function RuntimeForm({ engine, runtime, allowBypass, presets, advanced, busy, onSave }: { engine: Engine; runtime: CliRuntime; allowBypass: boolean; presets: boolean; advanced: boolean; busy: boolean; onSave: (value: CliRuntime) => Promise<boolean> }) {
   const t = useT();
   const [edited, setEdited] = useState<CliRuntime>();
   const fields = edited ?? runtime;
   const edit = (patch: Partial<CliRuntime>) => setEdited({ ...fields, ...patch });
-  const numeric = (key: "compactWindow" | "compactPercent" | "compactReserve" | "maxOutput" | "timeoutMs", min: number, max?: number) => (
-    <Field label={t(`settings.cli.${key}`)}>
-      <input className={input} type="number" min={min} max={max} step={1} placeholder={t("settings.cli.inherit")} value={fields[key] ?? ""} onChange={(e) => edit({ [key]: numberOf(e.target.value) })} />
-    </Field>
+  const numeric = (key: "assumedContext" | "compactWindow" | "compactPercent" | "compactReserve" | "maxOutput" | "timeoutMs" | "apiRetries", min: number, max: number, values?: number[], hint?: Key) => (
+    <NumberField label={t(`settings.cli.${key}`)} hint={hint && t(hint)} value={fields[key]} min={min} max={max} presets={values} percent={key === "compactPercent"} onChange={(value) => edit({ [key]: value })} />
+  );
+  const toggle = (key: "disableAutoUpdate" | "disableExtraTraffic" | "disablePromptCaching" | "disableExtendedContext" | "disableWebSearch" | "disableWebFetch" | "enableWebSearch" | "disableAutoMemory" | "disableTelemetry" | "ignoreClaudePrompt", hint?: Key) => (
+    <RuntimeToggle label={t(`settings.cli.${key}`)} hint={hint && t(hint)} checked={fields[key]} onChange={(checked) => edit({ [key]: checked || undefined })} />
   );
   return (
     <form className="space-y-3 rounded-lg border p-3" data-testid="cli-runtime-editor" onSubmit={(e) => {
       e.preventDefault();
-      onSave(fields);
+      void onSave(fields).then((saved) => { if (saved) setEdited(undefined); });
     }}>
       <h4 className="font-medium text-sm">{t("settings.cli.runtime")}</h4>
+      {presets && <p className="text-muted-foreground text-xs">{t("settings.cli.runtimeScope")}</p>}
+      <p className="text-xs text-muted-foreground">{t("settings.cli.customNumberHint")}</p>
       <fieldset disabled={busy} className="grid min-w-0 gap-3 sm:grid-cols-2">
         <Field label={t("settings.cli.approval")} hint={!allowBypass ? t("settings.cli.bypassGate") : undefined}>
           <select className={input} value={fields.approval ?? ""} onChange={(e) => edit({ approval: (e.target.value || undefined) as CliRuntime["approval"] })}>
@@ -283,12 +344,29 @@ function RuntimeForm({ engine, runtime, allowBypass, busy, onSave }: { engine: E
           </select>
         </Field>
         {engine === "claude" ? <>
-          {numeric("compactWindow", 100_000, 10_000_000)}
-          {numeric("compactPercent", 1, 100)}
-          {numeric("maxOutput", 1, 10_000_000)}
+          {numeric("compactWindow", 100_000, 10_000_000, [100_000, 200_000, 512_000, 1_000_000], "settings.cli.compactWindowHint")}
+          {numeric("compactPercent", 1, 100, [70, 80, 90], "settings.cli.compactPercentHint")}
+          {numeric("maxOutput", 1, 10_000_000, outputSizes)}
           {numeric("timeoutMs", 1, 2_147_483_647)}
-        </> : numeric("compactReserve", 0, 10_000_000)}
+          {presets && numeric("assumedContext", 1, 10_000_000, contextSizes, "settings.cli.assumedContextHint")}
+          {advanced && numeric("apiRetries", 0, 15, [0, 3, 5, 10], "settings.cli.apiRetriesHint")}
+        </> : numeric("compactReserve", 0, 10_000_000, [4_096, 8_192, 16_384, 32_768], "settings.cli.compactReserveHint")}
       </fieldset>
+      {presets && <fieldset disabled={busy} className="grid min-w-0 gap-2 sm:grid-cols-2">
+        {engine === "claude" ? <>
+          {toggle("disableAutoUpdate", "settings.cli.disableAutoUpdateHint")}
+          {toggle("disableExtraTraffic", "settings.cli.disableExtraTrafficHint")}
+          {toggle("disablePromptCaching")}
+          {toggle("disableExtendedContext", "settings.cli.disableExtendedContextHint")}
+          {toggle("disableWebSearch", "settings.cli.disableWebSearchHint")}
+          {toggle("disableWebFetch")}
+          {advanced && toggle("disableAutoMemory")}
+          {advanced && toggle("disableTelemetry", "settings.cli.disableTelemetryHint")}
+        </> : <>
+          {toggle("enableWebSearch", "settings.cli.enableWebSearchHint")}
+          {advanced && toggle("ignoreClaudePrompt", "settings.cli.ignoreClaudePromptHint")}
+        </>}
+      </fieldset>}
       <Button type="submit" className={control} disabled={busy}>{t("settings.cli.saveRuntime")}</Button>
     </form>
   );

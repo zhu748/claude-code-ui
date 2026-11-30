@@ -10,6 +10,7 @@ export const REPLY_PROMPT = "Reply with exactly: OK";
 export async function openApp(page: Page, daemon: Daemon): Promise<void> {
   await page.addInitScript(() => {
     try {
+      if (!localStorage.getItem("claude-ui.locale")) localStorage.setItem("claude-ui.locale", "en");
       if (!localStorage.getItem("claude-ui.guide")) localStorage.setItem("claude-ui.guide", JSON.stringify({ v: 1, origin: "existing", basics: "offered", session: "offered" }));
     } catch {}
   });

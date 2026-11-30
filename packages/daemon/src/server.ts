@@ -33,7 +33,7 @@ import type { DaemonContext, MediaEntry, MediaRead } from "./daemon-context.ts";
 import type { Connection } from "./dispatch.ts";
 import { createJira, jiraOrigin } from "./jira.ts";
 import { createSecrets, type Secrets } from "./secrets.ts";
-import { activeProfile, claudeProfileEnv, claudeProfileSettings, openCodeProfileEnv } from "./cli-profiles.ts";
+import { activeProfile, claudeProfileEnv, claudeProfileSettings, openCodeProfileEnv, profileModelRows } from "./cli-profiles.ts";
 import { createWorktree, gitDirsOf, gitEscapes, gitStatus, gitTopOf, limiter, listRepos, listWorktrees, originKeyOf, removeWorktree, WorktreeError, markRepoStale, markWorktreeStale, type CreateWorktreeOptions } from "./git.ts";
 import { createWarmCommitMessage, warmWanted } from "./commit-message.ts";
 import { createNotifier, type Push } from "./push.ts";
@@ -521,11 +521,22 @@ export function createDaemon(opts: {
   /** Use a private flag settings file so project env overrides cannot redirect a profile's key. The argv contains only the filename. */
   function queryWithProfile(input: Parameters<typeof sdkQuery>[0]): ReturnType<typeof sdkQuery> {
     const query = opts.query ?? sdkQuery;
+    const runtime = secrets.cliConfig().claude.runtime;
+    if (runtime.disableWebSearch || runtime.disableWebFetch) {
+      const denied = new Set(input.options?.disallowedTools);
+      if (runtime.disableWebSearch) denied.add("WebSearch");
+      if (runtime.disableWebFetch) denied.add("WebFetch");
+      input = { ...input, options: { ...input.options, disallowedTools: [...denied] } };
+    }
     const profile = claudeProfileSettings(input.options?.env);
     if (!profile || typeof input.options?.settings === "string") return query(input);
     const settings = input.options?.settings;
     const env = Object.fromEntries(Object.entries(profile).map(([key, value]) => [key, value ?? ""]));
-    const flags = { ...settings, env: { ...settings?.env, ...env } };
+    const flags = {
+      ...settings,
+      ...(runtime.autoCompact !== undefined && { autoCompactEnabled: runtime.autoCompact }),
+      env: { ...settings?.env, ...env },
+    };
     if (!profile.ANTHROPIC_API_KEY && !profile.ANTHROPIC_AUTH_TOKEN) return query({ ...input, options: { ...input.options, settings: flags } });
     const dir = mkdtempSync(join(tmpdir(), "claude-ui-profile-"));
     profileFlags.add(dir);
@@ -683,10 +694,7 @@ export function createDaemon(opts: {
   const modelKey = (cwd?: string) => (cwd === undefined ? globalAccount() : accountKeyOf(cwd));
   const profileModels = (): ModelInfo[] | undefined => {
     const profile = activeProfile(secrets.cliConfig(), "claude");
-    if (!profile) return;
-    const models = profile.models.map((m) => ({ value: m.id, displayName: m.name ?? m.id, description: profile.name }));
-    const selected = models.find((m) => m.value === profile.defaultModel)!;
-    return [{ ...selected, value: "default", profileDefault: true }, ...models];
+    return profile && profileModelRows(profile, "claude");
   };
   // Sync copy for SessionInfo.permissionModes: every path that builds a SessionInfo for a folder awaits modelList(cwd) first.
   const knownModels = (cwd?: string) => {
@@ -701,7 +709,12 @@ export function createDaemon(opts: {
     if (custom) return Promise.resolve(custom);
     const key = modelKey(cwd);
     const entry = modelCaches.get(key) ?? (modelCaches.set(key, { known: [] }), modelCaches.get(key)!);
-    return (entry.list ??= listModels(opts.query, claudeEnvOf(key)).then((l) => ((entry.known = l), (entry.loaded = true), l))).catch((e) => {
+    return (entry.list ??= listModels(queryWithProfile, claudeProfileEnv(secrets.cliConfig(), claudeEnvOf(key))).then((models) => {
+      const list = models.map((model) => /\[1m\]$/i.test(model.value) ? { ...model, contextWindow: 1_000_000 } : model);
+      entry.known = list;
+      entry.loaded = true;
+      return list;
+    })).catch((e) => {
       if (modelCaches.get(key) === entry) entry.list = undefined;
       throw e;
     });
@@ -1429,6 +1442,7 @@ export function createDaemon(opts: {
         transcriptCwd,
         sessionCwd,
         modelList: (cwd) => modelList(cwd),
+        profileModels,
         uploadDir: uploadDirOf,
         claudeEnvFor: (cwd) => claudeEnvFor(cwd),
         approval: () => secrets.cliConfig().claude.runtime.approval,
@@ -1442,11 +1456,11 @@ export function createDaemon(opts: {
       }),
       createOpenCodeCatalogues(catalogueCtx, {
         server: opts.opencode,
-        runtime: (major, base) => openCodeProfileEnv(secrets.cliConfig(), major, base),
-        profileModel: () => {
-          const profile = activeProfile(secrets.cliConfig(), "opencode");
-          return profile && `claude-ui-${profile.id}/${profile.defaultModel}`;
+        runtime: (major, base) => {
+          const config = secrets.cliConfig();
+          return { env: openCodeProfileEnv(config, major, base), profile: activeProfile(config, "opencode") };
         },
+        hasProfile: () => !!activeProfile(secrets.cliConfig(), "opencode"),
         approval: () => secrets.cliConfig().opencode.runtime.approval,
         adaptersFile: opts.opencodeAdaptersFile,
         // The local OpenCode server always reaches the daemon on 127.0.0.1 (it listens there or on 0.0.0.0).

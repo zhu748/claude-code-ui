@@ -2,7 +2,9 @@ import type { Messages } from "../../i18n.ts";
 
 export default {
   "language.label": "Ngôn ngữ",
-  "language.hint": "Ngôn ngữ của ứng dụng. Hệ thống: theo trình duyệt. Lưu trong trình duyệt này.",
+  "language.hint": "Mặc định là tiếng Trung giản thể. Hệ thống dùng ngôn ngữ của trình duyệt. Lựa chọn được lưu tại đây.",
+  "language.loading": "Đang tải ngôn ngữ…",
+  "language.loadFailed": "Không tải được ngôn ngữ. Hãy thử chọn lại.",
   "engine.unsupported": "Engine của phiên này không hỗ trợ",
   "language.system": "Hệ thống",
   "common.fileName.empty": "Cần nhập tên.",

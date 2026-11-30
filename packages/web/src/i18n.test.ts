@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { resolveLocale, browserLocale, getLocale, LOCALES, setLocalePref, translate, type Key } from "./i18n.ts";
+import { DEFAULT_LOCALE, resolveLocale, browserLocale, getLocale, LOCALES, setLocalePref, translate, type Key } from "./i18n.ts";
 
 const en = LOCALES.en.messages;
 const placeholders = (m: unknown) => [...new Set(JSON.stringify(m).match(/\{\w+\}/g) ?? [])].sort();
 
 describe("catalogs", () => {
-  it("ship English and Vietnamese", () => expect(Object.keys(LOCALES).sort()).toEqual(["en", "vi"]));
+  it("ships English, Vietnamese and Simplified Chinese", () => expect(Object.keys(LOCALES).sort()).toEqual(["en", "vi", "zh-CN"]));
 
   for (const [code, cat] of Object.entries(LOCALES).filter(([c]) => c !== "en")) {
     it(`${code} has every English key and no other`, () => {
@@ -55,9 +55,14 @@ describe("language choice", () => {
     expect(browserLocale(["vi-VN", "en"])).toBe("vi");
     expect(browserLocale(["fr-FR", "de"])).toBe("en");
     expect(browserLocale(["fr-FR", "vi"])).toBe("vi");
+    expect(browserLocale(["zh-Hans-CN", "en"])).toBe("zh-CN");
   });
 
-  it("a pick applies at once, sets <html lang> and is kept", () => {
+  it("a pick applies at once, sets <html lang> and is kept", async () => {
+    await setLocalePref(DEFAULT_LOCALE);
+    expect(getLocale()).toBe("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(translate(DEFAULT_LOCALE, "language.label")).toBe("语言");
     setLocalePref("vi");
     expect(getLocale()).toBe("vi");
     expect(document.documentElement.lang).toBe("vi");

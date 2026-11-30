@@ -1472,6 +1472,7 @@ export function createRouter(opts: {
     if (m.type === "plan_usage" || m.type === "account_usage") return;
     // The browser's connection has the Hub's identity and epoch (GH-771); a side's hello would replace it.
     if (m.type === "daemon_hello") return;
+    if (m.type === "opencode.providersChanged" || (m.type === "config.changed" && m.kind === "models")) return send({ ...m, side: id });
     // A side deletes its own sessions from the list only.
     if (m.type === "sessions.changed" && m.deleted !== undefined && sides.sessionSide.get(m.deleted) !== id) return send({ type: "sessions.changed" });
     send(m);

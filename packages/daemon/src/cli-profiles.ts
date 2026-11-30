@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { parse, type ParseError } from "jsonc-parser";
-import { ENGINES, type CliChange, type CliModel, type CliProfile, type CliProfilesResult, type CliRuntime, type Engine } from "@claude-ui/protocol";
+import { ENGINES, type CliChange, type CliModel, type CliProfile, type CliProfilesResult, type CliRuntime, type Engine, type ModelInfo } from "@claude-ui/protocol";
 
 type PrivateProfile = CliProfile & { key?: string };
 type EngineConfig = { active: string | null; profiles: PrivateProfile[]; runtime: CliRuntime };
@@ -25,6 +25,22 @@ function integer(value: unknown, label: string, min: number, max = 2_147_483_647
   return value;
 }
 
+const claudeToggles = {
+  disableAutoUpdate: "DISABLE_AUTOUPDATER",
+  disableExtraTraffic: "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+  disablePromptCaching: "DISABLE_PROMPT_CACHING",
+  disableExtendedContext: "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+  disableWebFetch: "CLAUDE_CODE_DISABLE_WEB_FETCH",
+  disableAutoMemory: "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+  disableTelemetry: "DISABLE_TELEMETRY",
+} as const;
+
+function toggle(input: Record<string, unknown>, key: string) {
+  if (input[key] === undefined || input[key] === false) return;
+  if (input[key] !== true) throw new Error(`Invalid CLI option: ${key}.`);
+  return true;
+}
+
 function profileOf(input: unknown, engine: Engine, id: string): CliProfile {
   if (!record(input)) throw new Error("Invalid provider profile.");
   const name = plain(input.name, "profile name", 80);
@@ -38,10 +54,12 @@ function profileOf(input: unknown, engine: Engine, id: string): CliProfile {
   const models: CliModel[] = input.models.map((m: unknown) => {
     if (!record(m)) throw new Error("Invalid model.");
     const mid = modelId(m.id);
-    const context = engine === "opencode" ? integer(m.context, "Model context limit", 1, 10_000_000) : undefined;
+    const context = integer(m.context, "Model context limit", 1, 10_000_000);
     const output = engine === "opencode" ? integer(m.output, "Model output limit", 1, 10_000_000) : undefined;
-    if ((context === undefined) !== (output === undefined) || (context !== undefined && output! > context)) throw new Error("Set both model limits. The output limit cannot exceed the context limit.");
-    return { id: mid, ...(m.name !== undefined && m.name !== "" && { name: plain(m.name, "model name", 100) }), ...(context !== undefined && { context, output }) };
+    if (engine === "opencode" && ((context === undefined) !== (output === undefined) || (output !== undefined && output > context!))) {
+      throw new Error("Set both model limits. The output limit cannot exceed the context limit.");
+    }
+    return { id: mid, ...(m.name !== undefined && m.name !== "" && { name: plain(m.name, "model name", 100) }), ...(context !== undefined && { context }), ...(output !== undefined && { output }) };
   });
   if (new Set(models.map((m) => m.id)).size !== models.length) throw new Error("Model IDs must be unique.");
   const defaultModel = modelId(input.defaultModel);
@@ -54,7 +72,8 @@ function profileOf(input: unknown, engine: Engine, id: string): CliProfile {
       if (!models.some((m) => m.id === aliases[alias])) throw new Error("Claude model aliases must point to models in this profile.");
     }
   }
-  return { id, name, endpoint: url.href.replace(/\/+$/, ""), format: input.format, auth: input.auth, models, defaultModel, ...(Object.keys(aliases).length && { aliases }) };
+  const disableGatewayBetas = engine === "claude" && toggle(input, "disableGatewayBetas");
+  return { id, name, endpoint: url.href.replace(/\/+$/, ""), format: input.format, auth: input.auth, models, defaultModel, ...(Object.keys(aliases).length && { aliases }), ...(disableGatewayBetas && { disableGatewayBetas }) };
 }
 
 function runtimeOf(input: unknown, engine: Engine): CliRuntime {
@@ -68,7 +87,15 @@ function runtimeOf(input: unknown, engine: Engine): CliRuntime {
     runtime.compactPercent = integer(input.compactPercent, "Auto-compact threshold", 1, 100);
     runtime.maxOutput = integer(input.maxOutput, "Maximum output tokens", 1, 10_000_000);
     runtime.timeoutMs = integer(input.timeoutMs, "API timeout (ms)", 1);
-  } else runtime.compactReserve = integer(input.compactReserve, "Compaction reserve", 0, 10_000_000);
+    runtime.apiRetries = integer(input.apiRetries, "API retry limit", 0, 15);
+    runtime.assumedContext = integer(input.assumedContext, "Assumed context window", 1, 10_000_000);
+    for (const key of Object.keys(claudeToggles) as (keyof typeof claudeToggles)[]) runtime[key] = toggle(input, key);
+    runtime.disableWebSearch = toggle(input, "disableWebSearch");
+  } else {
+    runtime.compactReserve = integer(input.compactReserve, "Compaction reserve", 0, 10_000_000);
+    runtime.enableWebSearch = toggle(input, "enableWebSearch");
+    runtime.ignoreClaudePrompt = toggle(input, "ignoreClaudePrompt");
+  }
   return runtime;
 }
 
@@ -142,16 +169,33 @@ export function publicCliConfig(config: CliConfig, allowBypass: boolean): CliPro
     profiles: profiles.map(({ key, ...profile }) => ({ ...profile, hasKey: !!key })),
     runtime, active,
   });
-  return { engines: { claude: entry(config.claude), opencode: entry(config.opencode) }, allowBypass };
+  return { engines: { claude: entry(config.claude), opencode: entry(config.opencode) }, allowBypass, presetOptions: true, advancedOptions: true };
 }
 
 export const activeProfile = (config: CliConfig, engine: Engine) => config[engine].profiles.find((p) => p.id === config[engine].active);
+
+export const openCodeProviderId = (profile: CliProfile) => `claude-ui-${profile.id}`;
+
+export function profileModelRows(profile: CliProfile, engine: Engine, advertised: ModelInfo[] = []): ModelInfo[] {
+  const prefix = engine === "opencode" ? openCodeProviderId(profile) + "/" : "";
+  const models = profile.models.map((m): ModelInfo => {
+    const value = prefix + m.id;
+    const native = advertised.find((row) => row.value === value);
+    const contextWindow = m.context ?? native?.contextWindow ?? (engine === "claude" && /\[1m\]$/i.test(m.id) ? 1_000_000 : undefined);
+    return {
+      ...native, value, displayName: m.name ?? m.id, description: profile.name, group: profile.name,
+      ...(contextWindow && { contextWindow }), ...(m.id === profile.defaultModel && { profileDefault: true }),
+    };
+  });
+  // Older browsers expect a Default row. The current picker uses the explicit default model above.
+  return [{ ...models.find((m) => m.profileDefault)!, value: "default" }, ...models];
+}
 
 const CLAUDE_FLAGS = Symbol("claude-ui profile settings");
 type ClaudeProfileEnv = NodeJS.ProcessEnv & { [CLAUDE_FLAGS]?: NodeJS.ProcessEnv };
 export const claudeProfileSettings = (env?: ClaudeProfileEnv) => env?.[CLAUDE_FLAGS];
 
-export function claudeProfileEnv(config: CliConfig, base: NodeJS.ProcessEnv) {
+export function claudeProfileEnv(config: CliConfig, base: NodeJS.ProcessEnv): ClaudeProfileEnv {
   const env: NodeJS.ProcessEnv = {};
   const runtime = config.claude.runtime;
   const profile = activeProfile(config, "claude");
@@ -176,12 +220,18 @@ export function claudeProfileEnv(config: CliConfig, base: NodeJS.ProcessEnv) {
       ANTHROPIC_DEFAULT_HAIKU_MODEL: profile.aliases?.haiku ?? profile.defaultModel,
       ANTHROPIC_CUSTOM_MODEL_OPTION: profile.defaultModel,
     });
+    if (profile.disableGatewayBetas) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = "1";
   }
   if (runtime.autoCompact !== undefined) env.DISABLE_AUTO_COMPACT = runtime.autoCompact ? "0" : "1";
   if (runtime.compactWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(runtime.compactWindow);
   if (runtime.compactPercent !== undefined) env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(runtime.compactPercent);
+  if (runtime.assumedContext !== undefined) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(runtime.assumedContext);
   if (runtime.maxOutput !== undefined) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(runtime.maxOutput);
   if (runtime.timeoutMs !== undefined) env.API_TIMEOUT_MS = String(runtime.timeoutMs);
+  if (runtime.apiRetries !== undefined) env.CLAUDE_CODE_MAX_RETRIES = String(runtime.apiRetries);
+  for (const key of Object.keys(claudeToggles) as (keyof typeof claudeToggles)[]) {
+    if (runtime[key]) env[claudeToggles[key]] = "1";
+  }
   if (!Object.keys(env).length) return { ...base };
   // SDK queries also pass these exact overrides using --settings. Its flag source outranks the normal project and user env blocks.
   return { ...base, ...env, [CLAUDE_FLAGS]: env };
@@ -192,7 +242,10 @@ export const OPENCODE_PROFILE_KEY = "CLAUDE_UI_OPENCODE_PROFILE_KEY";
 export function openCodeProfileEnv(config: CliConfig, major: 1 | 2, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const runtime = config.opencode.runtime;
   const profile = activeProfile(config, "opencode");
-  if (!profile && runtime.autoCompact === undefined && runtime.compactReserve === undefined) return {};
+  const flags: NodeJS.ProcessEnv = {};
+  if (major === 1 && runtime.enableWebSearch) flags.OPENCODE_ENABLE_EXA = "1";
+  if (runtime.ignoreClaudePrompt) flags.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT = "1";
+  if (!profile && runtime.autoCompact === undefined && runtime.compactReserve === undefined && !(major === 2 && runtime.enableWebSearch)) return flags;
   const errors: ParseError[] = [];
   const document: unknown = parse(base.OPENCODE_CONFIG_CONTENT ?? "{}", errors, { allowTrailingComma: true });
   if (errors.length || !record(document)) throw new Error("OPENCODE_CONFIG_CONTENT must be a valid JSON or JSONC object.");
@@ -203,8 +256,12 @@ export function openCodeProfileEnv(config: CliConfig, major: 1 | 2, base: NodeJS
       ...(runtime.compactReserve !== undefined && { [major === 2 ? "buffer" : "reserved"]: runtime.compactReserve }),
     };
   }
-  if (!profile) return { OPENCODE_CONFIG_CONTENT: JSON.stringify(document) };
-  const id = `claude-ui-${profile.id}`;
+  if (major === 2 && runtime.enableWebSearch) {
+    const saved = record(document.websearch) ? document.websearch : {};
+    document.websearch = { ...saved, provider: saved.provider ?? "random" };
+  }
+  if (!profile) return { ...flags, OPENCODE_CONFIG_CONTENT: JSON.stringify(document) };
+  const id = openCodeProviderId(profile);
   const models = Object.fromEntries(profile.models.map(({ id, name, context, output }) => [id, {
     name: name ?? id,
     ...(context !== undefined && { limit: { context, output } }),
@@ -220,5 +277,5 @@ export function openCodeProfileEnv(config: CliConfig, major: 1 | 2, base: NodeJS
   const field = major === 2 ? "providers" : "provider";
   document[field] = { ...(record(document[field]) && document[field]), [id]: provider };
   document.model = `${id}/${profile.defaultModel}`;
-  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(document), [OPENCODE_PROFILE_KEY]: profile.key };
+  return { ...flags, OPENCODE_CONFIG_CONTENT: JSON.stringify(document), [OPENCODE_PROFILE_KEY]: profile.key };
 }

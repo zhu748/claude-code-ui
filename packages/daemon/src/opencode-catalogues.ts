@@ -1,9 +1,11 @@
 // The one OpenCode Engine catalogue (ADR 0015): one `opencode serve` process shared by both adapters, and a switch by the major version of the installed binary.
+import type { CliProfile } from "@claude-ui/protocol";
+import { openCodeProviderId, profileModelRows } from "./cli-profiles.ts";
 import { EngineError, type CatalogueContext, type CatalogueList, type EngineCatalogue, type EngineRequest, type ListCtx } from "./engine-catalogue.ts";
 import { createOpenCodeAdapters } from "./opencode-adapters.ts";
 import { createOpenCodeCatalogue, OPENCODE_ID, openCodeWanted, type OpenCodeCatalogueOpts } from "./opencode-catalogue.ts";
 import { createOpenCode2Catalogue } from "./opencode2-catalogue.ts";
-import { createOpenCodeServer } from "./opencode-server.ts";
+import { createOpenCodeServer, OpenCodeError } from "./opencode-server.ts";
 
 /** A failed `--version` is not run again for this long. */
 const NEGATIVE_MS = 60_000;
@@ -12,8 +14,22 @@ const LIST_WAIT_MS = 3000;
 /** Requests that stay valid under version 2: they only touch the shared server. */
 const SHARED_REQUESTS = new Set(["opencode.status", "opencode.restart"]);
 
-export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatalogueOpts & { /** opencode-adapters.json (default: in memory). */ adaptersFile?: string }): EngineCatalogue {
-  const srv = createOpenCodeServer({ path: () => ctx.appSettings.get().opencode.path, ...o.server, runtime: o.runtime });
+export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatalogueOpts & {
+  /** opencode-adapters.json (default: in memory). */ adaptersFile?: string;
+  runtime?: (major: 1 | 2, base: NodeJS.ProcessEnv) => { env: NodeJS.ProcessEnv; profile?: CliProfile };
+  hasProfile?: () => boolean;
+}): EngineCatalogue {
+  // While a reload waits for an active turn, the picker still belongs to the running process.
+  let runningProfile: CliProfile | undefined;
+  const srv = createOpenCodeServer({
+    path: () => ctx.appSettings.get().opencode.path,
+    ...o.server,
+    runtime: (major, base) => {
+      const runtime = o.runtime?.(major, base);
+      runningProfile = runtime?.profile;
+      return runtime?.env ?? {};
+    },
+  });
   const adapters = createOpenCodeAdapters(o.adaptersFile);
   let creating = 0;
   const v1 = createOpenCodeCatalogue(ctx, {
@@ -136,7 +152,18 @@ export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatal
     create: async (cwd, initial, opts) => {
       creating++;
       try {
-        return await (await known()).create(cwd, initial, opts);
+        const adapter = await known();
+        if (initial.model && initial.model !== "default" && (runningProfile || o.hasProfile?.())) {
+          await srv.ensure(adapter === v2 ? 2 : 1).catch((err) => {
+            if (err instanceof OpenCodeError) throw new EngineError(err.code, err.message);
+            throw err;
+          });
+          const profile = runningProfile;
+          if (profile && !profile.models.some((m) => `${openCodeProviderId(profile)}/${m.id}` === initial.model)) {
+            throw new EngineError("bad_model", "Choose a model from the active OpenCode endpoint.");
+          }
+        }
+        return await adapter.create(cwd, initial, opts);
       } finally {
         creating--;
         v1.settled?.();
@@ -179,9 +206,7 @@ export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatal
     agents: async (cwd) => (await known()).agents(cwd),
     models: async (cwd) => {
       const models = await (await known()).models(cwd);
-      const selected = o.profileModel?.();
-      if (!selected || !models.some((m) => m.value === selected)) return models;
-      return models.map((m) => m.value === "default" ? { ...m, profileDefault: true } : m);
+      return runningProfile ? profileModelRows(runningProfile, "opencode", models) : models;
     },
     oneShot: async (r) => (await known()).oneShot!(r),
     // A leftover Aside is looked up in OpenCode: while the server is down that waits for its start (GH-945).

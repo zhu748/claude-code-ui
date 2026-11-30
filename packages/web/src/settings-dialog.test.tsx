@@ -1348,25 +1348,25 @@ it("Sides group: a version mismatch shows its text; Update (side.updateRemote) o
   expect(calls.slice(n)).toContainEqual({ type: "side.updateRemote", side: "ssh:old" });
 });
 
-it("Appearance (GH-510): Language offers System, English, Tiếng Việt; a pick applies at once and is kept", async () => {
-  localStorage.clear();
+it("Appearance: Language offers System and the shipped languages; a pick applies at once and is kept", async () => {
+  const { setLocalePref } = await import("./i18n.ts");
+  await act(() => setLocalePref("system"));
   const { q } = await render();
   expect(q("settings-language")!.textContent).toContain("System");
   await act(async () => q("settings-language")!.click());
-  expect([...document.querySelectorAll('[data-testid^="settings-language-"][role=option]')].map((i) => i.textContent)).toEqual(["System", "English", "Tiếng Việt"]);
+  expect([...document.querySelectorAll('[data-testid^="settings-language-"][role=option]')].map((i) => i.textContent)).toEqual(["System", "简体中文", "English", "Tiếng Việt"]);
   await act(async () => q("settings-language-vi")!.click());
   expect(document.documentElement.lang).toBe("vi");
   expect(localStorage.getItem("claude-ui.locale")).toBe("vi");
   expect(q("settings-language")!.textContent).toContain("Tiếng Việt");
   expect(document.getElementById("settings-language-label")!.textContent).toBe("Ngôn ngữ");
-  const { setLocalePref } = await import("./i18n.ts");
-  act(() => setLocalePref("system"));
+  await act(() => setLocalePref("system"));
   expect(document.getElementById("settings-language-label")!.textContent).toBe("Language");
 });
 
 it("renders Vietnamese: group list, daemon rows with their hints, and select labels", async () => {
   const { setLocalePref } = await import("./i18n.ts");
-  act(() => setLocalePref("vi"));
+  await act(() => setLocalePref("vi"));
   try {
     const { q, pick } = await render();
     expect(q("settings-groups")!.textContent).toContain("Giao diện");
@@ -1378,13 +1378,13 @@ it("renders Vietnamese: group list, daemon rows with their hints, and select lab
     expect(q("settings-dialog")!.textContent).toContain("Chỉ tín hiệu");
     expect(q("settings-send-mode")!.textContent).toContain("Điều hướng lượt");
   } finally {
-    act(() => setLocalePref("system"));
+    await act(() => setLocalePref("system"));
   }
 });
 
 it("Vietnamese Orchestration shows Close finished workers on with its translated label and the stall row", async () => {
   const { setLocalePref } = await import("./i18n.ts");
-  act(() => setLocalePref("vi"));
+  await act(() => setLocalePref("vi"));
   try {
     const { q, pick } = await render();
     await pick("orchestration");
@@ -1392,7 +1392,7 @@ it("Vietnamese Orchestration shows Close finished workers on with its translated
     expect(q("settings-orchestration-closeFinished")?.getAttribute("aria-checked")).toBe("true");
     expect(document.querySelector('label[for="settings-orchestration-stallMinutes"]')?.textContent).toBe("Cảnh báo treo sau (phút)");
   } finally {
-    act(() => setLocalePref("system"));
+    await act(() => setLocalePref("system"));
   }
 });
 

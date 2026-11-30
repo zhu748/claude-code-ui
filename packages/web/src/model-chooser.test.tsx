@@ -83,6 +83,17 @@ it("a short list has no search field", async () => {
   expect(options()).toHaveLength(3);
 });
 
+it("shows the context badge in a small list and searches by context in a long list", async () => {
+  const items = [{ ...many[0]!, badge: "1M" }, ...many.slice(1)];
+  await mount(items.slice(0, 3));
+  expect(options().filter((option) => option?.includes("1M"))).toHaveLength(1);
+  await act(async () => root!.unmount());
+  await mount(items);
+  await type("1m");
+  expect(options()).toEqual([expect.stringContaining("Alpha Pro")]);
+  expect(options()[0]).toContain("1M");
+});
+
 const withFooter = (onConnect = vi.fn()) => (close: () => void) => <ModelFooter error="499" onRetry={() => {}} onConnect={onConnect} close={close} />;
 const footerEl = () => document.querySelector<HTMLElement>('[data-slot="select-footer"]');
 

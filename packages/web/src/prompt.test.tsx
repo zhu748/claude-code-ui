@@ -131,6 +131,20 @@ it("narrow screen: the toolbar choosers wrap to a second row instead of shrinkin
   expect($("prompt-toolbar")!.className).not.toMatch(/(^| )h-\d/);
 });
 
+it("a configured endpoint offers only actual models, without the Default alias or the previous session model", async () => {
+  const chosen = { value: "gateway-large", displayName: "Gateway Large", description: "Gateway", group: "Gateway", profileDefault: true } as const;
+  const options = [{ ...chosen, value: "default" }, chosen, { value: "gateway-small", displayName: "Gateway Small", description: "Gateway", group: "Gateway" }];
+  const { $, rerender } = await render({ models: options });
+  const chooser = $("session-model")!;
+  expect(chooser.textContent).toContain("Gateway Large");
+  await act(async () => chooser.click());
+  const rows = () => [...document.querySelectorAll('[role="option"]')];
+  expect(rows().map((row) => row.textContent)).toEqual(["Gateway Large · Default model", "Gateway Small"]);
+  await rerender({ models: options, session: { id: "s1", cwd: "/tmp", state: "idle", model: "fable", permissionMode: "default", effort: "default", permissionModes: ["default"] } });
+  expect(chooser.textContent).toContain("Choose a model from this endpoint");
+  expect(rows().map((row) => row.textContent)).not.toContain("fable");
+});
+
 it("the model picker drops the parenthesised note where short, and ring + send sit in a right group", async () => {
   expect(["Default (recommended)", "Sonnet 5.5", "Opus 5.5 (1M context)", "(x)"].map(shortModel)).toEqual(["Default model", "Sonnet 5.5", "Opus 5.5 (1M context)", "(x)"]);
   const view = applyEvent(emptySession(), { type: "event", sessionId: "s1", seq: 1, part: { type: "context_usage", id: "context_usage", usage: { totalTokens: 100, maxTokens: 1000, percentage: 10, categories: [] } } });

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import type { AttachmentDownloadResult, AttachmentListResult, PageResult, PushPayload, ServerMessage, Snapshot } from "@claude-ui/protocol";
+import type { AttachmentDownloadResult, AttachmentListResult, CliProfilesResult, PageResult, PushPayload, ServerMessage, Snapshot } from "@claude-ui/protocol";
 import { ALL_CAPABILITIES, MAX_TERMINAL_INPUT_BYTES, MAX_UPLOAD_BYTES, PAGE_TURNS, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL } from "@claude-ui/protocol";
 import { ARTIFACT_ASSET_HEADERS, ARTIFACT_HEADERS } from "../src/artifact-preview.ts";
 import { VISUALIZE_CSP, VISUALIZE_SHELL } from "../src/visualize.ts";
@@ -744,6 +744,54 @@ describe("daemon", () => {
     expect(await c.request({ type: "models.list" })).toMatchObject({ result: { models } });
     expect(calls.length).toBe(before + 1);
     d.close();
+  });
+
+  it("applies Claude runtime switches to the SDK and lists the profile's context windows", async () => {
+    const d = createDaemon({ webRoot, token, roots: [webRoot], query: fakeQuery as never, history: { listSessions: (async () => []) as never } as never });
+    await new Promise<void>((r) => d.listen(0, "127.0.0.1", r));
+    const c = await client((d.address() as AddressInfo).port);
+    try {
+      expect(await c.request({ type: "cli.configure", engine: "claude", change: { action: "runtime", runtime: {
+        disableAutoUpdate: true, disableWebSearch: true, disableWebFetch: true, autoCompact: true, compactWindow: 200_000,
+      } } })).toMatchObject({ type: "reply", result: { presetOptions: true } });
+      expect(await c.request({ type: "models.list" })).toMatchObject({ type: "reply" });
+      expect(calls.at(-1)).toMatchObject({
+        disallowedTools: ["WebSearch", "WebFetch"],
+        settings: { autoCompactEnabled: true, env: { DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000" } },
+      });
+      const profile = {
+        name: "Gateway", endpoint: "https://gateway.example.com", auth: "apiKey", format: "anthropic",
+        defaultModel: "model[1m]", models: [{ id: "model[1m]", name: "Large model" }, { id: "small", context: 200_000 }],
+      } as const;
+      const saved = await c.request({ type: "cli.configure", engine: "claude", change: { action: "save", profile: { ...profile, models: [...profile.models] }, key: "test-secret" } });
+      const { id } = (saved as { result: CliProfilesResult }).result.engines.claude.profiles[0]!;
+      expect(await c.request({ type: "cli.configure", engine: "claude", change: { action: "select", id } })).toMatchObject({ type: "reply" });
+      expect(await c.request({ type: "models.list" })).toMatchObject({
+        result: { models: [
+          { value: "default", profileDefault: true, contextWindow: 1_000_000 },
+          { value: "model[1m]", displayName: "Large model", contextWindow: 1_000_000, profileDefault: true },
+          { value: "small", contextWindow: 200_000 },
+        ] },
+      });
+      expect(await c.request({ type: "session.create", cwd: webRoot, model: "fable" })).toMatchObject({ type: "error", code: "bad_model" });
+      expect(await c.request({ type: "session.create", cwd: webRoot, model: "sonnet" })).toMatchObject({ type: "reply" });
+      const other = { ...profile, endpoint: "https://other.example.com:8443", models: [{ id: "other-model", context: 420_123 }], defaultModel: "other-model" };
+      const second = await c.request({ type: "cli.configure", engine: "claude", change: { action: "save", profile: other, key: "test-other" } });
+      const secondId = (second as { result: CliProfilesResult }).result.engines.claude.profiles[1]!.id;
+      await c.request({ type: "cli.configure", engine: "claude", change: { action: "select", id: secondId } });
+      expect(await c.request({ type: "models.list" })).toMatchObject({ result: { models: [{ value: "default" }, { value: "other-model", profileDefault: true, contextWindow: 420_123 }] } });
+      const created = await c.request({ type: "session.create", cwd: webRoot, model: "other-model" });
+      const sessionId = (created as { result: { session: { id: string } } }).result.session.id;
+      expect(await c.request({ type: "session.prompt", sessionId, text: "hello" })).toMatchObject({ type: "reply" });
+      expect(calls.find((options) => options.sessionId === sessionId)).toMatchObject({
+        model: "other-model", env: { ANTHROPIC_BASE_URL: "https://other.example.com:8443" },
+      });
+      await c.request({ type: "cli.configure", engine: "claude", change: { action: "select", id: null } });
+      expect(await c.request({ type: "models.list" })).toMatchObject({ result: { models } });
+    } finally {
+      c.ws.close();
+      d.close();
+    }
   });
 
   it("creates a session with a model and switches it with session.setModel; its CLI starts on the first prompt", async () => {

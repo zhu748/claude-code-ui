@@ -8,7 +8,7 @@ import { asideForkPoint } from "./aside.ts";
 import { CLAUDE_CAPABILITIES, claudeEngine } from "./claude-engine.ts";
 import { readDefaultMode } from "./default-mode.ts";
 import { projectOverrides } from "./project-overrides.ts";
-import { isModel, type CatalogueContext, type CatalogueList, type EngineCatalogue, type ListCtx } from "./engine-catalogue.ts";
+import { EngineError, isModel, type CatalogueContext, type CatalogueList, type EngineCatalogue, type ListCtx } from "./engine-catalogue.ts";
 import { lastEntryTime, mapLimit } from "./session-scan.ts";
 import { Session, transcriptModel, type SessionSettings, type Transcript } from "./session.ts";
 import { interleaveRuns } from "./transcript.ts";
@@ -109,6 +109,7 @@ export type ClaudeDeps = {
   sessionCwd(cwd: string): string;
   /** The model list of the Claude account of `cwd`'s Project (the global account without a folder). */
   modelList(cwd?: string): Promise<ModelInfo[]>;
+  profileModels?(): ModelInfo[] | undefined;
   /** Quick compact: the session's uploads folder (the CLI reads it without a prompt; the digest's files go in it) and the env of the Project's Claude account for the summary turn. */
   uploadDir?(id: string): string | undefined;
   claudeEnvFor?(cwd: string): NodeJS.ProcessEnv;
@@ -222,6 +223,12 @@ export function createClaudeCatalogue(ctx: CatalogueContext, d: ClaudeDeps): Eng
     create: async (cwd, initial, o) => {
       // No await before this check and the new Session: a removal may have started during the caller's awaits (no live session in a deleted directory).
       if (ctx.isRemoving(cwd) || !existsSync(cwd)) return undefined;
+      const profile = d.profileModels?.();
+      // These aliases resolve through the active profile's ANTHROPIC_DEFAULT_*_MODEL settings.
+      const gatewayAlias = initial.model && /^(haiku|sonnet|opus)(\[1m\])?$/i.test(initial.model);
+      if (profile && initial.model && !gatewayAlias && !profile.some((row) => row.value === initial.model)) {
+        throw new EngineError("bad_model", "Choose a model from the active Claude Code endpoint.");
+      }
       // The draft token of the new-session tab's uploads: the session gets their id, and with it their folder (one claim per token).
       const claimed = typeof o?.draft === "string" ? d.claimUpload(o.draft) : undefined;
       if (o?.draft !== undefined && !claimed) console.log("session.create: draft uploads not claimed");

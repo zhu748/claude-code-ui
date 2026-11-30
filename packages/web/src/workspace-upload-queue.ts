@@ -1,4 +1,4 @@
-import { CHUNK_BYTES, copyName, type ChunkedUploadAction, type WorkspaceUploadResult } from "@claude-ui/protocol";
+import { CHUNK_BYTES, MIN_WORKSPACE_UPLOAD_CHUNK_BYTES, copyName, type ChunkedUploadAction, type WorkspaceUploadResult } from "@claude-ui/protocol";
 import type { connect, Request, RequestError } from "./client.ts";
 import { treeClipboard } from "./tree-clipboard.ts";
 import { chooseChunkSize, createChunkTransfer, fileUploadSource, isUploadConnectionError, sampleUpload, uploadError, uploadId, uploadTimeout } from "./chunked-upload.ts";
@@ -28,16 +28,26 @@ export type UploadJob = {
 const STORAGE_PREFIX = "claude-ui.workspace-upload.";
 const EMPTY: readonly UploadJob[] = [];
 function restore(prefix: string, storage?: Storage) {
+  if (!storage) return [];
+  let keys: string[];
+  try { keys = Object.keys(storage); } catch { return []; }
   const jobs: UploadJob[] = [];
-  try {
-    for (const key of Object.keys(storage ?? {})) {
-      if (!key.startsWith(prefix)) continue;
-      const job = JSON.parse(storage!.getItem(key) ?? "null") as UploadJob | null;
-      if (!job || !/^[a-f0-9]{32}$/.test(job.id) || key !== prefix + job.id) continue;
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    try {
+      const job = JSON.parse(storage.getItem(key) ?? "null") as UploadJob | null;
+      if (!job || typeof job.id !== "string" || !/^[a-f0-9]{32}$/.test(job.id) || key !== prefix + job.id ||
+        typeof job.dir !== "string" || !job.dir || typeof job.side !== "string" || !job.side || typeof job.name !== "string" || !job.name ||
+        !Number.isSafeInteger(job.size) || job.size < 0 || !Number.isSafeInteger(job.offset) || job.offset < 0 || job.offset > job.size ||
+        (job.chunkBytes !== undefined && (!Number.isSafeInteger(job.chunkBytes) || job.chunkBytes < MIN_WORKSPACE_UPLOAD_CHUNK_BYTES || job.chunkBytes > CHUNK_BYTES)) ||
+        (job.sample !== undefined && (typeof job.sample !== "string" || !/^[a-f0-9]{64}$/.test(job.sample))) ||
+        (job.output !== undefined && typeof job.output !== "string") ||
+        (job.copy !== undefined && (!Number.isSafeInteger(job.copy) || job.copy < 1)) ||
+        (job.replace !== undefined && typeof job.replace !== "boolean") || job.phase === "done") continue;
       jobs.push({ ...job, phase: job.phase === "cancelling" ? "cancelling" : "needsFile" });
+    } catch {
+      // A damaged checkpoint must not hide the other recoverable uploads.
     }
-  } catch {
-    // A browser with unavailable storage can still resume while the page is open.
   }
   return jobs;
 }

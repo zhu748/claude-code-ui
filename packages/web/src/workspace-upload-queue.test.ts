@@ -7,6 +7,22 @@ import { createWorkspaceUploadQueue } from "./workspace-upload-queue.ts";
 
 afterEach(() => localStorage.clear());
 
+it("restores valid checkpoints even when another saved upload is corrupted", () => {
+  const scope = "mixed-records";
+  const durableId = "a".repeat(32);
+  const prefix = `claude-ui.workspace-upload.${scope}.`;
+  localStorage.setItem(prefix + "b".repeat(32), "{");
+  localStorage.setItem(prefix + "c".repeat(32), JSON.stringify({
+    id: "c".repeat(32), dir: "/work", side: LOCAL_SIDE, name: "invalid.bin", size: 10, offset: 11,
+  }));
+  localStorage.setItem(prefix + durableId, JSON.stringify({
+    id: durableId, dir: "/work", side: LOCAL_SIDE, name: "document.bin", size: 20, offset: 10, phase: "uploading",
+  }));
+  expect(createWorkspaceUploadQueue(scope, localStorage).get()).toEqual([
+    expect.objectContaining({ id: durableId, phase: "needsFile", offset: 10, dir: "/work" }),
+  ]);
+});
+
 it("continues from the daemon's offset after a lost reply and keeps the original destination", async () => {
   const queue = createWorkspaceUploadQueue("lost-reply", localStorage);
   const file = new File([new Uint8Array(CHUNK_BYTES + 13)], "large.bin") as globalThis.File;

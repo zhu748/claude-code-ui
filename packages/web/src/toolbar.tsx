@@ -9,6 +9,7 @@ import { count, offer } from "./recommendations.ts";
 import type { SendMode } from "./send-mode.ts";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { ALL_CAPABILITIES, permissionModesFor, type AgentInfo, type ContextUsage, type Effort, type EngineCapabilities, type ModelInfo, type PermissionMode } from "@claude-ui/protocol";
+import { profileDefaultModel, selectableModels, tokenWindowLabel } from "./model-catalogue.ts";
 import { usePhone } from "./lib/use-narrow.ts";
 import { SlotImage, useSendIcon } from "./slots.tsx";
 import { ContextMeter } from "./context-meter.tsx";
@@ -86,7 +87,17 @@ const runs = <T extends string>(items: ChooserItem<T>[]) =>
 export const ROW = "min-h-7 cursor-pointer gap-2 rounded-sm py-1 pr-8 pl-3 font-normal pointer-coarse:min-h-11 data-[selected]:font-medium";
 
 /** `group`: consecutive items of one group sit under its label (OpenCode: the provider). */
-export type ChooserItem<T extends string> = { value: T; label: string; trigger?: ReactNode; description?: string; group?: string };
+export type ChooserItem<T extends string> = { value: T; label: string; trigger?: ReactNode; description?: string; group?: string; badge?: string; resolvedModel?: string };
+
+function ChoiceLabel({ item }: { item: ChooserItem<string> }) {
+  if (!item.badge) return <span className="truncate">{item.label}</span>;
+  return (
+    <span className="flex w-full min-w-0 items-center gap-2">
+      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+      <span className="shrink-0 rounded border border-border px-1.5 text-xs tabular-nums">{item.badge}</span>
+    </span>
+  );
+}
 
 export function Chooser<T extends string>({
   label,
@@ -97,6 +108,7 @@ export function Chooser<T extends string>({
   testId,
   className = "",
   footer,
+  placeholder,
 }: {
   label: string;
   /** Below the groups, not an option (GH-679: the model picker's link to the providers); gets a function that closes the popup. */
@@ -107,10 +119,11 @@ export function Chooser<T extends string>({
   icon?: ReactNode;
   testId: string;
   className?: string;
+  placeholder?: string;
 }) {
   const current = items.find((i) => i.value === value);
   // The name starts with the visible text (WCAG 2.5.3 Label in Name), then says what the control sets.
-  const visible = typeof current?.trigger === "string" ? current.trigger : (current?.label ?? value);
+  const visible = typeof current?.trigger === "string" ? current.trigger : (current?.label ?? placeholder ?? value);
   // Typeahead on a closed trigger commits with reason "none", like the reset below; it is told apart by the key press
   // on the trigger in the same task (Base UI matches synchronously in its keydown handler).
   const typed = useRef(false);
@@ -131,22 +144,22 @@ export function Chooser<T extends string>({
           typed.current = true;
           setTimeout(() => (typed.current = false));
         }}
-        aria-label={`${visible}, ${label}`} title={`${label}: ${current?.label ?? value}`} data-testid={testId} className={`${GHOST} min-w-0 ${className}`}>
+        aria-label={`${visible}, ${label}`} title={`${label}: ${current?.label ?? placeholder ?? value}`} data-testid={testId} className={`${GHOST} min-w-0 ${className}`}>
         {icon}
-        <SelectValue className="truncate">{(v: T) => items.find((i) => i.value === v)?.trigger ?? items.find((i) => i.value === v)?.label ?? v}</SelectValue>
+        <SelectValue className="truncate">{current?.trigger ?? current?.label ?? placeholder ?? value}</SelectValue>
       </SelectTrigger>
       {/* OpenCode menu-v2: 2px padding, radius 12 (Select popup); item 28px (44px on touch), padding 0 12px, radius 4; selected item weight 530 in the accent colour.
           `data-[selected]`: Base UI sets data-selected="", shadcn's data-selected: variant needs "true". */}
-      <SelectContent alignItemWithTrigger={false} side="top" align="start" className="max-h-[min(20rem,var(--available-height))] w-auto min-w-44 p-0.5" footer={footer?.(() => setOpen(false))}>
+      <SelectContent alignItemWithTrigger={false} side="top" align="start" className="max-h-[min(20rem,var(--available-height))] w-auto min-w-44 max-w-[calc(100vw-32px)] p-0.5" footer={footer?.(() => setOpen(false))}>
         {runs(items).map(([group, run]) => {
           const rows = run.map((i) => (
             <SelectItem
               key={i.value}
               value={i.value}
               title={i.description}
-              className="h-7 cursor-pointer gap-2 rounded-sm py-0 pr-8 pl-3 font-normal pointer-coarse:h-11 data-[selected]:font-medium data-[selected]:**:text-info!"
+              className="h-7 cursor-pointer gap-2 rounded-sm py-0 pr-8 pl-3 font-normal pointer-coarse:h-11 data-[selected]:font-medium data-[selected]:**:text-info! [&>[data-slot=select-item-text]]:min-w-0"
             >
-              {i.label}
+              <ChoiceLabel item={i} />
             </SelectItem>
           ));
           return group === undefined ? rows : (
@@ -165,7 +178,7 @@ export function Chooser<T extends string>({
 export type ModelFooterProps = { error?: string; onRetry: () => void; onConnect: () => void };
 
 /** The picker footer: why the list failed (with Retry), and the way to connect a provider, which closes the picker. */
-export function ModelFooter({ error, onRetry, onConnect, close }: ModelFooterProps & { close: () => void }) {
+export function ModelFooter({ error, onRetry, onConnect, close, profile }: ModelFooterProps & { close: () => void; profile?: boolean }) {
   const t = useT();
   const row = "h-7 w-full cursor-pointer justify-start gap-2 rounded-sm px-3 text-sm font-normal text-muted-foreground pointer-coarse:h-11";
   return (
@@ -180,7 +193,7 @@ export function ModelFooter({ error, onRetry, onConnect, close }: ModelFooterPro
       )}
       <Button type="button" variant="ghost" size="sm" data-testid="models-connect" className={row} onClick={() => (close(), onConnect())}>
         <PlugIcon aria-hidden className="size-4" />
-        {t("app.toolbar.modelsConnect")}
+        {t(profile ? "app.toolbar.manageProfiles" : "app.toolbar.modelsConnect")}
       </Button>
     </div>
   );
@@ -190,17 +203,17 @@ export function ModelFooter({ error, onRetry, onConnect, close }: ModelFooterPro
 export const SEARCH_FROM = 8;
 
 /** Model chooser (GH-680): the Chooser's trigger and rows, plus a search field in the popup over the model name, id and provider. Below SEARCH_FROM items it is a plain Chooser (no field to find a model among a few). */
-export function ModelChooser(props: { label: string; value: string; items: ChooserItem<string>[]; onChange: (v: string) => void; testId: string; className?: string; /** GH-679: below the list, pinned outside the scroll area, also while the search finds nothing; gets a function that closes the popup. */ footer?: (close: () => void) => ReactNode }) {
+export function ModelChooser(props: { label: string; value: string; items: ChooserItem<string>[]; onChange: (v: string) => void; testId: string; className?: string; placeholder?: string; /** GH-679: below the list, pinned outside the scroll area, also while the search finds nothing; gets a function that closes the popup. */ footer?: (close: () => void) => ReactNode }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   if (props.items.length < SEARCH_FROM) return <Chooser {...props} />;
-  const { label, value, items, onChange, testId, className = "", footer } = props;
+  const { label, value, items, onChange, testId, className = "", footer, placeholder } = props;
   const current = items.find((i) => i.value === value);
-  const visible = typeof current?.trigger === "string" ? current.trigger : (current?.label ?? value);
+  const visible = typeof current?.trigger === "string" ? current.trigger : (current?.label ?? placeholder ?? value);
   const groups = runs(items).map(([group, run]) => ({ value: `${group ?? ""}:${run[0]!.value}`, name: group, items: run }));
   const matches = (i: ChooserItem<string>, q: string) => {
     const n = q.trim().toLowerCase();
-    return !n || [i.label, i.value, i.group ?? ""].some((x) => x.toLowerCase().includes(n));
+    return !n || [i.label, i.value, i.group, i.badge, i.resolvedModel].some((x) => x?.toLowerCase().includes(n));
   };
   return (
     <Combobox.Root
@@ -214,8 +227,8 @@ export function ModelChooser(props: { label: string; value: string; items: Choos
       filter={matches}
       autoHighlight
     >
-      <Combobox.Trigger aria-label={`${visible}, ${label}`} title={`${label}: ${current?.label ?? value}`} data-testid={testId} className={`${GHOST} flex min-w-0 items-center justify-between ${className}`}>
-        <span className="truncate">{current?.trigger ?? current?.label ?? value}</span>
+      <Combobox.Trigger aria-label={`${visible}, ${label}`} title={`${label}: ${current?.label ?? placeholder ?? value}`} data-testid={testId} className={`${GHOST} flex min-w-0 items-center justify-between ${className}`}>
+        <span className="truncate">{current?.trigger ?? current?.label ?? placeholder ?? value}</span>
         <ChevronDownIcon aria-hidden className="pointer-events-none size-4 shrink-0 text-muted-foreground" />
       </Combobox.Trigger>
       <Combobox.Portal>
@@ -245,7 +258,7 @@ export function ModelChooser(props: { label: string; value: string; items: Choos
                         title={i.description}
                         className="relative flex h-7 w-full cursor-pointer items-center gap-2 rounded-sm py-0 pr-8 pl-3 font-normal outline-hidden select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-[selected]:font-medium data-[selected]:text-info pointer-coarse:h-11"
                       >
-                        <span className="truncate">{i.label}</span>
+                        <ChoiceLabel item={i} />
                         <Combobox.ItemIndicator className="pointer-events-none absolute right-2 flex size-4 items-center justify-center">
                           <CheckIcon aria-hidden className="size-4" />
                         </Combobox.ItemIndicator>
@@ -346,19 +359,25 @@ export function PromptToolbar(props: {
 }) {
   const t = useT();
   const file = useRef<HTMLInputElement>(null);
-  // Keep the current value selectable while the list loads or if it is not in the list.
-  const models = props.models.some((m) => m.value === props.model) ? props.models : [{ value: props.model, displayName: props.model, description: "" }, ...props.models];
-  const efforts = effortOptions(props.models, props.model, props.caps);
+  const profile = profileDefaultModel(props.models);
+  const model = props.model === "default" && profile ? profile.value : props.model;
+  const missing = !props.models.some((m) => m.value === model);
+  // The native picker keeps unlisted models. A configured endpoint offers only its saved models.
+  const models: ModelInfo[] = profile ? selectableModels(props.models) : missing ? [{ value: model, displayName: model, description: "" }, ...props.models] : props.models;
+  const placeholder = profile && missing ? t("app.toolbar.profileModelUnavailable") : undefined;
+  const efforts = effortOptions(props.models, model, props.caps);
   const phone = usePhone();
   const showAgents = !!props.onAgent && !!props.caps?.agents;
   const effort = efforts.includes(props.effort) ? props.effort : "default";
   const modelItems = models.map((m) => ({
     value: m.value,
-    label: m.displayName,
+    label: m.profileDefault ? `${m.displayName} · ${t("settings.cli.defaultModel")}` : m.displayName,
     description: m.description,
     group: m.group,
+    badge: m.contextWindow ? tokenWindowLabel(m.contextWindow) : undefined,
+    resolvedModel: m.resolvedModel,
     trigger:
-      shortModel(m.displayName) === m.displayName ? undefined : (
+      m.profileDefault ? m.displayName : shortModel(m.displayName) === m.displayName ? undefined : (
         <span>
           <span className="sm:hidden">{shortModel(m.displayName)}</span>
           <span className="max-sm:hidden">{m.displayName}</span>
@@ -408,12 +427,12 @@ export function PromptToolbar(props: {
           </button>
         )}
         {phone ? (
-          <SettingsChip {...props} models={models} efforts={efforts} effort={effort} modelFooter={props.modelFooter} modelItems={modelItems} showAgents={showAgents} />
+          <SettingsChip {...props} model={model} models={models} placeholder={placeholder} efforts={efforts} effort={effort} modelFooter={props.modelFooter} modelItems={modelItems} showAgents={showAgents} profile={!!profile} />
         ) : (
           <>
             {showAgents && <AgentPicker agent={props.agent ?? DEFAULT_AGENT} agents={props.agentList ?? []} onAgent={props.onAgent!} onRetry={props.agentsFailed ? props.onRetryAgents : undefined} />}
             <ModePicker mode={props.mode} modes={props.modes} onMode={props.onMode} cycles={!showAgents} />
-            <ModelChooser label={t("app.toolbar.model")} testId="session-model" value={props.model} onChange={props.onModel} items={modelItems} className="max-w-55" footer={props.modelFooter && ((close) => <ModelFooter {...props.modelFooter!} close={close} />)} />
+            <ModelChooser label={t("app.toolbar.model")} testId="session-model" value={model} placeholder={placeholder} onChange={props.onModel} items={modelItems} className="max-w-55" footer={props.modelFooter && ((close) => <ModelFooter {...props.modelFooter!} profile={!!profile} close={close} />)} />
             {efforts.length > 0 && <EffortPicker efforts={efforts} effort={effort} onEffort={props.onEffort} />}
           </>
         )}
@@ -433,14 +452,16 @@ function EffortPicker({ efforts, effort, onEffort, className = "shrink-0" }: { e
 }
 
 /** Phone toolbar (GH-166): mode, model and effort behind one chip, so the toolbar is one row. The chip always shows the permission mode (Plan and Bypass matter for safety); the popover stacks the three choosers. */
-function SettingsChip({ models, model, mode, modes, onMode, onModel, onEffort, efforts, effort, modelItems, modelFooter, showAgents, agent = DEFAULT_AGENT, agentList = [], onAgent, agentsFailed, onRetryAgents }: {
+function SettingsChip({ models, model, placeholder, mode, modes, onMode, onModel, onEffort, efforts, effort, modelItems, modelFooter, profile, showAgents, agent = DEFAULT_AGENT, agentList = [], onAgent, agentsFailed, onRetryAgents }: {
   modelFooter?: ModelFooterProps;
+  placeholder?: string;
+  profile: boolean;
   models: ModelInfo[]; model: string; mode: PermissionMode; modes: PermissionMode[]; onMode: (m: PermissionMode) => void; onModel: (m: string) => void; onEffort: (e: Effort) => void;
   efforts: Effort[]; effort: Effort; modelItems: ChooserItem<string>[]; showAgents: boolean; agent?: string; agentList?: AgentInfo[]; onAgent?: (a: string) => void; agentsFailed?: boolean; onRetryAgents?: () => void;
 }) {
   const t = useT();
   const Mode = MODE_LABEL[mode].Icon;
-  const name = models.find((m) => m.value === model)?.displayName ?? model;
+  const name = models.find((m) => m.value === model)?.displayName ?? placeholder ?? model;
   const visible = `${showAgents ? `${agentLabel(agent)} · ` : ""}${t(MODE_LABEL[mode].short)} · ${shortModel(name)}`;
   // The name starts with the visible text (WCAG 2.5.3), then lists every setting the chip opens.
   const label = `${t("app.toolbar.sessionSettingsLabel", { visible, mode: t(MODE_LABEL[mode].label), model: name })}${efforts.length ? t("app.toolbar.sessionSettingsEffort", { effort: t(EFFORT_LABEL[effort]) }) : ""}${showAgents ? t("app.toolbar.sessionSettingsAgent", { agent: agentLabel(agent) }) : ""}`;
@@ -460,7 +481,7 @@ function SettingsChip({ models, model, mode, modes, onMode, onModel, onEffort, e
           >
             {showAgents && <AgentPicker agent={agent} agents={agentList} onAgent={onAgent!} onRetry={agentsFailed ? onRetryAgents : undefined} shortcut={false} className={wide} />}
             <ModePicker mode={mode} modes={modes} onMode={onMode} shortcut={false} className={wide} />
-            <ModelChooser label={t("app.toolbar.model")} testId="session-model" value={model} onChange={onModel} items={modelItems} className={wide} footer={modelFooter && ((close) => <ModelFooter {...modelFooter} close={close} />)} />
+            <ModelChooser label={t("app.toolbar.model")} testId="session-model" value={model} placeholder={placeholder} onChange={onModel} items={modelItems} className={wide} footer={modelFooter && ((close) => <ModelFooter {...modelFooter} profile={profile} close={close} />)} />
             {efforts.length > 0 && <EffortPicker efforts={efforts} effort={effort} onEffort={onEffort} className={wide} />}
           </Popover.Popup>
         </Popover.Positioner>

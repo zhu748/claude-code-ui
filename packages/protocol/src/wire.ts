@@ -4,13 +4,15 @@ import type { HistSummary } from "./histogram.ts";
 
 /** A model an Engine offers (models.list). `value` goes to session.setModel; "default" = the Engine's default. */
 export type ModelInfo = {
-  /** A selected CLI profile supplies the default for a new session ahead of the project's last-used model. */
+  /** The selected profile's default model. A legacy Default alias can carry the same marker. */
   profileDefault?: true;
   value: string;
   /** The model id an alias `value` resolves to. */
   resolvedModel?: string;
   displayName: string;
   description: string;
+  /** Context window advertised by the engine or declared in its provider profile, in tokens. */
+  contextWindow?: number;
   /** Picker group label (OpenCode: the provider name). */
   group?: string;
   supportsEffort?: boolean;
@@ -645,7 +647,7 @@ export type ServerMessage =
   /** The terminal's shell exited (or it was closed); sent to every attached connection. The terminal is gone. */
   | { type: "terminal.exit"; terminalId: string; exitCode: number }
   /** To every connection when OpenCode read a changed provider set (after a login or logout): its model list is stale. */
-  | { type: "opencode.providersChanged" }
+  | { type: "opencode.providersChanged"; side?: string }
   /** To every connection of this daemon after `settings.set`. */
   | { type: "settings_changed"; settings: Settings; jiraToken?: boolean; jiraTokens?: string[]; claudeAccounts?: ClaudeAccountInfo[] }
   /** On connect: this daemon runs older code than is on disk (a source checkout changed after the start, or a newer install waits for a restart). `note` says which. */
@@ -653,7 +655,7 @@ export type ServerMessage =
   /** GH-518: the Hub's machine slept while a session ran; to every connection when found, the last one again to each new connection. */
   | { type: "daemon_slept"; at: number; gapMs: number }
   /** To every connection after a config write (e.g. `mcp.add`) in `cwd`: an open dialog of that project refreshes (`cwd` "" for addons: Hub-wide). `reloadFailed`: set when plugins were reloaded: the sessions whose reload failed (empty: none; restart banners then clear). */
-  | { type: "config.changed"; kind: ConfigKind; cwd: string; reloadFailed?: string[] }
+  | { type: "config.changed"; kind: ConfigKind; cwd: string; reloadFailed?: string[]; side?: string }
   /** A newer claude-ui is on npm: on connect and when a check finds it. */
   | { type: "update_available"; version: string; current: string }
   /** The update under way, to every connection; after an install failure `update_available` is sent again. */
@@ -1283,6 +1285,7 @@ export type CliProfile = {
   models: CliModel[];
   defaultModel: string;
   aliases?: { sonnet?: string; opus?: string; haiku?: string };
+  disableGatewayBetas?: boolean;
 };
 export type CliRuntime = {
   approval?: "dontAsk" | "bypassPermissions";
@@ -1292,6 +1295,18 @@ export type CliRuntime = {
   compactReserve?: number;
   maxOutput?: number;
   timeoutMs?: number;
+  assumedContext?: number;
+  disableAutoUpdate?: boolean;
+  disableExtraTraffic?: boolean;
+  disablePromptCaching?: boolean;
+  disableExtendedContext?: boolean;
+  disableWebSearch?: boolean;
+  disableWebFetch?: boolean;
+  enableWebSearch?: boolean;
+  disableAutoMemory?: boolean;
+  disableTelemetry?: boolean;
+  apiRetries?: number;
+  ignoreClaudePrompt?: boolean;
 };
 export type CliChange =
   | { action: "save"; profile: Omit<CliProfile, "id"> & { id?: string }; key?: string | null }
@@ -1301,6 +1316,8 @@ export type CliChange =
 export type CliProfilesResult = {
   engines: Record<Engine, { active: string | null; profiles: (CliProfile & { hasKey: boolean })[]; runtime: CliRuntime }>;
   allowBypass: boolean;
+  presetOptions?: true;
+  advancedOptions?: true;
   appliesWhenIdle?: boolean;
 };
 /** Spans of the daemon the monitor times (code constants; never a user value). */

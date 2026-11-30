@@ -85,7 +85,7 @@ import { artifactTitle, inlineTaskResult, inlineTaskTool } from "./tools.ts";
 import { MediaContext, restoreImages, type MediaLoader } from "./media.ts";
 import { Toast, ToastRegion } from "./toast.tsx";
 import { count, offer, offerAfterTurn, promptBusy, streak, seen as recSeen, setRecommendationHost } from "./recommendations.ts";
-import { createModelCatalogue, type ModelSource } from "./model-catalogue.ts";
+import { createModelCatalogue, profileDefaultModel, selectableModels, type ModelSource } from "./model-catalogue.ts";
 import { GHOST, MODE_LABEL, ModePicker, modesOf, nextAgent, nextMode, PromptToolbar, ROW, type ModelFooterProps, type SendState } from "./toolbar.tsx";
 import { activeCommand, asideOf, choose, isQuickCompact, dialogArg, dialogOf, insertSlash, matchCommands, withDialogCommands, type DialogName } from "./commands.ts";
 import { checkError, nextUpdate, undismissUpdate, UpdateToast, type UpdateInfo } from "./update.tsx";
@@ -382,6 +382,7 @@ export function App() {
   // config.changed count per project cwd: an open dialog of that project refreshes.
   // Settings dialog; `settingsChanged`: another client changed the settings (the open dialog reloads).
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsProfile, setSettingsProfile] = useState<{ engine: Engine; side?: string }>();
   // Project settings dialog (GH-894): the Project it acts on, kept after closing so the dialog stays mounted for its close and focus return.
   const [projectSettings, setProjectSettings] = useState<{ open: boolean; cwd: string; side?: string }>();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -550,11 +551,15 @@ export function App() {
     }
   }, [sidebarWidth]);
   // Model lists per Engine (ADR 0012): see model-catalogue.ts. A list of a folder on a side is per side (that side's OpenCode has its own providers).
-  const catalogue = useMemo(() => createModelCatalogue({ fetch: (engine, cwd) => client.current!.request<ModelsResult>({ type: "models.list", engine, ...(cwd && { cwd, ...sideArg(cwd) }) }).then((r) => r.models) }), [sideArg]);
+  const catalogue = useMemo(() => createModelCatalogue({
+    fetch: (engine, cwd, side) => client.current!.request<ModelsResult>({
+      type: "models.list", ...(engine !== DEFAULT_ENGINE && { engine }), ...(cwd && { cwd, ...sideArg(cwd) }), ...(side && { side }),
+    }).then((r) => r.models),
+  }), [sideArg]);
   // A state tick, not useSyncExternalStore: its sync-lane render would run effects (auto-close) ahead of the subscribe replies of the same connection.
-  const [, setCatalogueTick] = useState(0);
+  const [catalogueTick, setCatalogueTick] = useState(0);
   useEffect(() => catalogue.subscribe(() => setCatalogueTick((n) => n + 1)), [catalogue]);
-  const sourceOf = (engine: Engine, cwd?: string): ModelSource => ({ engine, capabilities: engineCapabilities({ engine, capabilities: enginesOf(cwd).find((e) => e.engine === engine)?.capabilities ?? ALL_CAPABILITIES }), side: cwd ? cwdSides[cwd] : undefined, cwd });
+  const sourceOf = (engine: Engine, cwd?: string): ModelSource => ({ engine, side: cwd ? cwdSides[cwd] : undefined, cwd });
   const modelsOf = (engine: Engine, cwd?: string) => catalogue.list(sourceOf(engine, cwd));
   /** The model picker's footer of an Engine with providers: a link to its settings, and the load error with Retry. */
   const modelFooterProps = (engine: Engine, cwd?: string) => {
@@ -563,8 +568,14 @@ export function App() {
   };
   const modelFooterOf = (engine: Engine, cwd?: string): ModelFooterProps | undefined => {
     const src = sourceOf(engine, cwd);
-    if (!src.capabilities.providers) return undefined;
-    return { error: catalogue.error(src), onRetry: () => catalogue.retry(src), onConnect: () => openSettingsGroup(engine) };
+    const error = catalogue.error(src);
+    const profile = profileDefaultModel(catalogue.list(src));
+    if (engine !== "opencode" && !error && !profile) return undefined;
+    return {
+      error,
+      onRetry: () => catalogue.retry(src),
+      onConnect: () => profile || engine === DEFAULT_ENGINE ? openSettingsGroup("cli-profiles", { engine, side: src.side ?? LOCAL_SIDE }) : openSettingsGroup(engine),
+    };
   };
   /** The engines a new session in `cwd` offers: its side's, else the hub's. */
   const enginesOf = (cwd?: string) => (cwd && sideEngines[cwdSides[cwd] ?? ""]) || engines;
@@ -1544,8 +1555,9 @@ export function App() {
         // The Claude login or account changed: the daemon dropped its model list.
         if (m.kind === "models") {
           setSettingsChanged((n) => n + 1);
-          catalogue.providersChanged(DEFAULT_ENGINE);
-          return void c.request<ModelsResult>({ type: "models.list" }).then((r) => catalogue.setDaemonList(r.models), () => {});
+          catalogue.providersChanged(DEFAULT_ENGINE, m.side);
+          if (!m.side || m.side === LOCAL_SIDE) catalogue.load({ engine: DEFAULT_ENGINE });
+          return;
         }
         setConfigChanged((c) => ({ ...c, [m.cwd]: (c[m.cwd] ?? 0) + 1 }));
         setReloadFailed((f) => nextReloadFailed(f, m.reloadFailed));
@@ -1561,10 +1573,7 @@ export function App() {
         setStale(undefined);
         catalogue.reconnected();
         // Models first: the subscribe replays come before later replies, and the toolbar needs the model names and effort levels.
-        c.request<ModelsResult>({ type: "models.list" }).then(
-          (r) => catalogue.setDaemonList(r.models),
-          (e: Error) => e.message !== "disconnected" && setError(`models: ${e.message}`),
-        );
+        catalogue.load({ engine: DEFAULT_ENGINE });
         c.request<SettingsResult>({ type: "settings.get" }).then((r) => (publishSettings(r.settings, "get"), setSettingsView(fromSettingsGet(r)))).catch(() => {});
         // View cache (GH-771): meta of another daemon stored: nothing of the cache applies, the page starts as without a cache. Without a hello (older daemon) nothing is known: keep.
         // An unknown stored meta (the load read timed out or failed) is read now; none stored (a first load) or unreadable: nothing to clear, only the meta is written.
@@ -1966,7 +1975,11 @@ export function App() {
     }
   }
   /** Settings opened at one group (the Create worktree modal's "Open Settings › Jira"). */
-  const openSettingsGroup = (id: string) => (saveSettingsGroup(id), setSettingsOpen(true));
+  const openSettingsGroup = (id: string, profile?: { engine: Engine; side?: string }) => {
+    setSettingsProfile(profile);
+    saveSettingsGroup(id);
+    setSettingsOpen(true);
+  };
   // The commit box asks for Settings › Git when Generate has no OpenCode model.
   useEffect(() => {
     const open: EventListener = (e) => openSettingsGroup(String((e as unknown as { detail?: string }).detail));
@@ -3218,8 +3231,11 @@ export function App() {
   // Under the overrides, the Project's last choice (daemon Settings projects.lastUsed), then the global last Engine.
   const lastChoice = lastUsedOf(settingsView?.projectLastUsed, cwdSides, draftProject, worktrees);
   const draftEngine = draftStart(draftOverrides, lastEngine, pick, lastChoice).engine;
-  const profileDefault = modelsOf(draftEngine, draftProject).some((m) => m.value === "default" && m.profileDefault);
-  const start = draftStart(draftOverrides, lastEngine, pick, lastChoice && profileDefault ? { ...lastChoice, model: undefined } : lastChoice);
+  const draftModels = modelsOf(draftEngine, draftProject);
+  const profileDefault = profileDefaultModel(draftModels);
+  const profileActive = profileDefault || draftModels.some((m) => m.value === "default" && m.profileDefault);
+  const start = draftStart(draftOverrides, lastEngine, pick, lastChoice && profileActive ? { ...lastChoice, model: undefined } : lastChoice);
+  if (profileDefault && (start.model === "default" || !draftModels.some((m) => m.value === start.model))) start.model = profileDefault.value;
   const engineEntry = enginesOf(draftProject).find((e) => e.engine === draftEngine);
   // An Engine whose modes include auto (it depends on the model): the start modes follow the model and the daemon config; another: the modes it lists.
   const modesFor = (engine: Engine, model: string) => {
@@ -3245,11 +3261,12 @@ export function App() {
   const planProject: PlanProject | undefined = projectScope
     ? { name: projectName(acct.project!), account: accountName(acct.key), globalName: accountName(globalKey.current), onGlobal: () => setProjectAccount(acct.project!, undefined), onSettings: () => setProjectSettings({ open: true, cwd: acct.project! }) }
     : undefined;
-  const meterUsage = projectScope ? (accountUsage[acct.key] ?? null) : plan;
-  const shownList = shownEngine ? modelsOf(shownEngine, shownCwd) : undefined;
+  const customClaude = (shownEngine ?? DEFAULT_ENGINE) === DEFAULT_ENGINE && modelsOf(DEFAULT_ENGINE, shownCwd).some((m) => m.profileDefault);
+  const meterUsage = customClaude ? null : projectScope ? (accountUsage[acct.key] ?? null) : plan;
+  const shownSide = shownCwd ? cwdSides[shownCwd] : undefined;
   useEffect(() => {
-    if (shownEngine && status === "connected") catalogue.load(sourceOf(shownEngine, shownCwd));
-  }, [shownEngine, shownCwd, status, shownList]); // a provider change drops the list: fetched again
+    if (shownEngine && status === "connected") catalogue.load({ engine: shownEngine, cwd: shownCwd, side: shownSide });
+  }, [catalogue, catalogueTick, shownEngine, shownCwd, shownSide, status]);
   // The settings default applies only where the draft's model offers it (auto needs support); else Ask.
   const defaultMode = cliMode?.cwd === draftProject && cliMode?.engine === draftEngine ? cliMode.mode : "default";
   const openCodeMode = draftEngine === "opencode" && (defaultMode === "dontAsk" || defaultMode === "bypassPermissions") && draftModes.includes(defaultMode) ? defaultMode : undefined;
@@ -3499,7 +3516,7 @@ export function App() {
           }
         }
       : undefined,
-    models: shownEngine ? modelsOf(shownEngine, shownCwd) : models,
+    models: selectableModels(shownEngine ? modelsOf(shownEngine, shownCwd) : models),
     canQuickOpen,
     newSession: () => newSession(),
     selectTab: open,
@@ -4824,7 +4841,7 @@ export function App() {
           onClose={() => setPlugins({ ...plugins, open: false })}
         /></OnFirstOpen>
       )}
-      <OnFirstOpen open={settingsOpen} fallback={<DialogFallback size="settings" />}><SettingsDialog onLogin={() => (setSettingsOpen(false), openLogin())} onProjectSettings={project ? () => (setSettingsOpen(false), setProjectSettings({ open: true, cwd: projectOf(project, worktrees) })) : undefined} project={project ? { cwd: projectOf(project, worktrees), name: projectName(projectOf(project, worktrees)), side: sideOfCwd(cwdSides, projectOf(project, worktrees)) } : undefined} update={update} onCheckUpdate={checkUpdate} sides={sides} docker={docker} push={{ on: pushOn, supported: pushSupported(), busy: pushBusy, error: pushError, toggle: () => void togglePush() }} open={settingsOpen} changed={settingsChanged} request={(m) => client.current!.request(m)} onClose={() => setSettingsOpen(false)} tabGrouping={grouping} onTabGrouping={changeGrouping} onRestartGuide={() => startGuide("settings")} onTerminalPosition={(a) => (a !== "main" && leaveMain("terminal"), saveTerminalDock(a))} tabCompact={compact} onTabCompact={changeCompact} tabAutoClose={autoClose} onTabAutoClose={changeAutoClose} onShortcuts={() => (setSettingsOpen(false), setShortcutsOpen(true))} onAddons={() => (setSettingsOpen(false), setAddonsOpen(true))} onProvidersChanged={catalogue.providersChanged} /></OnFirstOpen>
+      <OnFirstOpen open={settingsOpen} fallback={<DialogFallback size="settings" />}><SettingsDialog cliProfile={settingsProfile} onLogin={() => (setSettingsOpen(false), openLogin())} onProjectSettings={project ? () => (setSettingsOpen(false), setProjectSettings({ open: true, cwd: projectOf(project, worktrees) })) : undefined} project={project ? { cwd: projectOf(project, worktrees), name: projectName(projectOf(project, worktrees)), side: sideOfCwd(cwdSides, projectOf(project, worktrees)) } : undefined} update={update} onCheckUpdate={checkUpdate} sides={sides} docker={docker} push={{ on: pushOn, supported: pushSupported(), busy: pushBusy, error: pushError, toggle: () => void togglePush() }} open={settingsOpen} changed={settingsChanged} request={(m, options) => client.current!.request(m, options)} onClose={() => (setSettingsOpen(false), setSettingsProfile(undefined))} tabGrouping={grouping} onTabGrouping={changeGrouping} onRestartGuide={() => startGuide("settings")} onTerminalPosition={(a) => (a !== "main" && leaveMain("terminal"), saveTerminalDock(a))} tabCompact={compact} onTabCompact={changeCompact} tabAutoClose={autoClose} onTabAutoClose={changeAutoClose} onShortcuts={() => (setSettingsOpen(false), setShortcutsOpen(true))} onAddons={() => (setSettingsOpen(false), setAddonsOpen(true))} onProvidersChanged={catalogue.providersChanged} /></OnFirstOpen>
       {(viewer || shown) && client.current && (
         <OnFirstOpen open={!!viewer} fallback={<DialogFallback size="large" />}><ViewerDialog
           target={viewer && !isFileTarget(viewer.target) ? viewer.target : undefined}

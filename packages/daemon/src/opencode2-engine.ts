@@ -147,9 +147,13 @@ type ModelRow = { id: string; providerID: string; name: string; enabled?: boolea
 type Models = { list: ModelRow[]; def: ModelRow | undefined };
 const EFFORT_ORDER: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 const levelsOf = (m?: ModelRow) => EFFORT_ORDER.filter((l) => m?.variants?.some((v) => v.id === l));
-const effortInfo = (m?: ModelRow) => {
+const modelDetails = (m?: ModelRow) => {
   const levels = levelsOf(m);
-  return levels.length ? { supportsEffort: true, supportedEffortLevels: levels } : {};
+  const contextWindow = m?.limit?.context;
+  return {
+    ...(levels.length && { supportsEffort: true, supportedEffortLevels: levels }),
+    ...(contextWindow && { contextWindow }),
+  };
 };
 /** `provider/model` as OpenCode 2's model reference; "default" has none. */
 const refOf = (model: string) => {
@@ -158,8 +162,8 @@ const refOf = (model: string) => {
 };
 /** Default, then every connected provider's models under the provider id; a model with reasoning variants offers them as effort levels. */
 export const modelsFrom = ({ list, def }: Models): ModelInfo[] => [
-  { value: "default", displayName: def ? `Default (${def.providerID} ${def.name})` : "Default", description: "", ...effortInfo(def) },
-  ...list.filter((m) => m.enabled !== false).map((m) => ({ value: `${m.providerID}/${m.id}`, displayName: m.name, description: "", group: m.providerID, ...effortInfo(m) })),
+  { value: "default", displayName: def ? `Default (${def.providerID} ${def.name})` : "Default", description: "", ...modelDetails(def) },
+  ...list.filter((m) => m.enabled !== false).map((m) => ({ value: `${m.providerID}/${m.id}`, displayName: m.name, description: "", group: m.providerID, ...modelDetails(m) })),
 ];
 
 /** What `begin()` and `resync()` read of a session: its stored messages (before a revert's cut), whether a turn runs, the permission requests and question forms of its folder. */

@@ -1,7 +1,9 @@
 // Strings shared by several areas.
 export default {
   "language.label": "Language",
-  "language.hint": "Language of the app. System follows the browser. Kept in this browser.",
+  "language.hint": "The default is Simplified Chinese. System follows the browser. Your choice is saved here.",
+  "language.loading": "Loading language…",
+  "language.loadFailed": "Could not load the language. Try selecting it again.",
   "engine.unsupported": "Not supported by this session's engine",
   "language.system": "System",
   "common.fileName.empty": "A name is required.",

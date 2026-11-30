@@ -11,7 +11,7 @@ import { createOpenCodeMcpConfig } from "./opencode-config-mcp.ts";
 import { createOpenCodeSkillsConfig } from "./opencode-config-skills.ts";
 import { createOpenCodePluginsConfig } from "./opencode-config-plugins.ts";
 import { checkLogin, listProviders, loginError } from "./opencode-providers.ts";
-import { createOpenCodeServer, OpenCodeError, OpenCodeHttpError, type OpenCodeServer, type OpenCodeServerOpts } from "./opencode-server.ts";
+import { createOpenCodeServer, OpenCodeError, OpenCodeHttpError, type OpenCodeServer } from "./opencode-server.ts";
 import { capOf, fitCap, writeDigestFiles } from "./quick-compact.ts";
 import { oc1DigestEvents, openCode1Summarise, openCodeDigestDir } from "./quick-compact-opencode.ts";
 import { configDir } from "./token.ts";
@@ -31,8 +31,6 @@ const OPENCODE_RESTART_BUSY = "OpenCode is busy: a turn runs, a login waits or a
 const PROVIDERS_BROKEN_BUSY = "OpenCode's provider list is broken. It is reloaded when no OpenCode turn runs: press Retry then.";
 
 export type OpenCodeCatalogueOpts = {
-  runtime?: OpenCodeServerOpts["runtime"];
-  profileModel?: () => string | undefined;
   approval?: () => "dontAsk" | "bypassPermissions" | undefined;
   runtimeHeld?: () => boolean;
   onRuntimeReload?: () => void;

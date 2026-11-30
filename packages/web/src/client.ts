@@ -14,6 +14,7 @@ export type TerminalMessage = Extract<ServerMessage, { type: "terminal.output" |
 /** "unauthorized": the daemon rejected this browser's token (or it has none); no redial until it is paired. */
 /** A daemon `error` reply; `code` as the daemon sent it (e.g. unknown_session). */
 export type RequestError = Error & { code?: string; size?: number };
+export type RequestOptions = { timeoutMs?: number; onSent?: () => void; signal?: AbortSignal };
 
 export type ConnectionStatus = "connected" | "reconnecting" | "offline" | "unauthorized";
 
@@ -47,7 +48,7 @@ export function connect(opts: {
   /** A config write (e.g. an MCP server added) in a project: an open config dialog of it refreshes. */
   onConfigChanged?: (m: Extract<ServerMessage, { type: "config.changed" }>) => void;
   /** OpenCode read a changed provider set (login, logout): its model list is stale. */
-  onProvidersChanged?: (engine: Engine) => void;
+  onProvidersChanged?: (engine: Engine, side?: string) => void;
   /** Another client changed the app settings. */
   onSettingsChanged?: (m: Extract<ServerMessage, { type: "settings_changed" }>) => void;
   /** A newer claude-ui and the update under way (update.tsx). */
@@ -168,7 +169,7 @@ export function connect(opts: {
     if (m.type === "account_usage") return opts.onAccountUsage?.(m.key, m.usage), false;
     if (m.type === "config.changed") return opts.onConfigChanged?.(m), false;
     if (m.type === "settings_changed") return opts.onSettingsChanged?.(m), false;
-    if (m.type === "opencode.providersChanged") return opts.onProvidersChanged?.("opencode"), false;
+    if (m.type === "opencode.providersChanged") return opts.onProvidersChanged?.("opencode", m.side), false;
     if (m.type === "update_available" || m.type === "update_state") return opts.onUpdate?.(m), false;
     if (m.type === "daemon_stale") return opts.onStale?.(m.note), false;
     if (m.type === "daemon_slept") return opts.onSlept?.(m), false;
@@ -345,7 +346,7 @@ export function connect(opts: {
 
   let lastReqId = 0;
   /** Waits for a connection; rejects if it drops before the reply, or with "timed out" after `timeoutMs` (waiting for the connection included). `onSent`: called right after the request is written to the socket. */
-  function request<T>(msg: Request, { timeoutMs, onSent, signal }: { timeoutMs?: number; onSent?: () => void; signal?: AbortSignal } = {}): Promise<T> {
+  function request<T>(msg: Request, { timeoutMs, onSent, signal }: RequestOptions = {}): Promise<T> {
     // A counter, not crypto.randomUUID(): that needs a secure context, and --lan serves plain http://<LAN IP>.
     const reqId = String(++lastReqId);
     if (!timeoutMs && !signal) return send<T>(msg, reqId, undefined, onSent);

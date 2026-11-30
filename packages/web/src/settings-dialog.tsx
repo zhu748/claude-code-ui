@@ -10,7 +10,7 @@ import { LabelDialog } from "./label-dialog.tsx";
 import { LabelIcon } from "./label-icon.tsx";
 import { saveLabel, useLabels } from "./labels.ts";
 import { saveApp, useAppIcon, useAppName } from "./app-icon.ts";
-import type { Request } from "./client.ts";
+import type { Request, RequestOptions } from "./client.ts";
 import { Banner, ConfigDialog } from "./config-dialog.tsx";
 import { isImeKey } from "./ime.ts";
 import { Switch } from "./switch.tsx";
@@ -162,14 +162,23 @@ function Swatch({ id, list }: { id: ThemeId; list: readonly Theme[] }) {
 function LanguageRow() {
   const t = useT();
   const { pref } = useLocale();
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
   const label = (v: string) => (v === "system" ? t("language.system") : (LOCALES[v]?.name ?? v));
+  const choose = async (value: string) => {
+    setLoading(true);
+    setFailed(false);
+    try { await setLocalePref(value); } catch { setFailed(true); } finally { setLoading(false); }
+  };
   return (
     <div className="flex items-center gap-3 border-t py-2 max-md:min-h-11">
       <div className="min-w-0 flex-1">
         <span id="settings-language-label" className="block text-sm">{t("language.label")}</span>
         <span id="settings-language-hint" className="block text-muted-foreground text-xs">{t("language.hint")}</span>
+        {loading && <span role="status" className="block text-muted-foreground text-xs">{t("language.loading")}</span>}
+        {failed && <span role="alert" className="block text-destructive text-xs">{t("language.loadFailed")}</span>}
       </div>
-      <Select value={pref} onValueChange={(v) => v && setLocalePref(v)}>
+      <Select disabled={loading} value={pref} onValueChange={(v) => { if (v) void choose(v); }}>
         <SelectTrigger aria-labelledby="settings-language-label" aria-describedby="settings-language-hint" data-testid="settings-language" className="w-44 max-md:data-[size=default]:h-11">
           <SelectValue>{label}</SelectValue>
         </SelectTrigger>
@@ -975,7 +984,7 @@ function overriddenRows(o: ProjectOverrides): Set<string> {
   return rows;
 }
 
-export function SettingsDialog({ open, changed = 0, request, onClose, tabGrouping, onTabGrouping, onTerminalPosition, tabCompact = false, onTabCompact, tabAutoClose = "off", onTabAutoClose, onShortcuts, onAddons, onProvidersChanged, onLogin, onRestartGuide, onProjectSettings, push, sides, docker, update, onCheckUpdate, project }: { /** Opens the Project settings dialog of `project` (the Settings dialog closes). */ onProjectSettings?: () => void; /** Opens the Claude login terminal (none: no project is open). */ onLogin?: () => void; /** The project shown: its own commit message instruction gets a row in Settings › Git. */ project?: { cwd: string; name: string; /** Side id of the Project; absent = `local`. */ side?: string }; update?: UpdateInfo; onCheckUpdate?: () => Promise<UpdateCheckResult>; sides?: SideInfo[]; docker?: DockerState; tabAutoClose?: AutoClose; onTabAutoClose?: (v: AutoClose) => void; push?: PushUi; open: boolean; changed?: number; request: <T>(msg: Request) => Promise<T>; onClose: () => void; tabGrouping?: TabGrouping; onTerminalPosition?: (a: Area) => void; onTabGrouping?: (g: TabGrouping) => void; tabCompact?: boolean; onTabCompact?: (on: boolean) => void; onShortcuts?: () => void; onAddons?: () => void; /** An Engine's login or logout happened: its model lists are stale. */ onProvidersChanged?: (engine: Engine) => void; onRestartGuide?: () => void }) {
+export function SettingsDialog({ open, changed = 0, request, onClose, tabGrouping, onTabGrouping, onTerminalPosition, tabCompact = false, onTabCompact, tabAutoClose = "off", onTabAutoClose, onShortcuts, onAddons, onProvidersChanged, onLogin, onRestartGuide, onProjectSettings, push, sides, docker, update, onCheckUpdate, project, cliProfile }: { /** Opens the Project settings dialog of `project` (the Settings dialog closes). */ onProjectSettings?: () => void; cliProfile?: { engine: Engine; side?: string }; /** Opens the Claude login terminal (none: no project is open). */ onLogin?: () => void; /** The project shown: its own commit message instruction gets a row in Settings › Git. */ project?: { cwd: string; name: string; /** Side id of the Project; absent = `local`. */ side?: string }; update?: UpdateInfo; onCheckUpdate?: () => Promise<UpdateCheckResult>; sides?: SideInfo[]; docker?: DockerState; tabAutoClose?: AutoClose; onTabAutoClose?: (v: AutoClose) => void; push?: PushUi; open: boolean; changed?: number; request: <T>(msg: Request, options?: RequestOptions) => Promise<T>; onClose: () => void; tabGrouping?: TabGrouping; onTerminalPosition?: (a: Area) => void; onTabGrouping?: (g: TabGrouping) => void; tabCompact?: boolean; onTabCompact?: (on: boolean) => void; onShortcuts?: () => void; onAddons?: () => void; /** An Engine's login or logout happened: its model lists are stale. */ onProvidersChanged?: (engine: Engine) => void; onRestartGuide?: () => void }) {
   const t = useT();
   const [settings, setSettings] = useState<Settings>();
   const [cliProfiles, setCliProfiles] = useState(false);
@@ -1225,7 +1234,7 @@ export function SettingsDialog({ open, changed = 0, request, onClose, tabGroupin
       : []),
     ...(localHistory ? [{ id: "history", title: sectionTitle(localHistory.id), category: "Sessions" as const, body: daemonSection(localHistory) }] : []),
     ...(settings ? [{ id: "account", title: t("settings.group.account"), category: "Integrations" as const, body: <>{project && overrides.account !== undefined && side === LOCAL_SIDE && <OverriddenMarker id="settings-account-overridden" onOpen={openProject} />}<ClaudeAccountSection active={settings.claude?.account ?? ""} accounts={claudeAccounts} envToken={!!daemon?.claudeEnvToken} request={request} onResult={(r) => (setSettings(r.settings), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined))} onError={setError} onLogin={onLogin ?? (() => {})} /></> }] : []),
-    ...(cliProfiles ? [{ id: "cli-profiles", title: t("settings.cli.title"), category: "Integrations" as const, body: <CliProfilesSettings request={request} sides={sides} initialSide={project?.side} /> }] : []),
+    ...(cliProfiles ? [{ id: "cli-profiles", title: t("settings.cli.title"), category: "Integrations" as const, body: <CliProfilesSettings request={request} sides={sides} initialSide={cliProfile?.side ?? project?.side} initialEngine={cliProfile?.engine} /> }] : []),
     ...(git ? [{ id: "git", title: sectionTitle(git.id), category: "Integrations" as const, body: daemonSection(git) }] : []),
     // GH-646: a daemon that lists editors (older ones and Sides have no `editor`). GH-1021: read-only for a browser not on the daemon machine.
     ...(settings?.editor && daemon?.editors

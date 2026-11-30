@@ -80,5 +80,21 @@ export function createJsonFile<T>(file: string | undefined, parse: (raw: unknown
       fn(data);
       save();
     },
+    /** Changes that affect a running CLI become visible only after the write succeeds. */
+    changeAtomic(fn: (d: T) => void) {
+      load();
+      const before = data;
+      const wasUnsaved = unsaved;
+      const next = structuredClone(data);
+      fn(next);
+      data = next;
+      try {
+        save();
+      } catch (err) {
+        data = before;
+        unsaved = wasUnsaved;
+        throw err;
+      }
+    },
   };
 }

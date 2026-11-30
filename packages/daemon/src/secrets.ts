@@ -58,7 +58,7 @@ export function createSecrets({ file }: { file?: string } = {}) {
   return {
     cliConfig: () => get().cli ?? parseCliConfig(undefined),
     changeCli(engine: Engine, change: CliChange, allowBypass: boolean) {
-      store.change((d) => {
+      store.changeAtomic((d) => {
         const configuration = d.cli ?? parseCliConfig(undefined);
         updateCliConfig(configuration, engine, change, allowBypass);
         d.cli = configuration;
