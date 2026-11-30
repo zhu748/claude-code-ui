@@ -394,7 +394,11 @@ export function createViewCache(opt: ViewCacheOptions = {}): ViewCache {
           resolve(empty);
         }, timeoutMs);
       });
-      void work.then((h) => late && h.meta && onLate?.(h));
+      // `onLate` runs app code (a flushSync of the cached views); like every promise here it may not throw unwatched (module rule: nothing is ever thrown).
+      void work.then(
+        (h) => late && h.meta && onLate?.(h),
+        () => {},
+      );
       const result = await Promise.race([work, timeout]);
       cancel?.();
       return result;

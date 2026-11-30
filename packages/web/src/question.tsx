@@ -18,8 +18,10 @@ export function answerText(q: Question, { chosen, other }: Choice): string {
   let text = other?.trim();
   // A date-time input holds the local value; the answer is RFC 3339 (UTC, no fraction).
   if (text && q.input?.type === "date-time") {
-    const at = new Date(text);
-    text = Number.isNaN(at.getTime()) ? text : at.toISOString().replace(/\.\d{3}Z$/, "Z");
+    // Only a complete input value ("YYYY-MM-DDTHH:mm…", no zone) converts: a date-only fragment ("2026-01-05") parses
+    // as UTC midnight, hours off the user's clock, and goes out as the text it is instead.
+    const at = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text) ? new Date(text) : undefined;
+    text = at && !Number.isNaN(at.getTime()) ? at.toISOString().replace(/\.\d{3}Z$/, "Z") : text;
   }
   return [...labels, ...(text ? [text] : [])].join(", ");
 }

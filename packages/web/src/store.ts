@@ -67,12 +67,29 @@ export type SessionView = {
 export const emptySession = (): SessionView => ({ lastSeq: 0, settingsSeq: 0, state: "idle", attentionSeq: 0, commands: [], todos: [], lastTodos: [], order: [], parts: new Map(), aux: [] });
 
 /** A bash mode command of this session still runs: the prompt box shows Stop, Esc kills it. */
-export const bashRunning = (s: SessionView) => [...s.parts.values()].some((p) => p.type === "bash" && p.status === "running" && !p.shell);
+export const bashRunning = (s: SessionView) => {
+  const c = pendingOf(s);
+  if (c.bashSet) return c.bash;
+  c.bashSet = true;
+  // A plain loop over the map's iterator: no values array to allocate, and it stops at the first hit.
+  for (const p of s.parts.values()) if (p.type === "bash" && p.status === "running" && !p.shell) return (c.bash = true);
+  return (c.bash = false);
+};
 
 /** The state tabs, sidebar and header show: an idle session in which a terminal CLI turn or background work runs shows running. */
 export const shownState = (s: SessionView | undefined) => ((s?.externalTurn || s?.working) && s.state === "idle" ? "running" : s?.state);
 
+/** A batch's shared copy of a view's part map and order: `apply` (session-follow) applies one drained batch per commit,
+ *  where every part-add event used to copy the whole map and the order again — each copy O(parts) of a session that grows
+ *  with the stream. One copy per batch instead; a branch that rebuilds either (rewind, retract) drops the copy and the
+ *  next event copies again. The views inside a batch are internal; only the last one is committed. */
+export type EventDraft = { parts?: Map<string, Part>; order?: string[] };
+
 export function applyEvent(s: SessionView, e: Event): SessionView {
+  return applyEventDraft(s, e, {});
+}
+
+export function applyEventDraft(s: SessionView, e: Event, draft: EventDraft): SessionView {
   if (e.seq <= s.lastSeq) return s;
   const { part } = e;
   if (part.type === "session_state") {
@@ -93,15 +110,22 @@ export function applyEvent(s: SessionView, e: Event): SessionView {
   if (part.type === "rewind") {
     const at = s.order.indexOf(part.userMessageId);
     // A paged view that does not hold the message: it is in the not loaded region, so the loaded parts are all after it.
-    if (at < 0) return s.older ? { ...s, lastSeq: e.seq, order: [], parts: new Map(), todos: [], lastTodos: [], stale: true } : { ...s, lastSeq: e.seq, todos: [], lastTodos: [] };
+    if (at < 0)
+      return (
+        (draft.parts = draft.order = undefined),
+        s.older ? { ...s, lastSeq: e.seq, order: [], parts: new Map(), todos: [], lastTodos: [], stale: true } : { ...s, lastSeq: e.seq, todos: [], lastTodos: [] }
+      );
     const parts = new Map(s.parts);
     for (const id of s.order.slice(at)) parts.delete(id);
+    // The rebuilt map and order no longer match the batch's copies.
+    draft.parts = draft.order = undefined;
     return { ...s, lastSeq: e.seq, order: s.order.slice(0, at), parts, todos: [], lastTodos: [] };
   }
   if (part.type === "retract") {
     const gone = new Set(part.partIds);
     const parts = new Map(s.parts);
     gone.forEach((id) => parts.delete(id));
+    draft.parts = draft.order = undefined;
     return { ...s, lastSeq: e.seq, order: s.order.filter((id) => !gone.has(id)), parts, aux: s.aux.filter((a) => !gone.has(a.part.id)) };
   }
   if (part.type === "external_turn") return { ...s, lastSeq: e.seq, externalTurn: part.running };
@@ -121,8 +145,17 @@ export function applyEvent(s: SessionView, e: Event): SessionView {
     aux[i] = { part, pos: e.pos };
     return { ...s, lastSeq: e.seq, aux };
   }
-  const parts = new Map(s.parts).set(part.id, part);
-  const order = s.parts.has(part.id) ? s.order : [...s.order, part.id];
+  // The batch's copies (draft) are mutated in place: the map and order this event's view carries are the copies themselves.
+  const parts = draft.parts ?? (draft.parts = new Map(s.parts));
+  // The map may be this view's own (a later event of the batch): read before the set below, or the part would never
+  // count as new and its id would never join the order.
+  const known = s.parts.has(part.id);
+  parts.set(part.id, part);
+  const order = known
+    ? s.order
+    : draft.order
+      ? (draft.order.push(part.id), draft.order)
+      : (draft.order = [...s.order, part.id]);
   return { ...s, lastSeq: e.seq, order, parts };
 }
 
@@ -325,6 +358,19 @@ export function stepCountOf(items: TimelineItem[]): number {
   return items.reduce((n, i) => n + (i.kind === "context" ? i.calls.length : i.part.type === "tool_call" ? 1 : 0), 0);
 }
 
+/** Whether turnText of the turn ending at `index` would build any text: a non-streaming assistant text before the
+ *  turn's own prompt. A scan without the join — the Copy button needs the answer only (and only on click), not the text. */
+export function hasTurnText(items: readonly (TimelineItem | { kind: "fold" })[], index: number): boolean {
+  for (let i = index; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.kind !== "part") continue;
+    if (item.part.type === "user_text" || item.part.type === "bash") return false;
+    if (item.part.type === "assistant_text" && item.part.streaming) return false;
+    if (item.part.type === "assistant_text" && item.part.text) return true;
+  }
+  return false;
+}
+
 /** The assistant text of the turn up to and including item `index` (back to its prompt), blocks joined by a blank line; tool calls and reasoning are not text parts. */
 export function turnText(items: readonly (TimelineItem | { kind: "fold" })[], index: number): string {
   const texts: string[] = [];
@@ -338,11 +384,25 @@ export function turnText(items: readonly (TimelineItem | { kind: "fold" })[], in
   return texts.join("\n\n");
 }
 
+/** The pending scans of one event batch: the parts map is new with each batch that changes it (any order or part
+ *  change replaces the map), while a batch is asked several times (every render, every caller — awaitingPermission below
+ *  caches the same way); one scan per batch, cached per parts map. */
+type Pending = { permSet?: boolean; perm?: PermissionRequest; askSet?: boolean; ask?: QuestionRequest; bashSet?: boolean; bash?: boolean };
+const pending = new WeakMap<SessionView["parts"], Pending>();
+const pendingOf = (s: SessionView): Pending => {
+  let c = pending.get(s.parts);
+  if (!c) pending.set(s.parts, (c = {}));
+  return c;
+};
+
 /** The oldest unsettled permission request; while one exists the permission panel replaces the prompt box. */
 export function pendingPermission(s: SessionView): PermissionRequest | undefined {
+  const c = pendingOf(s);
+  if (c.permSet) return c.perm;
+  c.permSet = true;
   for (const id of s.order) {
     const p = s.parts.get(id)!;
-    if (p.type === "permission_request" && !p.settled) return p;
+    if (p.type === "permission_request" && !p.settled) return (c.perm = p);
   }
 }
 
@@ -366,8 +426,11 @@ export function awaitingPermission(s: SessionView): Set<string> {
 
 /** The oldest unsettled question; while one exists (and no permission request) the question panel replaces the prompt box. */
 export function pendingQuestion(s: SessionView): QuestionRequest | undefined {
+  const c = pendingOf(s);
+  if (c.askSet) return c.ask;
+  c.askSet = true;
   for (const id of s.order) {
     const p = s.parts.get(id)!;
-    if (p.type === "question" && !p.settled) return p;
+    if (p.type === "question" && !p.settled) return (c.ask = p);
   }
 }

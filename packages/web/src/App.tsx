@@ -135,7 +135,7 @@ import { disablePush, enablePush, pushSubscription, pushSupported, sendSubscript
 import { isUnread, loadSeen, loadShownActivity, pruneShownActivity, saveSeen, saveShownActivity, seenNow, tabTitle, tabUnread, type Seen } from "./unread.ts";
 import { PermissionPanel, type PermissionAnswer } from "./permission.tsx";
 import { QuestionMarker, QuestionPanel } from "./question.tsx";
-import { awaitingPermission, bashRunning, emptySession, pendingPermission, pendingQuestion, hitKey, partOf, shownState, timeline, turnText, withoutResultText, lastTextOf, stepCountOf, type SessionView, type TimelineItem, type ToolCall } from "./store.ts";
+import { awaitingPermission, bashRunning, emptySession, hasTurnText, pendingPermission, pendingQuestion, hitKey, partOf, shownState, timeline, turnText, withoutResultText, lastTextOf, stepCountOf, type SessionView, type TimelineItem, type ToolCall } from "./store.ts";
 import { createSessionFollow, type Effect, type FollowHost } from "./session-follow.ts";
 import { FILE_LINK_PROPS, FileImageContext, FileLinkContext, resolveBareName } from "./file-links.tsx";
 import { AllowDeniedContext, AlwaysAllowDeniedContext, BackgroundShellContext, LocalSettingsFileContext, PlanTabContext, ViewerContext, isFileTarget, latestPlan, planOfPart, useOpenViewer, type OpenViewer, type ViewerState } from "./viewer.ts";
@@ -5928,7 +5928,11 @@ export function SessionPane({
           renderItem={(item, index) => {
             // A finished turn (not running; the next top-level item is a prompt, or it is the last) ends with Copy response, with or without a usage footer: a restored transcript has none.
             const next = shownItems[index + 1];
-            const copyText = (next ? next.kind === "part" && (next.part.type === "user_text" || next.part.type === "bash") : !turnRunning && !view.externalTurn) ? turnText(shownItems, index) : "";
+            // The turn's text is built on click, not here: a long turn's copy text is kilobytes rebuilt on every event batch
+            // for every visible turn end, and needed only when Copy is pressed. hasTurnText is the scan without the join;
+            // a turn whose text would be empty (still streaming, no text) shows no button, as before.
+            const copyable = (next ? next.kind === "part" && (next.part.type === "user_text" || next.part.type === "bash") : !turnRunning && !view.externalTurn) && hasTurnText(shownItems, index);
+            const copyText = copyable ? () => turnText(shownItems, index) : "";
             const row = (
             item.kind === "fold" ? (
               <FoldRow id={item.id} calls={item.calls}>
@@ -6981,15 +6985,20 @@ function Timeline({ view, parentId, items = timeline(view, parentId) }: { view: 
   );
 }
 
-function CopyAction({ text, label, className = "" }: { text: string; label?: string; className?: string }) {
+function CopyAction({ text, label, className = "" }: { text: string | (() => string); label?: string; className?: string }) {
   const tr = useT();
   const [copied, setCopied] = useState(false);
+  // The restore timer is cleared on unmount, as the copy buttons' own rule (quote-button, back-panel).
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
   // navigator.clipboard is undefined on a non-secure origin (http://<LAN IP>), so Copy does nothing there.
+  // `text` may be lazy: a whole turn's response text is built here, once, when Copy is pressed — not per render.
   const copy = () =>
-    navigator.clipboard?.writeText(text).then(
+    navigator.clipboard?.writeText(typeof text === "function" ? text() : text).then(
       () => {
         setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+        clearTimeout(timer.current);
+        timer.current = setTimeout(() => setCopied(false), 2000);
       },
       () => {},
     );

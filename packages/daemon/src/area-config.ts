@@ -1,5 +1,5 @@
 // Area: the project configuration panels of a working directory: MCP servers, plugins, marketplaces and skills.
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import type { ConfigTypes } from "./areas.ts";
 import { EngineError } from "./engine-catalogue.ts";
 import { ConfigError, type McpRequest, type SkillsRequest } from "./config.ts";
@@ -15,7 +15,8 @@ export function createConfigArea(ctx: ConfigAreaContext, conn: Pick<Connection, 
     if (missingInRoots(msg.cwd))
       return res.fail("bad_cwd", `Working directory not found: ${msg.cwd}. If this session's folder was deleted, re-open the project and try again.`);
     const cwd = allowed(msg.cwd);
-    if (!cwd || !statSync(cwd).isDirectory()) return res.fail("cwd_not_allowed", `not a directory inside the allowlisted roots: ${msg.cwd}`);
+    // The directory can be deleted between allowed() and the check: a failed stat is "not a directory", not an internal error.
+    if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) return res.fail("cwd_not_allowed", `not a directory inside the allowlisted roots: ${msg.cwd}`);
     // The session's running query when it runs in that project; otherwise the project's config query.
     const s = "sessionId" in msg && typeof msg.sessionId === "string" ? sessions.get(msg.sessionId) : undefined;
     // The Engine of the request: the live session's, else the one the client shows, else Claude (an older client). Only OpenCode answers config requests besides Claude.

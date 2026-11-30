@@ -145,8 +145,10 @@ export function CommandPalette({
   useEffect(() => {
     if (!q || !more || asked.current) return;
     asked.current = true;
-    // A failed fetch leaves those rows out.
-    more().then(setFetched, () => {});
+    let current = true;
+    // A failed fetch leaves those rows out; a closed palette (unmount) sets nothing.
+    more().then((m) => current && setFetched(m), () => {});
+    return () => void (current = false);
   }, [q]);
   useEffect(() => {
     if (page || !files || !q) return;

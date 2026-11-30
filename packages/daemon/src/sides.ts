@@ -840,6 +840,8 @@ export function createSides(opts: {
   }
 
   const updateText = (label: string) => `${label} updates when nothing runs there; it attaches by itself afterwards.`;
+  /** Longest wait for `claude-ui update` there before the spawn is killed: the local install gets the same bound (update.ts). */
+  const UPDATE_REMOTE_TIMEOUT_MS = 15 * 60_000;
   /**
    * Replaces the Hub there: runs `claude-ui update` in the Side (our build is installed first). A Hub the user started installs the registry's latest and
    * restarts; a Hub an attach started retires (update.ts), and our `--start` bridge then starts this build. Resolves when that command succeeded; the
@@ -863,7 +865,17 @@ export function createSides(opts: {
       const proc = await opts.spawn(id, { setup: "needed", run: "update", phase: () => {} });
       proc.stdout.on("data", (d: Buffer) => (out = (out + d).slice(-2000)));
       proc.stderr.on("data", (d: Buffer) => (out = (out + d).slice(-2000)));
-      code = await new Promise<number | null>((r) => proc.on("exit", r));
+      // The spawn can stall without exiting (an ssh connection into a black hole): without a bound this never resolves, the side
+      // sits at "updating" forever and every retry short-circuits on `updatingRemote`. Bounded like the local install (update.ts).
+      let timedOut = false;
+      const timer = setTimeout(() => ((timedOut = true), proc.kill()), UPDATE_REMOTE_TIMEOUT_MS);
+      timer.unref?.();
+      try {
+        code = await new Promise<number | null>((r) => proc.on("exit", (c) => (clearTimeout(timer), r(c))));
+      } finally {
+        clearTimeout(timer);
+      }
+      if (timedOut) throw new Error(`the update did not finish within ${Math.round(UPDATE_REMOTE_TIMEOUT_MS / 60_000)} minutes`);
     } catch (e) {
       throw fail((e as Error).message);
     }

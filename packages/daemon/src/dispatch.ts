@@ -23,6 +23,8 @@ export type Area<K extends ClientType> = { handlers: Handlers<K>; close?(): void
 export type Connection = {
   ws: Conn;
   send(m: ServerMessage): void;
+  /** An already-serialized message (session events and broadcasts: one JSON.stringify shared by every connection). */
+  sendPrepared(data: string): void;
   /** The browser runs on the daemon's machine (ADR 0011). */
   sameHost: boolean;
   sameBrowser: boolean;
@@ -65,6 +67,9 @@ export function createDispatch(areas: readonly AnyArea[]) {
       } catch (err) {
         // An Engine's failure the user must see (OpenCode down, a refused path) keeps its code and message; any other throw is the caller's internal error.
         if (err instanceof EngineError && !answered) return r.fail(err.code, err.message);
+        // The handler already answered (its reply is out): a second answer on the same reqId — an `internal_error` after
+        // the reply — only confuses the client. A late throw is the daemon's own bug: logged, not sent.
+        if (answered) return console.error("request handler threw after its answer was sent:", err);
         throw err;
       }
     },

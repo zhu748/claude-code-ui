@@ -637,9 +637,14 @@ export function ChangesPanel({
   });
   const wanted = narrow ? shown.filter((r) => expanded[r.path]).map((r) => r.path) : active ? [active.path] : [];
   const wantedKey = wanted.join("\n");
+  // The generation of the last run that asked for sides: a slow read of an older one (a big file, a slow git) must not
+  // overwrite a newer generation's — the consumer drops a side whose base no longer matches, and `asked` would never re-read it.
+  const sidesGen = useRef(gen);
   useEffect(() => {
+    sidesGen.current = gen;
     if (!gitDiff) return;
     const d = gitDiff;
+    const stale = () => gen !== sidesGen.current;
     // Bounded: every git.diff reply bumps `gen`, and an id of an older generation is never looked up again.
     for (const id of asked.current) if (!id.startsWith(`${gen}\n`)) asked.current.delete(id);
     for (const r of gitList) {
@@ -656,7 +661,7 @@ export function ChangesPanel({
         Promise.all([
           r.kind === "A" || !d.base ? undefined : pane(client.request<FsMediaResult>({ type: "fs.media", cwd: gitCwd, ...ex, hash: d.base, path: r.oldPath ?? r.rel })),
           r.kind === "D" ? undefined : pane(client.request<FsMediaResult>({ type: "fs.media", path: r.path })),
-        ]).then(([before, after]) => setSides((x) => ({ ...x, [r.path]: { base: d.base, image: { before, after } } })));
+        ]).then(([before, after]) => !stale() && setSides((x) => ({ ...x, [r.path]: { base: d.base, image: { before, after } } })));
         continue;
       }
       const fileAt = (hash: string, path: string) => client.request<FsReadResult>({ type: "git.fileAt", cwd: gitCwd, ...ex, hash, path }).then((x) => x.content);
@@ -665,12 +670,14 @@ export function ChangesPanel({
         r.kind === "D" ? "" : client.request<FsReadResult>({ type: "fs.read", path: r.path }).then((x) => x.content),
       ]).then(
         ([before, rawAfter]) => {
+          if (stale()) return;
           // A change that is only the line endings (git counted lines, LF against CRLF) stays visible.
           const norm = gitEol(before, rawAfter);
           const after = norm === before && rawAfter !== before && r.stats && r.stats.added + r.stats.removed > 0 ? rawAfter : norm;
           setSides((x) => ({ ...x, [r.path]: { base: d.base, before, after, stats: r.stats ? undefined : fileStats(before, after, r.path) } }));
         },
         (e: RequestError) => {
+          if (stale()) return;
           const f = readFailure(e);
           setSides((x) => ({ ...x, [r.path]: { base: d.base, error: f.text, notice: f.notice } }));
         },

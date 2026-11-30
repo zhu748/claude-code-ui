@@ -5,7 +5,7 @@ import type { DaemonHello, Request, RequestError } from "./client.ts";
 import { createEventEffects, type Effect } from "./event-effects.ts";
 import { FINISHED_MAX_AGE_MS } from "./focus.ts";
 import { followed } from "./follow.ts";
-import { applyEvent, emptySession, knownOf, MISSING_REFS, partOf, withArtifacts, withEdits, withPage, withSubscribe, type SessionView } from "./store.ts";
+import { applyEventDraft, emptySession, knownOf, MISSING_REFS, partOf, withArtifacts, withEdits, withPage, withSubscribe, type EventDraft, type SessionView } from "./store.ts";
 
 export type { Effect } from "./event-effects.ts";
 
@@ -417,12 +417,24 @@ export function createSessionFollow(host: FollowHost) {
     apply(events: Event[]): Effect[] {
       const next = { ...views };
       const out = effects.classify(events, (id) => views[id]?.state);
+      // One draft per session: the batch's events share the part map and order copies that applyEventDraft makes (store.ts).
+      const drafts: Record<string, EventDraft> = {};
       for (const e of events) {
         // An event of a session no view holds and nothing asked for: one that arrived after a drop (the unsubscribe
         // is still on the wire) must not re-materialize a half-empty zombie view — it would sit in `views`, join the
         // unread and prompted scans and come back as a background follow at the next resync, until that resync drops it.
         if (!(e.sessionId in next) && !requested.has(e.sessionId) && !fromCache.has(e.sessionId)) continue;
-        next[e.sessionId] = applyEvent(next[e.sessionId] ?? emptySession(), e);
+        next[e.sessionId] = applyEventDraft(next[e.sessionId] ?? emptySession(), e, drafts[e.sessionId] ?? (drafts[e.sessionId] = {}));
+      }
+      // The batch's final views get fresh identities for what the draft mutated in place: consumers key caches by the
+      // parts map (awaitingPermission, the pending scans) and memo on it, so a mid-batch replaced part must not reach
+      // them under the batch's first map identity. One copy per batch, still not one per event. A cleared draft
+      // (rewind, retract rebuilt them, or no part-add happened) left the view's own fresh identities.
+      for (const id of Object.keys(drafts)) {
+        const d = drafts[id]!;
+        const v = next[id];
+        if (!d.parts || !v) continue;
+        next[id] = { ...v, parts: new Map(v.parts), order: [...v.order] };
       }
       commit(next);
       return out;

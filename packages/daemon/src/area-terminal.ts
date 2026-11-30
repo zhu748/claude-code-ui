@@ -1,6 +1,6 @@
 // Area: the terminal panel (`terminal.*`).
 // Per-connection state: the attached terminals; `close` detaches them.
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import type { TerminalTypes } from "./areas.ts";
 import type { DaemonContext } from "./daemon-context.ts";
 import type { Area, Connection, Handlers, Msg, Respond } from "./dispatch.ts";
@@ -18,7 +18,8 @@ export function createTerminalArea(ctx: TerminalAreaContext, conn: Connection): 
 
   const create = async (msg: Msg<"terminal.create">, r: Respond) => {
     const cwd = allowed(msg.cwd);
-    if (!cwd || !statSync(cwd).isDirectory()) return r.fail("cwd_not_allowed", `not a directory inside the allowlisted roots: ${msg.cwd}`);
+    // The directory can be deleted between allowed() and the check: a failed stat is "not a directory", not an internal error.
+    if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) return r.fail("cwd_not_allowed", `not a directory inside the allowlisted roots: ${msg.cwd}`);
     if (isRemoving(cwd)) return r.fail("worktree_removing", "This worktree is being removed");
     if (!isSize(msg.cols) || !isSize(msg.rows)) return r.fail("bad_size", "cols and rows must be integers from 1 to 1000");
     if (msg.login !== undefined && msg.login !== true) return r.fail("bad_request", "login must be true");

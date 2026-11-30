@@ -391,6 +391,8 @@ export function BackReminderCards({ enabled, skip, title, marks, onOpen, request
   const [snoozed, setSnoozed] = useState<{ key: string; text: string }>();
   const on = useRef(enabled);
   on.current = enabled;
+  // Timers of pending card drops (a Snooze whose re-arm was accepted): cleared on unmount, like the snooze toast's timer below.
+  const drops = useRef(new Set<ReturnType<typeof setTimeout>>());
   useEffect(
     () =>
       onFired((f) => {
@@ -411,6 +413,8 @@ export function BackReminderCards({ enabled, skip, title, marks, onOpen, request
     const t = setTimeout(() => setSnoozed(undefined), 3000);
     return () => clearTimeout(t);
   }, [snoozed]);
+  // The pending drops (Snooze accepted) end with the cards, not after them.
+  useEffect(() => () => drops.current.forEach((t) => clearTimeout(t)), []);
   const shown = live.slice(-3);
   const newest = shown.at(-1);
   return (
@@ -453,7 +457,10 @@ export function BackReminderCards({ enabled, skip, title, marks, onOpen, request
                       // Before the request: the daemon's settings_changed (mark re-armed) arrives before its reply and would drop the card.
                       setSnoozed({ key: key(c), text: tr("app.back.snoozed", { time: clock(Date.now() + ms) }) });
                       void request({ type: "back.set", sessionId: c.sessionId, partId: mark.partId, title: mark.title, remindMs: ms }).then(
-                        () => void setTimeout(() => drop(c), 3000),
+                        () => {
+                          const t = setTimeout(() => (drops.current.delete(t), drop(c)), 3000);
+                          drops.current.add(t);
+                        },
                         () => setSnoozed(undefined),
                       );
                     }}

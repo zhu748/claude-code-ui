@@ -83,6 +83,7 @@ export function createAttachServer(o: {
         input.off("data", onData);
         input.off("error", onErr);
         output.off("error", onErr);
+        input.off("close", onClose);
         if (!ok) {
           if (rest !== undefined) output.write(JSON.stringify({ ready: true, schema: SIDE_SCHEMA, version: o.version, ...(o.build && { build: o.build }), ...(o.startedBy && { startedBy: o.startedBy }) }) + "\n");
           return (output.end(), void input.destroy());
@@ -114,7 +115,10 @@ export function createAttachServer(o: {
       const onErr = () => settle(undefined, false);
       input.on("error", onErr);
       output.on("error", onErr);
-      input.once("close", () => clearTimeout(timer));
+      // A clean EOF before the hello (the bridge exited without an error) ends the wait the same way, instead of leaving the
+      // listeners on and the pipe half-open until the timeout.
+      const onClose = () => settle(undefined, false);
+      input.once("close", onClose);
     },
     push: (p: PushPayload) => pipes.forEach((x) => x.push(p)),
     running(on: boolean) {

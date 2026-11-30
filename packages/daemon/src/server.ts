@@ -1089,7 +1089,8 @@ export function createDaemon(opts: {
     commandCache.set(cacheKey, { at: Date.now(), list });
     // Bounded (per-folder keys; worktrees and temp folders are new ones): the oldest entry goes, as the refused-cap in orchestration.
     if (commandCache.size > 64) commandCache.delete(commandCache.keys().next().value!);
-    list.catch(() => commandCache.delete(cacheKey));
+    // Only this failed list's own entry: a slower earlier failure must not evict a newer cache fill (as the agentLists guard).
+    list.catch(() => (commandCache.get(cacheKey)?.list === list && commandCache.delete(cacheKey)));
     return list;
   };
 
@@ -1676,6 +1677,7 @@ export function createDaemon(opts: {
       sessions.delete(id);
       syncRunning();
       orchestration.forget(id);
+      notifier.forget(id);
       touched.delete(id);
       try {
         await at.live?.close();
@@ -1722,6 +1724,7 @@ export function createDaemon(opts: {
     autoContinue.cancel(id);
     queue.drop(id);
     orchestration.forget(id);
+    notifier.forget(id);
     touched.delete(id);
     caches.delete(id);
     stamps.delete(id);
@@ -2464,7 +2467,7 @@ export function createDaemon(opts: {
       media.set(nonce, { src: { kind: "sidePage", page: u.page, assets: Number.isSafeInteger(assets) && assets! > 0, read }, ws, used: Date.now() });
       return { type: "reply", reqId: msg.reqId, result: { url: `/artifact/${nonce}/${u.page.split("/").map(encodeURIComponent).join("/")}?v=${result.mtime}`, size: result.size, mtime: result.mtime, ...(result.outside === true && { outside: true }), ...(typeof result.title === "string" && { title: result.title }), ...(Array.isArray(result.unavailable) && result.unavailable.every((x) => typeof x === "string") && result.unavailable.length > 0 && { unavailable: result.unavailable }) } };
     };
-    const conn: Connection = { ws, send: (m) => send(ws, m), sameHost, sameBrowser, fromHub: virtual.has(ws), nonceFor };
+    const conn: Connection = { ws, send: (m) => send(ws, m), sendPrepared: (data) => sendPrepared(ws, data), sameHost, sameBrowser, fromHub: virtual.has(ws), nonceFor };
     const areas = connectAreas(ctx, conn);
     /** Handles a message in this daemon; its reply or error goes to `out`, events and streams to this connection. */
     const local = areas.dispatch;

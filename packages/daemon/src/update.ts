@@ -109,12 +109,22 @@ export const runCommand: Runner = (cmd, args) =>
     // Windows: npm is npm.cmd, which Node starts only through a shell: every argument is quoted, so `&` or spaces in the config
     // path stay text (Windows paths have no `"`; versions and the registry URL are checked). ponytail: `%NAME%` in a path still expands.
     const win = process.platform === "win32";
-    const child = spawn(win ? `${cmd}.cmd` : cmd, win ? args.map(winQuote) : args, { shell: win, windowsHide: true, timeout: INSTALL_TIMEOUT_MS });
+    const child = spawn(win ? `${cmd}.cmd` : cmd, win ? args.map(winQuote) : args, { shell: win, windowsHide: true });
+    // spawn's own `timeout` kills only the direct child — with a shell that is cmd.exe, and npm's node tree under it
+    // survives, keeps `.partial` busy and turns the cleanup's rm error into the failure message. A timer that kills
+    // the whole tree (`taskkill /T /F`, as bash.ts) on Windows and the child itself elsewhere.
+    const timer = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        if (win && child.pid) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }).on("error", () => {});
+        else child.kill();
+      } catch {}
+    }, INSTALL_TIMEOUT_MS);
     let output = "";
     child.stdout.on("data", (d) => (output += d));
     child.stderr.on("data", (d) => (output += d));
-    child.on("error", (err) => resolve({ code: null, output: `${output}\n${err.message}` }));
-    child.on("close", (code) => resolve({ code, output }));
+    child.on("error", (err) => (clearTimeout(timer), resolve({ code: null, output: `${output}\n${err.message}` })));
+    child.on("close", (code) => (clearTimeout(timer), resolve({ code, output })));
   });
 
 /**

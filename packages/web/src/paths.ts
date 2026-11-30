@@ -18,7 +18,8 @@ export function inDir(path: string, dir: string) {
 
 /** `path` relative to `cwd` when inside it, else unchanged. */
 export function relPath(path: string, cwd: string) {
-  const root = cwd.replace(isWinPath(cwd) ? /[\\/]$/ : /\/$/, "");
+  // A POSIX root cwd ("/", a project in a container) survives the trailing-separator strip; "" is no cwd at all.
+  const root = cwd === "/" ? "/" : cwd.replace(isWinPath(cwd) ? /[\\/]$/ : /\/$/, "");
   return root && path.length > root.length && inDir(path, root) ? path.slice(root.length + 1) : path;
 }
 

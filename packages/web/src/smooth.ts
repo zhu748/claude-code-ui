@@ -3,6 +3,9 @@ import { useEffect, useRef, useState } from "react";
 
 const MIN_CHARS_PER_SEC = 120;
 const CATCH_UP_SEC = 0.5; // a large backlog is revealed within about this time
+/** Reveal steps per second: each step re-renders the streaming message (a parse + a tree diff); ~30 reads the
+ *  same as ~60 (a step is a word or two) at half the renders. */
+const MIN_FRAME_MS = 32;
 
 export function nextRevealLength(shown: number, target: number, dtMs: number): number {
   const backlog = target - shown;
@@ -23,9 +26,12 @@ export function useSmoothText(text: string, streaming: boolean): string {
     let last = performance.now();
     let raf = 0;
     const tick = (now: number) => {
-      shownRef.current = nextRevealLength(shownRef.current, text.length, now - last);
-      last = now;
-      setShown(shownRef.current);
+      // Faster frames wait: `last` moves only on an update, so dt spans the skipped frames and the pace (chars/s) holds.
+      if (now - last >= MIN_FRAME_MS) {
+        shownRef.current = nextRevealLength(shownRef.current, text.length, now - last);
+        last = now;
+        setShown(shownRef.current);
+      }
       if (shownRef.current < text.length) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);

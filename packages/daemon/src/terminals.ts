@@ -406,6 +406,10 @@ export function createTerminals(root = nodePtyRoot(), platform = process.platfor
 
   /** Unlisted at once; attached connections get the exit when the shell is gone. */
   function closeTerminal(t: Terminal) {
+    // The drain poll of a paused output (a slow connection) must not outlive the terminal: the shell's exit (and with it
+    // `finish`) can lag the close (a slow ConPTY), and the interval would keep polling a killed shell.
+    clearInterval(t.paused);
+    t.paused = undefined;
     stop(t);
     terminals.delete(t.id);
     try {

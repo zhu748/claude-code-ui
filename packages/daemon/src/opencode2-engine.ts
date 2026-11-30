@@ -838,7 +838,8 @@ class OpenCode2Session implements EngineSession {
       });
     };
     if (!afterStop) start();
-    else void Promise.race([this.turnEnd?.done, new Promise((r) => setTimeout(r, TURN_END_WAIT_MS))]).then(start);
+    // `this.turnEnd?.done` being undefined is a non-thenable that wins the race at once; a never-settling stand-in keeps the wait to the timeout.
+    else void Promise.race([this.turnEnd?.done ?? new Promise<void>(() => {}), new Promise((r) => setTimeout(r, TURN_END_WAIT_MS))]).then(start);
     return messageID;
   }
 

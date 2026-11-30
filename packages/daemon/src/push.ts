@@ -112,8 +112,17 @@ export function createNotifier(opts: {
       if (part.state === "needs_input") fireGrouped(id, t, `Needs input · ${t.request ? describe(t.request) : "waiting for an answer"}`, false);
       else if ((part.state === "error" || (part.state === "idle" && !part.working)) && busy && !part.keepWarm) {
         const body = t.error ? `Error · ${t.error}` : (lastLine(t.text) ?? "Finished");
-        t.timer = setTimeout(() => fire(id, t, body), FINISH_DELAY_MS);
+        // unref: a pending finish notification never holds the process open.
+        t.timer = setTimeout(() => fire(id, t, body), FINISH_DELAY_MS).unref();
       }
+    },
+    /** A deleted session is never observed again: its tracked state (and any group it still counts in) is dropped, not kept forever. */
+    forget(sessionId: string) {
+      const t = sessions.get(sessionId);
+      if (!t) return;
+      clearTimeout(t.timer);
+      leave(sessionId, t);
+      sessions.delete(sessionId);
     },
   };
 }

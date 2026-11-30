@@ -15,7 +15,16 @@ const KEY = "claude-ui.seen";
 
 export function loadSeen(): Record<string, Seen> {
   try {
-    return JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    // Like parseShown below: a stored value of another shape (an older format, a stray array) is no record of showing
+    // anything, not a map of arbitrary values the unread marks then compare against.
+    const v = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return {};
+    return Object.fromEntries(
+      Object.entries(v).filter((e): e is [string, Seen] => {
+        const s = e[1] as Partial<Seen>;
+        return (s.epoch === undefined || typeof s.epoch === "string") && typeof s.seq === "number" && Number.isFinite(s.seq);
+      }),
+    );
   } catch {
     return {};
   }

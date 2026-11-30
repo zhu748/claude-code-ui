@@ -3,7 +3,7 @@
 // Per-connection state: the session subscriptions and feeds and the running transcript search; `close` releases them.
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { DEFAULT_ENGINE, DRAFT_TOKEN, ENGINES, EFFORTS, imageBlock, KNOWN_HASH_MAX, LOCAL_SIDE, KNOWN_ID_MAX, KNOWN_MAX, MAX_SEARCH_CHARS, MIN_SEARCH_CHARS, isSupported, MAX_UPLOAD_BYTES, MAX_PROMPT_IMAGE_BYTES, omitMedia, parsePromptImageUpload, PERMISSION_MODES, BACK_MARKS_MAX, type AttachmentEntry, type AttachmentOwner, type AsideOpenResult, type PromptResult, type QuickCompactResult, type RewindMode, type SessionIdsResult } from "@claude-ui/protocol";
+import { DEFAULT_ENGINE, DRAFT_TOKEN, ENGINES, EFFORTS, imageBlock, KNOWN_HASH_MAX, LOCAL_SIDE, KNOWN_ID_MAX, KNOWN_MAX, MAX_SEARCH_CHARS, MIN_SEARCH_CHARS, isSupported, MAX_UPLOAD_BYTES, MAX_PROMPT_IMAGE_BYTES, omitMedia, parsePromptImageUpload, PERMISSION_MODES, BACK_MARKS_MAX, type AttachmentEntry, type AttachmentOwner, type AsideOpenResult, type Event, type PromptResult, type QuickCompactResult, type RewindMode, type SessionIdsResult } from "@claude-ui/protocol";
 import type { SessionsTypes } from "./areas.ts";
 import type { DaemonContext } from "./daemon-context.ts";
 import type { Area, Connection, Handlers, Msg, Respond } from "./dispatch.ts";
@@ -50,19 +50,50 @@ function parseKnown(v: unknown): Map<string, string> | undefined | null {
 
 export type SessionsAreaContext = Pick<DaemonContext, "sessions" | "findSession" | "restoreRefusal" | "locate" | "titleOf" | "list" | "listVersions" | "sessionIds" | "catalogues" | "rememberEngine" | "rememberLastUsed" | "addProject" | "projects" | "allowed" | "inside" | "refused" | "isRemoving" | "deleting" | "uploads" | "firstSend" | "localFiles" | "localFilesCache" | "mirror" | "holds" | "unhold" | "queue" | "sendPrompt" | "runBash" | "autoContinue" | "briefDropped" | "briefFailed" | "startBrief" | "dropQueuedBrief" | "asideOf" | "settings" | "saveSettings" | "orchestration" | "deleteSessionById" | "appSettings" | "broadcast" | "broadcastSettings" | "clock" | "perfMon" | "logEpoch" | "media" | "checkArtifact" | "readArtifactPiece" | "scratchpadRoot" | "within" | "transcripts" | "transcriptCwd" | "sessionCwd" | "projectsDir" | "port"> & { opts: Pick<DaemonContext["opts"], "attached" | "replayMaxEvents"> };
 
-export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): Area<SessionsTypes> {
-  const { sessions, findSession, restoreRefusal, locate, titleOf, list, listVersions, sessionIds, catalogues, rememberEngine, rememberLastUsed, addProject, projects, allowed, inside, refused, isRemoving, deleting, uploads, firstSend, localFiles, localFilesCache, mirror, holds, unhold, queue, sendPrompt, runBash, autoContinue, briefDropped, briefFailed, startBrief, dropQueuedBrief, asideOf, settings, saveSettings, orchestration, deleteSessionById, appSettings, broadcast, broadcastSettings, clock, perfMon, logEpoch, media, checkArtifact, readArtifactPiece, scratchpadRoot, within, transcripts, transcriptCwd, sessionCwd, projectsDir, port, opts } = ctx;
-  const unsubscribes = new Map<string, () => void>();
-  /** This connection's session feeds: events go to the socket while its buffer allows, else from the log later (feed.ts). */
-  const feeds = createFeeds(conn.ws, (e) => {
+/** The same event reaches every subscribing connection's feed (one per open tab): the media-stripped event and its JSON
+ *  frame are the same for all of them, computed once per event (weakly cached by the event object — the log holds it
+ *  for the resumed feeds), not once per connection per event: a streaming turn's growing text was re-stringified for
+ *  every tab, and a media strip (a fresh part object) re-run for each. */
+const preparedEvents = new WeakMap<Event, string>();
+function preparedEvent(e: Event): string {
+  let data = preparedEvents.get(e);
+  if (data === undefined) {
     // Large base64 payloads (a screenshot in a tool_result, a pasted image) are left out of the wire event and load on
     // demand (session.media, GH-274) — the snapshot path already omits them; the live and replay paths used to push a
     // multi-MB frame into every subscriber's feed, where it blocked smaller events behind the buffer watermarks.
     const part = omitMedia(e.part);
-    conn.send(part === e.part ? e : { ...e, part });
-  });
+    preparedEvents.set(e, (data = JSON.stringify(part === e.part ? e : { ...e, part })));
+  }
+  return data;
+}
+
+export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): Area<SessionsTypes> {
+  const { sessions, findSession, restoreRefusal, locate, titleOf, list, listVersions, sessionIds, catalogues, rememberEngine, rememberLastUsed, addProject, projects, allowed, inside, refused, isRemoving, deleting, uploads, firstSend, localFiles, localFilesCache, mirror, holds, unhold, queue, sendPrompt, runBash, autoContinue, briefDropped, briefFailed, startBrief, dropQueuedBrief, asideOf, settings, saveSettings, orchestration, deleteSessionById, appSettings, broadcast, broadcastSettings, clock, perfMon, logEpoch, media, checkArtifact, readArtifactPiece, scratchpadRoot, within, transcripts, transcriptCwd, sessionCwd, projectsDir, port, opts } = ctx;
+  const unsubscribes = new Map<string, () => void>();
+  /** This connection's session feeds: events go to the socket while its buffer allows, else from the log later (feed.ts). */
+  const feeds = createFeeds(conn.ws, (e) => conn.sendPrepared(preparedEvent(e)));
   let subscribeOrder = 0;
   let searching: AbortController | undefined;
+  /** Concurrent `session.subscribe`s for one session must not interleave: the awaits in the setup (find, title, local settings)
+   * used to let a later subscribe overwrite an earlier one's unsubscribe closure (`unsubscribes` held one per session), leaking
+   * the loser's feed stop, transcript watch and hold on the CLI — which then never idle-closed. A queue per session id keeps
+   * the bookkeeping sequential, as if the messages had arrived one at a time; `session.unsubscribe` joins the same queue so a
+   * subscribe it follows cannot register after it. */
+  const subscribeQueues = new Map<string, Promise<void>>();
+  const queued = async <T>(id: string, run: () => Promise<T>): Promise<T> => {
+    const prev = subscribeQueues.get(id) ?? Promise.resolve();
+    let end!: () => void;
+    const gate = new Promise<void>((done) => (end = done));
+    const tail = prev.then(() => gate);
+    subscribeQueues.set(id, tail);
+    try {
+      await prev;
+      return await run();
+    } finally {
+      end();
+      if (subscribeQueues.get(id) === tail) subscribeQueues.delete(id);
+    }
+  };
   const find = async (r: Respond, id: string, background = false) => {
     const s = await findSession(id, background);
     if (s) return s;
@@ -149,52 +180,62 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     if (known === null) return r.fail("bad_request", `known must be an array of at most ${KNOWN_MAX} [part id, hash] string pairs (id <= ${KNOWN_ID_MAX}, hash <= ${KNOWN_HASH_MAX} characters)`);
     const span = perfMon.span("session.open");
     try {
-      const s = await find(r, msg.sessionId, msg.background === true);
-      const title = s && (await titleOf(s));
-      if (!s || conn.ws.readyState !== conn.ws.OPEN) return;
-      // The snapshot below is synchronous and reads the plan folders: warm the local settings files first.
-      if (!localFilesCache.has(s.cwd)) await localFiles(s.cwd);
-      if (conn.ws.readyState !== conn.ws.OPEN) return;
-      // Only an explicit open (link, notification) adds the project; a reconnect resubscribe must not bring back a removed one.
-      if (msg.addProject === true) addProject(s.cwd);
-      unsubscribes.get(s.id)?.();
-      // A plain subscribe holds the session's CLI (idle close) until it is released; `background` only follows.
-      // An Aside is held by any subscriber: its popup is open (a reconnect resubscribes in the background otherwise).
-      const hold = msg.background !== true || !!asideOf(s.id);
-      const keep = (stop: () => void, release: () => void) => {
-        if (hold) holds.set(s.id, (holds.get(s.id) ?? 0) + 1);
-        unsubscribes.set(s.id, () => (stop(), release(), hold && unhold(s.id)));
-      };
-      // Different epoch: the client's seqs belong to an earlier daemon run, so replay everything.
-      // Same epoch but ahead of the log: the session was dropped and restored in this run (its seq restarted); the client's seq means nothing, so snapshot.
-      const since = msg.logEpoch === logEpoch && msg.sinceSeq <= s.seq() ? msg.sinceSeq : 0;
-      // A shown tab (plain subscribe) is sent first when the link is slow.
-      const shown = msg.background !== true;
-      const from = typeof msg.from === "string" ? msg.from : undefined;
-      // Paged, first subscribe or new epoch: a snapshot (last page) instead of the replay; reply, snapshot and subscribe in one synchronous step.
-      // `known` (part hashes the page holds) only shrinks a snapshot reply: refs for the parts it already has (GH-771).
-      const snapshotOf = (f: string | undefined) => (known ? s.snapshot(f, known) : s.snapshot(f));
-      let snap = msg.paged === true && since === 0 ? snapshotOf(from) : undefined;
-      // A background view far behind (a reconnect after a long gap) takes the snapshot too when the page is clearly smaller than the gap (GH-767; a page is at
-      // most PAGE_PARTS parts, but one giant turn comes whole, where the replay is the cheaper one). A shown tab keeps the replay (its scroll position).
-      if (!snap && msg.paged === true && !shown && since > 0) {
-        const gap = s.countAfter(since);
-        if (gap > (opts.replayMaxEvents ?? REPLAY_MAX_EVENTS)) {
-          const page = snapshotOf(from);
-          if (page.snapshot.page.parts.length * 2 < gap) snap = page;
-        }
-      }
-      if (snap) {
-        r.reply({ logEpoch, seq: snap.seq, session: s.info(), title: title!, snapshot: snap.snapshot, ...planDirsOf(s) });
-        const stop = feeds.follow(s, snap.seq, shown, order);
-        return keep(stop, mirror(s));
-      }
-      r.reply({ logEpoch, seq: s.seq(), session: s.info(), title: title!, ...planDirsOf(s) });
-      const stop = feeds.follow(s, since, shown, order);
-      return keep(stop, mirror(s));
+      return await queued(msg.sessionId, () => subscribeNow(msg, r, known, order));
     } finally {
       span.end();
     }
+  };
+  const subscribeNow = async (msg: Msg<"session.subscribe">, r: Respond, known: Map<string, string> | undefined, order: number) => {
+    const s = await find(r, msg.sessionId, msg.background === true);
+    const title = s && (await titleOf(s));
+    if (!s || conn.ws.readyState !== conn.ws.OPEN) return;
+    // The snapshot below is synchronous and reads the plan folders: warm the local settings files first.
+    if (!localFilesCache.has(s.cwd)) await localFiles(s.cwd);
+    if (conn.ws.readyState !== conn.ws.OPEN) return;
+    // Only an explicit open (link, notification) adds the project; a reconnect resubscribe must not bring back a removed one.
+    if (msg.addProject === true) addProject(s.cwd);
+    unsubscribes.get(s.id)?.();
+    // A plain subscribe holds the session's CLI (idle close) until it is released; `background` only follows.
+    // An Aside is held by any subscriber: its popup is open (a reconnect resubscribes in the background otherwise).
+    const hold = msg.background !== true || !!asideOf(s.id);
+    const keep = (stop: () => void, release: () => void) => {
+      if (hold) holds.set(s.id, (holds.get(s.id) ?? 0) + 1);
+      // Idempotent: close() clears nothing from `unsubscribes`, so a closure must survive being run by both the next
+      // subscribe and the connection close without double-releasing the mirror or double-unholding the CLI.
+      let done = false;
+      unsubscribes.set(s.id, () => {
+        if (done) return;
+        done = true;
+        stop(), release(), hold && unhold(s.id);
+      });
+    };
+    // Different epoch: the client's seqs belong to an earlier daemon run, so replay everything.
+    // Same epoch but ahead of the log: the session was dropped and restored in this run (its seq restarted); the client's seq means nothing, so snapshot.
+    const since = msg.logEpoch === logEpoch && msg.sinceSeq <= s.seq() ? msg.sinceSeq : 0;
+    // A shown tab (plain subscribe) is sent first when the link is slow.
+    const shown = msg.background !== true;
+    const from = typeof msg.from === "string" ? msg.from : undefined;
+    // Paged, first subscribe or new epoch: a snapshot (last page) instead of the replay; reply, snapshot and subscribe in one synchronous step.
+    // `known` (part hashes the page holds) only shrinks a snapshot reply: refs for the parts it already has (GH-771).
+    const snapshotOf = (f: string | undefined) => (known ? s.snapshot(f, known) : s.snapshot(f));
+    let snap = msg.paged === true && since === 0 ? snapshotOf(from) : undefined;
+    // A background view far behind (a reconnect after a long gap) takes the snapshot too when the page is clearly smaller than the gap (GH-767; a page is at
+    // most PAGE_PARTS parts, but one giant turn comes whole, where the replay is the cheaper one). A shown tab keeps the replay (its scroll position).
+    if (!snap && msg.paged === true && !shown && since > 0) {
+      const gap = s.countAfter(since);
+      if (gap > (opts.replayMaxEvents ?? REPLAY_MAX_EVENTS)) {
+        const page = snapshotOf(from);
+        if (page.snapshot.page.parts.length * 2 < gap) snap = page;
+      }
+    }
+    if (snap) {
+      r.reply({ logEpoch, seq: snap.seq, session: s.info(), title: title!, snapshot: snap.snapshot, ...planDirsOf(s) });
+      const stop = feeds.follow(s, snap.seq, shown, order);
+      return keep(stop, mirror(s));
+    }
+    r.reply({ logEpoch, seq: s.seq(), session: s.info(), title: title!, ...planDirsOf(s) });
+    const stop = feeds.follow(s, since, shown, order);
+    return keep(stop, mirror(s));
   };
   const pageOrEdits = async (msg: Msg<"session.page" | "session.edits" | "session.artifacts">, r: Respond) => {
     const s = await find(r, msg.sessionId);
@@ -257,12 +298,13 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     const x = readArtifactPiece(e.src, msg.key, msg.offset, msg.length);
     return "code" in x ? r.fail(x.code, x.message) : r.reply(x);
   };
-  const unsubscribe = async (msg: Msg<"session.unsubscribe">, r: Respond) => {
-    // No find(): this must not restore a session.
-    unsubscribes.get(msg.sessionId)?.();
-    unsubscribes.delete(msg.sessionId);
-    return r.reply({});
-  };
+  const unsubscribe = async (msg: Msg<"session.unsubscribe">, r: Respond) =>
+    // Queued behind a subscribe still setting up, so it cannot run before a closure that subscribes after it; no find(): this must not restore a session.
+    queued(msg.sessionId, async () => {
+      unsubscribes.get(msg.sessionId)?.();
+      unsubscribes.delete(msg.sessionId);
+      return r.reply({});
+    });
   function promptImages(msg: { images?: string[] }, s: Session, r: Respond): string[] | undefined {
     const images = msg.images ?? [];
     if (!Array.isArray(images)) return r.fail("bad_images", "Expected an array of images."), undefined;
@@ -654,7 +696,8 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
   };
   const projectOpen = async (msg: Msg<"project.open">, r: Respond) => {
     const cwd = allowed(msg.cwd);
-    if (!cwd || !statSync(cwd).isDirectory()) return r.fail("cwd_not_allowed", `not a directory inside the allowlisted roots: ${msg.cwd}`);
+    // The directory can be deleted between allowed() and the check: a failed stat is "not a directory", not an internal error.
+    if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) return r.fail("cwd_not_allowed", `not a directory inside the allowlisted roots: ${msg.cwd}`);
     try {
       projects.open(cwd);
     } catch (err) {

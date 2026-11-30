@@ -31,7 +31,9 @@ const MAX_ACTIVE_FOLDERS = 64;
 const readMap = (): Record<string, string> => {
   try {
     const v: unknown = JSON.parse(localStorage.getItem(ACTIVE_KEY) ?? "");
-    return v && typeof v === "object" ? (v as Record<string, string>) : {};
+    // An array is an object too, and a value of another type is not a terminal id.
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return {};
+    return Object.fromEntries(Object.entries(v).filter((e): e is [string, string] => typeof e[1] === "string"));
   } catch {
     return {}; // Blocked, absent or the legacy plain id: the first terminal is selected.
   }
