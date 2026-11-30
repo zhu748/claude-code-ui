@@ -20,8 +20,10 @@ function color256(n: number): string {
   return `rgb(${level(Math.floor(c / 36))},${level(Math.floor(c / 6) % 6)},${level(c % 6)})`;
 }
 
-// SGR sequences are kept; any other CSI/OSC escape (cursor moves, titles, links) is dropped.
-const ESCAPE = /\x1b\[([\d;]*)m|\x1b\[[\d;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// SGR sequences are kept; any other escape is dropped: CSI and OSC first, then the generic ESC + intermediates + final
+// form (charset designations like ESC ( B on a curses exit, keypad modes ESC = / ESC >, the RIS reset ESC c) that real
+// CLI tools emit and whose payload bytes used to leak into the rendered output as visible garbage.
+const ESCAPE = /\x1b\[([\d;]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]/g;
 
 function apply(style: CSSProperties, params: string): CSSProperties {
   const codes = params === "" ? [0] : params.split(";").map(Number);

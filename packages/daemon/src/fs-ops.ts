@@ -1,5 +1,5 @@
 import { closeSync, type Stats, constants, fstatSync, lstatSync, mkdirSync, openSync, read, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, write } from "node:fs";
-import { opendir, open, rm, unlink } from "node:fs/promises";
+import { opendir, open, rm, unlink, lstat } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { CHUNK_BYTES, copyName, fileNameError, TRANSFER_MAX_BYTES, TRANSFER_MAX_ENTRIES, type FsChunkResult, type FsDeleteResult, type FsPathResult, type FsWalkEntry, type FsWalkResult } from "@claude-ui/protocol";
@@ -154,7 +154,14 @@ export async function renameEntry(ctx: FsOpsContext, path: string, name: string,
         renameSync(aside, to);
         throw err;
       }
-      await rm(aside, { recursive: true, force: true, maxRetries: 3 });
+      // The rename has succeeded by here; a cleanup that cannot delete the aside (a file inside the replaced folder open
+      // elsewhere on Windows: EBUSY/EPERM even after retries) used to fall into the catch below and report the whole
+      // replace as failed while it had already happened, leaving the `.name.replaced-xxxx` folder on disk forever.
+      try {
+        await rm(aside, { recursive: true, force: true, maxRetries: 3 });
+      } catch (e) {
+        console.error(`fs.rename: removing the replaced ${aside} failed:`, e);
+      }
     } else {
       if (old) history?.(to);
       renameSync(r.target, to);
@@ -309,16 +316,23 @@ export async function walkEntry(ctx: FsOpsContext, path: string, maxEntries = TR
     if (!st.isDirectory()) return { entries, bytes };
     if (parentChanged(dirname(top)) && !isRoot(ctx, top)) return changed(path);
     const queue = [""];
-    while (queue.length) {
-      const rel = queue.shift()!;
+    // Index iteration, not shift(): a wide tree keeps thousands of pending folders in `queue`, and shift()'s per-pop
+    // memmove made the walk O(n²) (~50M element moves at the 10k-entry cap). Stats run as one threadpool batch per
+    // folder: they used to be one synchronous lstatSync burst per entry, stalling every open session while it lasted.
+    for (let qi = 0; qi < queue.length; qi++) {
+      const rel = queue[qi]!;
       const abs = rel === "" ? top : join(top, ...rel.split("/"));
       const handle = await opendir(abs);
-      for await (const e of handle) {
-        const childRel = rel === "" ? e.name : `${rel}/${e.name}`;
-        const childAbs = join(abs, e.name);
-        const cst = lstatSync(childAbs);
+      const names: string[] = [];
+      for await (const e of handle) names.push(e.name);
+      const stats = await Promise.all(names.map((n) => lstat(join(abs, n))));
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i]!;
+        const cst = stats[i]!;
+        const childRel = rel === "" ? name : `${rel}/${name}`;
+        const childAbs = join(abs, name);
         const f = add(childRel, cst, childAbs);
-        if (f) return f; // leaving the loop closes the handle
+        if (f) return f; // the handle is already closed
         if (cst.isDirectory()) queue.push(childRel);
       }
     }

@@ -43,6 +43,9 @@ type Terminal = TerminalInfo & {
   owner: object;
   pty: IPty;
   buffer: string;
+  /** Bumped on every buffer append or trim: the agent terminal tools key their scrollback cleanup cache on it (a length key
+   * would alias when a trim lands on a length that was cached before). */
+  rev: number;
   listeners: Set<Listener>;
   paused?: NodeJS.Timeout;
   /** The PTY master's fd number. */
@@ -255,6 +258,7 @@ export function createTerminals(root = nodePtyRoot(), platform = process.platfor
       owner,
       pty,
       buffer: "",
+      rev: 0,
       listeners: new Set(),
       fd,
       socket,
@@ -296,6 +300,7 @@ export function createTerminals(root = nodePtyRoot(), platform = process.platfor
       // Lazy trim: appending is the hot path (a busy shell writes many chunks a second, each a fresh string otherwise),
       // so the buffer may grow to twice the cap before it is cut back to the cap; `attach` returns it trimmed either way.
       t.buffer = t.buffer.length + data.length > 2 * BUFFER_CHARS ? trimScrollback(t.buffer + data) : t.buffer + data;
+      t.rev++;
       t.listeners.forEach((l) => l.output(data));
       // A slow connection: stop reading the shell's output (it blocks on a full PTY) until the socket drained.
       if (t.paused || backlog() <= PAUSE_BYTES) return;

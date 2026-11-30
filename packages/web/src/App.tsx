@@ -1626,7 +1626,12 @@ export function App() {
   }
 
   // Listed sessions this page covers with in-app cards: only while in-app notifications are on and the page is focused and visible.
-  const coveredKey = inApp && focused ? list.filter((s) => !s.archived).map((s) => s.id).sort().slice(0, 2000).join(",") : undefined;
+  // Memoized: the join runs over the whole list on every render, and App re-renders per event batch (a memoized key keeps
+  // the push.focus effect from re-running too).
+  const coveredKey = useMemo(
+    () => (inApp && focused ? list.filter((s) => !s.archived).map((s) => s.id).sort().slice(0, 2000).join(",") : undefined),
+    [inApp, focused, list],
+  );
   // The daemon suppresses pushes for the session a focused, visible tab shows; resent after every reconnect.
   useEffect(() => {
     if (status !== "connected") return;
@@ -1685,7 +1690,12 @@ export function App() {
   useEffect(() => applyTheme(theme), [theme]);
 
   // GH-378: a view of another daemon run than the seen mark, and a tab of a session not loaded in this run (no view), also count output after the lastActivity this browser last showed.
-  const unread = new Set(list.filter((s) => (views[s.id] || (!followed(s) && tabs.includes(s.id))) && tabUnread(views[s.id], seen[s.id], s.lastActivity, shownActivity[s.id]) === true).map((s) => s.id));
+  // Memoized: a full-list scan per render; `views` changes identity with every event batch, `list` on every list refresh,
+  // and the rest only on user actions, so the set is derived only when one of those changed.
+  const unread = useMemo(
+    () => new Set(list.filter((s) => (views[s.id] || (!followed(s) && tabs.includes(s.id))) && tabUnread(views[s.id], seen[s.id], s.lastActivity, shownActivity[s.id]) === true).map((s) => s.id)),
+    [list, views, seen, tabs, shownActivity, followed],
+  );
   const unreadRef = useRef(unread);
   unreadRef.current = unread;
   // Focus (GH-159): every unanswered request; the sidebar row, the Focus tab, the browser tab and the status text all show the same number of sessions.
@@ -3888,6 +3898,10 @@ export function App() {
       </section>
     </div>
   );
+  // Stable context value: a fresh object literal per render re-rendered every QuickCompactCard on every event batch.
+  const openRef = useRef(open);
+  openRef.current = open;
+  const quickCompactSource = useMemo(() => ({ open: (id: string) => openRef.current(id), title: (id: string) => list.find((s) => s.id === id)?.title }), [list]);
   return (
     <OpenExternalContext value={openExternal}>
     <RunInTerminalContext value={runInTerminal}><ClaudeLoginContext value={openLogin}>
@@ -3897,7 +3911,7 @@ export function App() {
     <AddonApiContext value={addonApi}>
     <AddonStatusContext value={addonStatus}>
     <AddonCommandContext value={runAddonCommand}>
-    <QuickCompactSourceContext value={{ open: (id) => open(id), title: (id) => list.find((s) => s.id === id)?.title }}>
+    <QuickCompactSourceContext value={quickCompactSource}>
     <SlotsProvider>
     <AvatarColors value={colors}>
     <SideLabel value={sideOf.badge}>
@@ -4377,7 +4391,7 @@ export function App() {
               })}
               {/* Mounted while the tab is open: hidden, it keeps its draft; replaced by the created session, it starts empty next time. */}
               {tabs.includes(NEW_TAB) && (
-                <NewSessionTab
+                <StableNewSessionTab
                   active={activeId === NEW_TAB && !optimistic[NEW_TAB]?.length}
                   projects={projects}
                   worktrees={worktrees}
@@ -5194,6 +5208,14 @@ export function NewSessionTab({ active, ...props }: { active: boolean } & Compon
   );
 }
 
+const MemoNewSessionTab = memo(NewSessionTab);
+
+/** The New session tab stays mounted (hidden) while open: memoized like a session tab, so an event batch of any session
+ *  re-renders neither this pane nor its prompt box — only a value prop or a catalogue/list change does. */
+function StableNewSessionTab(props: ComponentProps<typeof NewSessionTab>) {
+  return <MemoNewSessionTab {...useStableProps(props)} />;
+}
+
 /** New-session tab (OpenCode empty state): prompt box, model, and the project chip; the first prompt creates the session. */
 export function NewSession({
   projects,
@@ -5962,7 +5984,7 @@ export function SessionPane({
                 )}
               </UserMessage>
             ) : (
-              <PartView part={item.part} view={view} />
+              <PartView view={view} {...partProps(view, item.part)} />
             )
             );
             const part = item.kind === "part" ? item.part : undefined;
@@ -6937,7 +6959,7 @@ function Timeline({ view, parentId, items = timeline(view, parentId) }: { view: 
     item.kind === "context" ? (
       <ContextGroup key={item.id} calls={item.calls} result={(c) => resultOf(view, c)} awaiting={(c) => awaitingPermission(view).has(c.toolUseId)} />
     ) : (
-      <PartView key={item.part.id} part={item.part} view={view} />
+      <PartView key={item.part.id} view={view} {...partProps(view, item.part)} />
     ),
   );
 }
@@ -6965,6 +6987,23 @@ const resultOf = (view: SessionView, call: { toolUseId: string }) => {
   const p = view.parts.get(`${call.toolUseId}:result`);
   return p?.type === "tool_result" ? p : undefined;
 };
+
+type ToolResult = Extract<Part, { type: "tool_result" }>;
+
+/** PartView's view-derived props, computed by the caller so PartView can memo on them: the view object itself is new with
+ *  every event batch, but these five values change only when something this row shows changed (its part, its folded result,
+ *  its awaiting state, its plan, its run's child items). `items` is the child timeline of a run card (inline task, fork,
+ *  subagent). */
+function partProps(view: SessionView, part: Part): { part: Part; result?: ToolResult; awaiting?: boolean; plan?: string; items?: TimelineItem[] } {
+  const call = part.type === "tool_call" || part.type === "subagent" ? part : undefined;
+  return {
+    part,
+    result: call ? resultOf(view, call) : undefined,
+    awaiting: part.type === "subagent" ? awaitingPermission(view).has(part.id) : part.type === "tool_call" ? awaitingPermission(view).has(part.toolUseId) : false,
+    plan: part.type === "tool_call" ? planOfPart(view, part) : undefined,
+    items: part.type === "subagent" ? timeline(view, part.id) : part.type === "tool_call" && inlineTaskTool(part.tool) ? timeline(view, part.toolUseId) : undefined,
+  };
+}
 
 /** The newest prompt of the view, from the end without copying the order (the Thinking row names its turn). */
 const lastUserTextId = (view: SessionView): string | undefined => {
@@ -7043,7 +7082,7 @@ function UserMessage({ part, view, index, pending, actions, children }: { part: 
   return (
     // 12px item gap + 12px = OpenCode 24px turn gap.
     <div ref={ref} className={`group flex flex-col gap-1 ${index ? "mt-3" : ""}`} data-testid="user-message" data-part="user-message" data-pending={pending ? "" : undefined}>
-      <PartView part={part} view={view} />
+      <PartView view={view} {...partProps(view, part)} />
       {/* Shown on hover or keyboard focus (OpenCode user bubble). */}
       <MessageActions
         className={pending ? "invisible ml-auto" : "ml-auto opacity-0 transition-opacity motion-reduce:transition-none group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100"}
@@ -7094,7 +7133,11 @@ function ThinkingRow({ className, turn }: { className?: string; turn?: string })
   );
 }
 
-function PartView({ part, view }: { part: Part; view: SessionView }) {
+/** One part row. Memoized on its view-derived props (`partProps`), not on the view: a new view arrives with every event
+ *  batch, but a row re-renders only when its own part, folded result, awaiting state, plan or run items changed — everything
+ *  it renders from the view flows through those. `view` reaches only the inner Timeline of a run card, which re-renders
+ *  with it because a run's `items` change identity per view. */
+const PartView = memo(function PartView({ part, view, result, awaiting, plan, items }: { part: Part; view: SessionView; result?: ToolResult; awaiting?: boolean; plan?: string; items?: TimelineItem[] }) {
   const tr = useT();
   const openRun = use(OpenRunContext);
   switch (part.type) {
@@ -7131,27 +7174,24 @@ function PartView({ part, view }: { part: Part; view: SessionView }) {
       return <AssistantText text={part.text} streaming={part.streaming} />;
     case "tool_call":
       if (inlineTaskTool(part.tool)) {
-        // GH-734: the inline task's steps are the child parts of its call.
-        const items = timeline(view, part.toolUseId);
+        // GH-734: the inline task's steps are the child parts of its call; `items`/`result` arrive as props (partProps).
         // The card shows the result text once: not also as the last assistant text step.
-        const res = resultOf(view, part);
-        const out = res && inlineTaskResult(res.output);
-        const shown = out?.text ? withoutResultText(items, out.text, out.truncated) : items;
-        const stepCount = stepCountOf(items);
-        return <ToolCard call={part} result={resultOf(view, part)} awaiting={awaitingPermission(view).has(part.toolUseId)} run={{ steps: <Timeline view={view} items={shown} />, stepCount, hasParts: items.length > 0 }} />;
+        const out = result && inlineTaskResult(result.output);
+        const shown = out?.text ? withoutResultText(items ?? [], out.text, out.truncated) : (items ?? []);
+        const stepCount = stepCountOf(items ?? []);
+        return <ToolCard call={part} result={result} awaiting={awaiting} run={{ steps: <Timeline view={view} items={shown} />, stepCount, hasParts: (items?.length ?? 0) > 0 }} />;
       }
-      return <ToolCard call={part} result={resultOf(view, part)} awaiting={awaitingPermission(view).has(part.toolUseId)} plan={planOfPart(view, part)} />;
+      return <ToolCard call={part} result={result} awaiting={awaiting} plan={plan} />;
     case "subagent": {
       if (part.agentType === "fork") {
         // GH-718: a Fork run's steps are the child parts of its call; its result is its last text step, shown once in the card.
-        const items = timeline(view, part.id);
-        const text = part.status === "running" || part.status === "pending" ? "" : lastTextOf(items);
-        const shown = text ? withoutResultText(items, text) : items;
-        return <ForkCard part={part} text={text} awaiting={awaitingPermission(view).has(part.id)} run={{ steps: <Timeline view={view} items={shown} />, stepCount: stepCountOf(shown), hasParts: items.length > 0 }} onOpen={openRun && (() => openRun(part.id))} />;
+        const text = part.status === "running" || part.status === "pending" ? "" : lastTextOf(items ?? []);
+        const shown = text ? withoutResultText(items ?? [], text) : (items ?? []);
+        return <ForkCard part={part} text={text} awaiting={awaiting} run={{ steps: <Timeline view={view} items={shown} />, stepCount: stepCountOf(shown), hasParts: (items?.length ?? 0) > 0 }} onOpen={openRun && (() => openRun(part.id))} />;
       }
       return (
-        <SubagentGroup part={part} result={resultOf(view, part)} awaiting={awaitingPermission(view).has(part.id)} onOpen={openRun && (() => openRun(part.id))}>
-          <Timeline view={view} parentId={part.id} />
+        <SubagentGroup part={part} result={result} awaiting={awaiting} onOpen={openRun && (() => openRun(part.id))}>
+          <Timeline view={view} items={items ?? []} />
         </SubagentGroup>
       );
     }
@@ -7182,7 +7222,8 @@ function PartView({ part, view }: { part: Part; view: SessionView }) {
     default:
       return null;
   }
-}
+  // `view` is deliberately not compared: every view-derived value PartView renders is one of the compared props.
+}, (prev, next) => prev.part === next.part && prev.result === next.result && prev.awaiting === next.awaiting && prev.plan === next.plan && prev.items === next.items);
 
 /** Bash mode: what the user ran (`!command`) and its output, always open; a status line while running, stopped or failed. */
 function BashCard({ part }: { part: Extract<Part, { type: "bash" }> }) {

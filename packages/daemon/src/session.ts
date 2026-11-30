@@ -619,10 +619,15 @@ export class Session {
     const pos = this.index.apply({ type: "event", sessionId: this.id, seq, part });
     const e: Event = { type: "event", sessionId: this.id, seq, ...(pos !== undefined && { pos }), part };
     // A streaming text/thinking or running bash part carries the whole state so far: the log keeps the id's first event and its latest (GH-139).
+    // Fast path: the previous event of a streaming part is almost always the log's last entry (the common single-stream
+    // case), where the reverse scan used to walk the whole log once per delta on multi-stream turns.
     const prev = this.latest.get(part.id);
     if (prev && prev !== "first") {
-      const i = this.log.lastIndexOf(prev);
-      if (i >= 0) this.log.splice(i, 1);
+      if (this.log[this.log.length - 1] === prev) this.log.pop();
+      else {
+        const i = this.log.lastIndexOf(prev);
+        if (i >= 0) this.log.splice(i, 1);
+      }
     }
     if (replaceable(part)) this.latest.set(part.id, prev ? e : "first");
     else this.latest.delete(part.id);

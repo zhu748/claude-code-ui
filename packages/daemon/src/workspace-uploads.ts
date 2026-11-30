@@ -4,9 +4,12 @@ import { mkdir, open, readFile, readdir, rename, unlink, writeFile } from "node:
 import { join } from "node:path";
 import { CHUNK_BYTES, CHUNKED_UPLOAD_ID, fileNameError, MIN_WORKSPACE_UPLOAD_CHUNK_BYTES, type ChunkedUploadAction, type WorkspaceUploadResult } from "@claude-ui/protocol";
 import { OPEN_READ, OPEN_WRITE, real, sameFile } from "./fd-check.ts";
-import type { FsOpResult, FsOpsContext } from "./fs-ops.ts";
+import { DUPLICATE_MAX, type FsOpResult, type FsOpsContext } from "./fs-ops.ts";
 
 export const WORKSPACE_UPLOAD_PART = /^\.claude-ui-upload-[a-f0-9]{32}\.part$/i;
+/** A workspace upload is bounded like Duplicate (the largest file write of the daemon): `begin` sizes were unbounded before,
+ *  and `.part` files grow on disk before any content check runs. */
+const WORKSPACE_UPLOAD_MAX_BYTES = DUPLICATE_MAX;
 const TTL_MS = 24 * 60 * 60_000;
 const codeOf = (err: unknown) => (err as NodeJS.ErrnoException).code;
 const identity = (st: BigIntStats) => `${st.dev}:${st.ino}`;
@@ -179,13 +182,11 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
     const { id } = msg;
     return serial(id, async () => {
       try {
-        const dir = fs.allowed(msg.path);
-        if (!dir) throw new UploadError("path_not_allowed", "The upload directory is no longer allowed.");
-        let job = await load(id);
-        if (job && job.dir !== dir) throw new UploadError("path_not_allowed", "The upload belongs to another directory.");
+        // Cancel first, before the directory checks: a job whose target folder was moved or deleted must still be
+        // cancellable (its stage and receipt go; `forget` tolerates a vanished directory), or it could only age out.
         if (msg.action === "cancel") {
+          const job = await load(id);
           if (job) {
-            checkDir(job);
             if (job.result) return result(job);
             const published = publishedPath(job);
             if (published) {
@@ -198,9 +199,16 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
           }
           return { offset: 0, digest: "" };
         }
+        const dir = fs.allowed(msg.path);
+        if (!dir) throw new UploadError("path_not_allowed", "The upload directory is no longer allowed.");
+        let job = await load(id);
+        if (job && job.dir !== dir) throw new UploadError("path_not_allowed", "The upload belongs to another directory.");
         if (msg.action === "begin") {
           const name = safeName(msg.name);
           if (!Number.isSafeInteger(msg.size) || msg.size < 0) throw new UploadError("bad_request", "The upload size is invalid.");
+          // Bounded like every other file write of the daemon (Duplicate's limit): an unauthenticated-size begin could
+          // fill the disk with .part files before any content check ran.
+          if (msg.size > WORKSPACE_UPLOAD_MAX_BYTES) throw new UploadError("too_large", `This upload is larger than ${Math.floor(WORKSPACE_UPLOAD_MAX_BYTES / 1024 / 1024)} MiB.`);
           const chunkBytes = msg.chunkBytes ?? CHUNK_BYTES;
           if (!Number.isSafeInteger(chunkBytes) || chunkBytes < MIN_WORKSPACE_UPLOAD_CHUNK_BYTES || chunkBytes > CHUNK_BYTES) throw new UploadError("bad_request", "The upload chunk size is invalid.");
           if (!job) {

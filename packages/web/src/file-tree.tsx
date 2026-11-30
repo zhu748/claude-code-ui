@@ -1,5 +1,5 @@
 // The Files tab's file tree (docs/spec.md "Layout", Side panel): a flat ARIA tree with file-type icons, git marks (each file marked by its own repository), a filter field and keyboard navigation.
-import { Fragment, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type RefObject } from "react";
+import { Fragment, memo, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type RefObject } from "react";
 import { ContextMenu } from "@base-ui/react/context-menu";
 import { fileNameProblem, LOCAL_SIDE, type FsDeleteResult, type FsEntry, type FsListResult, type FsPathResult, type FsSearchResult, type GitDiffResult, type GitRepo } from "@claude-ui/protocol";
 import { ChevronRightIcon, FolderIcon, FolderOpenIcon, XIcon } from "lucide-react";
@@ -175,9 +175,12 @@ function NameInput({
   );
 }
 
-const rowEl = (root: HTMLElement | null, path: string) => [...(root?.querySelectorAll<HTMLElement>("[data-path]") ?? [])].find((e) => e.dataset.path === path);
+// O(1) attribute lookup (the old form scanned every rendered row to find one path; pending reveals ran it per render).
+const rowEl = (root: HTMLElement | null, path: string) => (root && path ? (root.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`) ?? undefined) : undefined);
 
-export function FileTree({
+/** Memoized below (export const FileTree): the Files panel re-renders on every editor draft change (every keystroke),
+ *  and the tree re-renders only when a value prop changes — a file opens, the git stamp moves, a reload is asked. */
+function FileTreeBase({
   client,
   cwd,
   side = LOCAL_SIDE,
@@ -1160,4 +1163,6 @@ export function FileTree({
     </>
   );
 }
+
+export const FileTree = memo(FileTreeBase);
 

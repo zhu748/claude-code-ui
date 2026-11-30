@@ -1122,15 +1122,22 @@ export class ClaudeSession implements EngineSession {
     this.session.emit({ type: "rewind", id: randomUUID(), userMessageId });
   }
 
-  /** Logs transcript messages (main chain, then subagent runs) through the transcript adapter (restore: the live one). */
+  /** Logs transcript messages (main chain, then subagent runs) through the transcript adapter (restore: the live one).
+   *  One malformed record (a missing message or usage field) is skipped with a notice, not thrown: a throw here used to
+   *  make the whole session unrestorable — every retry died on the same record — and it vanished from the UI. */
   private logTranscript(messages: SessionMessage[], adapter = this.transcript) {
     for (const m of messages) {
       this.known.add(m.uuid);
       if (!m.parent_tool_use_id) this.timeline.push(m.uuid);
-      for (const part of adapter.convert(m as SDKMessage)) {
-        // A subagent run's prompt is no checkpoint.
-        if (part.type === "user_text" && !part.parentId) this.checkpoints.set(part.id, this.lastAssistant);
-        this.session.emit(part);
+      try {
+        for (const part of adapter.convert(m as SDKMessage)) {
+          // A subagent run's prompt is no checkpoint.
+          if (part.type === "user_text" && !part.parentId) this.checkpoints.set(part.id, this.lastAssistant);
+          this.session.emit(part);
+        }
+      } catch (err) {
+        console.error(`session ${this.id}: transcript record ${m.uuid} (${m.type}) failed to convert:`, err);
+        this.session.emit({ type: "notice", id: m.uuid, level: "warning", text: "a transcript record could not be shown" });
       }
       if (m.type === "assistant" && !m.parent_tool_use_id) this.lastAssistant = m.uuid;
       // Bash mode's output record: the fork point of the next prompt (restore, sync).
@@ -1193,7 +1200,11 @@ export class ClaudeSession implements EngineSession {
     this.logTranscript(notices, this.adapter);
     const tail = this.timeline.at(-1);
     // A daemon-run message not in the transcript (yet): the timeline forked from the transcript at the last message both have.
-    const forked = tail !== undefined && !chain.some((m) => m.uuid === tail);
+    // Searched from the end: the timeline's tail is at (or near) the chain's end in the common case; a forward `some`
+    // scanned the whole chain on every sync (a 1 s poll while a terminal CLI runs).
+    let inChain = false;
+    if (tail !== undefined) for (let i = chain.length - 1; i >= 0; i--) if (chain[i]!.uuid === tail) (inChain = true), (i = -1);
+    const forked = tail !== undefined && !inChain;
     const timeline = new Set(this.timeline);
     const from = forked ? lastIndex(chain, (m) => timeline.has(m.uuid)) : lastIndex(chain, (m) => this.known.has(m.uuid));
     const fresh = chain.slice(from + 1).filter((m) => !this.known.has(m.uuid));

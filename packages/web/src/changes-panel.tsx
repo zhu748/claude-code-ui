@@ -360,11 +360,36 @@ export function ChangesPanel({
   const gitMode = effective !== "session";
   // Reads every listed file when the panel is shown and shows them (git modes read their rows' sides below), and on Reload.
   // Hidden it still reads: the tab count it reports needs the disk (a created and deleted file is not counted).
+  // Concurrency-limited and batched: an agent touching hundreds of files must not fire them all at once nor re-render
+  // the panel per reply (git marks use the same limit, see file-tree.tsx).
   useEffect(() => {
     if (gitMode || (hidden && !onCount)) return;
     let live = true;
-    for (const { path } of changes) readDisk(path).then((d) => live && setDisk((x) => ({ ...x, [path]: d })));
-    return () => void (live = false);
+    let batch: Record<string, Disk> = {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      timer = undefined;
+      if (!live || !Object.keys(batch).length) return;
+      const b = batch;
+      batch = {};
+      setDisk((x) => ({ ...x, ...b }));
+    };
+    void eachLimited(changes, 4, async ({ path }) => {
+      const d = await readDisk(path);
+      if (!live) return;
+      batch[path] = d;
+      if (Object.keys(batch).length >= 16) {
+        if (timer) clearTimeout(timer);
+        flush();
+      } else if (!timer) timer = setTimeout(flush, 50);
+    }).then(() => {
+      if (timer) clearTimeout(timer);
+      flush();
+    });
+    return () => {
+      live = false;
+      if (timer) clearTimeout(timer);
+    };
   }, [client, key, reread, hidden, gitMode, onCount]);
   // An edit outside the session (Bash, another app) re-reads that file alone, even behind another pane.
   // The agent editing its files fires one event per save: one file re-read each, not the whole list again per event.
@@ -564,12 +589,16 @@ export function ChangesPanel({
   useEffect(() => saveListWidth(listWidth), [listWidth]);
   // No filter in the narrow accordion (OpenCode has none there).
   const q = narrow ? "" : filter.trim().toLowerCase();
-  const matched = q ? rows.filter((r) => relPath(r.path, cwd).toLowerCase().includes(q)) : rows;
-  const tree = useMemo(() => fileTree(matched, cwd), [rows, q, cwd]);
+  const matched = useMemo(() => (q ? rows.filter((r) => relPath(r.path, cwd).toLowerCase().includes(q)) : rows), [rows, q, cwd]);
+  const tree = useMemo(() => fileTree(matched, cwd), [matched, cwd]);
   const [listView, setListView] = useState(loadListView);
   const flat = narrow || listView === "list";
   // The order on screen: the tree's, or by path in the list view and the narrow accordion (OpenCode's mobile review).
-  const shown = flat ? [...matched].sort((a, b) => slashed(relPath(a.path, cwd)).localeCompare(slashed(relPath(b.path, cwd)))) : treeOrder(tree);
+  // Memoized: every batched disk read (the effect above) re-renders the panel, and sorting re-derived `relPath` keys per compare before.
+  const shown = useMemo(
+    () => (flat ? [...matched].sort((a, b) => slashed(relPath(a.path, cwd)).localeCompare(slashed(relPath(b.path, cwd)))) : treeOrder(tree)),
+    [matched, flat, tree, cwd],
+  );
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   // Show changes (file tree menu): Uncommitted mode, no filter hiding the file, its folders open, the file selected and scrolled to.

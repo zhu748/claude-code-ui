@@ -8,7 +8,7 @@ import { rewordArgv, tagCreateArgv } from "@claude-ui/protocol";
 import type { GitCommitMenu, GitTagInfo, GitTagSigning, GitCommitted, GitOperation, GitOperationKind, GitRollbackFile, GitRollbackPreview, GitStash, HistoryReason } from "@claude-ui/protocol";
 import { gitOperation, gitRefs, hostOf, isHash, pinScope, repoPath, topIn, WorktreeError } from "./git.ts";
 import { branchInfo, branchRef, checkTagName, exclusive, gitBranch, HARDEN, localTagHash, MAX_ERROR, remoteConfigOf, tidy, writeEnv, type RemoteOptions } from "./git-remote.ts";
-import { openChecked, OPEN_READ, readAll, sameFile } from "./fd-check.ts";
+import { openChecked, OPEN_READ, readAll, real, sameFile } from "./fd-check.ts";
 import { runGit } from "./git-runner.ts";
 import { MAX_BYTES } from "./local-history.ts";
 
@@ -231,7 +231,7 @@ export async function gitAbort(cwd: string, o: { kind: unknown; snapshot: Snapsh
       const env = await writeEnvNoEditor(top);
       const op = await sameOperation(top, kind);
       // Conflict markers and the work the abort drops (tracked changes vs HEAD) go to Local history first.
-      snapFiles(top, new Set([...op.conflicted, ...(kind === "conflict" ? [] : await nameList(top, ["diff", "--name-only", "-z", "--no-renames", "HEAD"], env))]), "abort", o.snapshot);
+      await snapFiles(top, new Set([...op.conflicted, ...(kind === "conflict" ? [] : await nameList(top, ["diff", "--name-only", "-z", "--no-renames", "HEAD"], env))]), "abort", o.snapshot);
       if (kind !== "conflict") return { output: (await run(top, [kind, "--abort"], env)).out, refs: await gitRefs(top, o.allowed) };
       // Only the conflicted paths go back to HEAD (`reset --merge` would also drop other staged work). One that HEAD lacks (added by the stash) is removed.
       const files = op.conflicted;
@@ -389,7 +389,7 @@ export async function gitCommitAction(cwd: string, action: "undo" | "revert" | "
       if (!argv) throw bad(info.why?.[action] ?? `${action} is not available`);
       if (shown.length !== argv.length || shown.some((a, i) => a !== argv[i])) throw new WorktreeError("stale", "The command changed since the menu opened");
       if (o.mode === "hard" && o.dirty !== info.dirty) throw new WorktreeError("stale", "Files changed since the dialog opened: reopen it");
-      if (o.mode === "hard") snapFiles(top, lost, "reset", o.snapshot);
+      if (o.mode === "hard") await snapFiles(top, lost, "reset", o.snapshot);
       return runStop(top, argv.slice(HARDEN.length), env, o.allowed);
     });
   });
@@ -480,6 +480,8 @@ function entriesOf(status: string, files: Set<string>): { entries: Entry[]; reco
   const entries: Entry[] = [];
   const records: string[] = [];
   const parts = status.split("\0");
+  // Paths already pushed (the old `entries.some` scan was O(n²) over untracked entries, up to MAX_PATHS² comparisons).
+  const seen = new Set<string>();
   for (let i = 0; i < parts.length; i++) {
     const r = parts[i]!;
     const tag = r[0];
@@ -488,7 +490,7 @@ function entriesOf(status: string, files: Set<string>): { entries: Entry[]; reco
       if (!files.has(path)) continue;
       records.push(r);
       // One row per path: an index delete with an untracked copy of the same path stays the tracked entry.
-      if (!entries.some((e) => e.path === path)) entries.push({ path, kind: "A", unmerged: false, untracked: true });
+      if (!seen.has(path)) (seen.add(path), entries.push({ path, kind: "A", unmerged: false, untracked: true }));
     } else if (tag === "1" || tag === "u" || tag === "2") {
       const f = r.split(" ");
       const path = f.slice(tag === "1" ? 8 : tag === "2" ? 9 : 10).join(" ");
@@ -496,6 +498,7 @@ function entriesOf(status: string, files: Set<string>): { entries: Entry[]; reco
       if (!files.has(path) && !(oldPath !== undefined && files.has(oldPath))) continue;
       const [x, y] = [f[1]![0]!, f[1]![1]!];
       const kind = tag === "2" ? "R" : x === "A" ? "A" : x === "D" || y === "D" ? "D" : "M";
+      seen.add(path);
       entries.push({ path, kind, ...(oldPath !== undefined && { oldPath }), unmerged: tag === "u", untracked: false });
       records.push(oldPath === undefined ? r : `${r}\0${oldPath}`);
     }
@@ -503,16 +506,43 @@ function entriesOf(status: string, files: Set<string>): { entries: Entry[]; reco
   return { entries, records };
 }
 
-/** Local history entry (`localHistory.before`) of a file about to change (GH-565, GH-606). */
-type Snapshot = (hostPath: string, reason: HistoryReason, content?: string) => void;
+/** Local history entry (`localHistory.before`) of a file about to change (GH-565, GH-606); `wants(host)`: a snapshot read for the path would be kept. */
+type Snapshot = ((hostPath: string, reason: HistoryReason, content?: string) => void) & { wants?: (hostPath: string) => boolean };
 type Common = { allowed: RemoteOptions["allowed"]; snapshot: Snapshot };
+/** Up to MAX_BYTES of a plain file through a proven fd (fd-check's checks, async reads); deleted files, links, folders and oversized files give undefined. */
+async function readSnapshot(host: string): Promise<string | undefined> {
+  const canon = real(host);
+  if (!canon) return undefined;
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fh = await open(canon, OPEN_READ);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > MAX_BYTES) return undefined;
+    if (!sameFile(fh.fd, canon)) return undefined;
+    const buf = Buffer.alloc(st.size);
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await fh.read(buf, got, buf.length - got, got);
+      if (!bytesRead) break;
+      got += bytesRead;
+    }
+    return buf.subarray(0, got).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
 /** Snapshots the repository paths that are plain files on disk now; deleted files, links and folders have no content to keep. */
-function snapFiles(top: string, paths: Iterable<string>, reason: HistoryReason, snap: Snapshot) {
+async function snapFiles(top: string, paths: Iterable<string>, reason: HistoryReason, snap: Snapshot) {
   for (const p of paths) {
     const host = hostOf(top, p);
-    // One stat, no window between exists and lstat where a deleted file fails the whole write (git-readonly's pattern).
-    const st = lstatSync(host, { throwIfNoEntry: false });
-    if (st?.isFile()) snap(host, reason);
+    if (snap.wants && !snap.wants(host)) continue;
+    // The content is read here, off the event loop, and handed to the snapshot: a `before` without content reads the
+    // file synchronously (up to MAX_BYTES each), and a checkout or rollback over thousands of dirty files used to hold
+    // the daemon's event loop — every session's traffic — for the whole read while the repository's exclusive lock was held.
+    const text = await readSnapshot(host);
+    if (text !== undefined) snap(host, reason, text);
   }
 }
 /** Raw NUL-separated name list of a git call (`run` keeps only the last 8000 chars of text). */
@@ -536,7 +566,8 @@ async function classify(top: string, env: NodeJS.ProcessEnv, paths: unknown): Pr
   for (const e of entries) for (const p of [e.path, e.oldPath]) {
     if (p === undefined) continue;
     try {
-      const st = lstatSync(hostOf(top, p));
+      // Off the event loop: a rollback over up to MAX_PATHS files used to stat them in one synchronous burst.
+      const st = await lstat(hostOf(top, p));
       h.update(`\0${p}:${st.size}:${st.mtimeMs}`);
     } catch { /* absent */ }
   }
@@ -584,7 +615,7 @@ export async function gitRollback(cwd: string, o: { paths: unknown; token: unkno
         changing.push(e.path);
         if (e.oldPath !== undefined) (restore.push(e.oldPath), changing.push(e.oldPath));
       }
-      snapFiles(top, changing, "rollback", o.snapshot);
+      await snapFiles(top, changing, "rollback", o.snapshot);
       const batch = async (cmd: string[], list: string[]) => list.length ? (await run(top, [...LITERAL, ...cmd, ...FROM_STDIN], env, { input: list.join("\0") })).out : "";
       const out = [
         await batch(["add", "-A"], track),
@@ -677,7 +708,7 @@ async function switchTo(top: string, args: string[], smart: boolean, env: NodeJS
     if (!smart) throw new WorktreeError("local_changes", e.message);
   }
   const from = (await run(top, ["symbolic-ref", "--short", "-q", "HEAD"], env, { soft: true }).catch(() => ({ out: "" }))).out || "HEAD";
-  snapFiles(top, await nameList(top, ["diff", "--name-only", "-z", "--no-renames", "HEAD"], env), "checkout", snap);
+  await snapFiles(top, await nameList(top, ["diff", "--name-only", "-z", "--no-renames", "HEAD"], env), "checkout", snap);
   await run(top, ["stash", "push", "-m", `claude-ui smart checkout ${from} -> ${args[args.length - 1]}`], env);
   const stash = (await run(top, ["rev-parse", "refs/stash"], env)).out;
   let switched: string;

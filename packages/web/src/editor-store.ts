@@ -201,7 +201,11 @@ export function createEditorStore(getClient: () => Client | undefined, storage: 
   async function open(path: string, o: OpenOptions) {
     const preview = o.item ? false : (o.preview ?? true);
     const scope = (p: string) => inDir(p, o.cwd) || !!state.tabs[p]?.outside;
-    set((s) => ({ ...s, error: undefined, sourceOnly: !o.line && s.sourceOnly === path ? undefined : s.sourceOnly }));
+    set((s) => {
+      // Unchanged: `s` (App subscribes to the whole snapshot; open() used to notify every listener twice per call).
+      const sourceOnly = !o.line && s.sourceOnly === path ? undefined : s.sourceOnly;
+      return s.error === undefined && sourceOnly === s.sourceOnly ? s : { ...s, error: undefined, sourceOnly };
+    });
     // Answers come back in any order: only the latest open may take the preview slot and the focus.
     const seq = ++openSeq;
     const make = (tab: Tab): Tab => ({ ...tab, ...(o.outside ? { outside: true } : {}), ...(o.item ? { item: true } : {}) });
@@ -238,12 +242,13 @@ export function createEditorStore(getClient: () => Client | undefined, storage: 
         set((s) => (s.loading === path ? { ...s, loading: undefined } : s));
       }
     }
-    set((s) => ({
-      ...s,
-      activePath: seq === openSeq ? path : s.activePath,
-      sourceOnly: o.line && isMarkdown(path) ? path : s.sourceOnly,
-      goto: o.line ? { path, line: o.line, key: (s.goto?.key ?? 0) + 1 } : s.goto,
-    }));
+    set((s) => {
+      // Unchanged: `s` — `goto` with a line is always fresh (its key tells a repeat of the same line apart).
+      const activePath = seq === openSeq ? path : s.activePath;
+      const sourceOnly = o.line && isMarkdown(path) ? path : s.sourceOnly;
+      const goto = o.line ? { path, line: o.line, key: (s.goto?.key ?? 0) + 1 } : s.goto;
+      return activePath === s.activePath && sourceOnly === s.sourceOnly && goto === s.goto ? s : { ...s, activePath, sourceOnly, goto };
+    });
     if (o.focusEditor) requestAnimationFrame(() => view.current?.focus());
   }
 
@@ -381,12 +386,15 @@ export function useEditorSync(store: EditorStore, client: Client, status: Connec
     if (!enabled) return;
     if (status !== "connected") return void watched.current.clear();
     // Re-read each newly watched path once the watch is armed: a change between the opening read (or while offline) and the watch baseline is not reported.
-    const added = paths.filter((p) => !watched.current.has(p));
+    const before = watched.current;
+    const added = paths.filter((p) => !before.has(p));
     watched.current = new Set(paths);
     client
       .request({ type: "fs.watch", paths: watchPaths })
       .then(() => added.forEach((p) => void store.refresh(p)))
-      .catch(() => {});
+      // A failure while connected used to leave the paths marked watched: they were never requested again, and external
+      // edits stopped appearing until the socket reconnected. Rolled back, the next effect run re-arms the watch.
+      .catch(() => (watched.current = before));
   }, [status, watchKey, enabled]);
   useEffect(
     () =>

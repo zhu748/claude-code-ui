@@ -42,9 +42,9 @@ export function tidy(text: string, max: number): string {
   return t.length > max ? t.slice(t.length - max) : t;
 }
 
-/** Env of every git write: the repository pin, no prompt of any kind. */
+/** Env of every git write: the repository pin, no prompt of any kind. LC_ALL=C keeps stderr English for AUTH_FAILURE. */
 export async function writeEnv(top: string): Promise<NodeJS.ProcessEnv> {
-  return { ...process.env, ...(await ceilingEnv(top)), GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never" };
+  return { ...process.env, ...(await ceilingEnv(top)), LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never" };
 }
 
 /** Env of every remote operation: `writeEnv` (credentials come from the user's helpers and ssh-agent only) and a BatchMode ssh. */

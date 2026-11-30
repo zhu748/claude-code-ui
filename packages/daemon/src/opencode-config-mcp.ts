@@ -31,9 +31,9 @@ function globalNames(strict = false): Set<string> {
   }
 }
 /** The entry of server `name` in the highest global file that defines it (OpenCode's `GET /config` keeps the old global config until it restarts). */
-function globalEntry(name: string): McpConfig | undefined {
+function globalEntry(name: string, docs: { file: string; data: Record<string, unknown> }[] = docsOf(globalFiles())): McpConfig | undefined {
   try {
-    const hit = docsOf(globalFiles()).filter((d) => d.data.mcp && typeof d.data.mcp === "object" && name in (d.data.mcp as object)).at(-1);
+    const hit = docs.filter((d) => d.data.mcp && typeof d.data.mcp === "object" && name in (d.data.mcp as object)).at(-1);
     const v = (hit?.data.mcp as Record<string, unknown> | undefined)?.[name];
     return v && typeof v === "object" ? (v as McpConfig) : undefined;
   } catch {
@@ -106,6 +106,14 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
     }
     const project = projectKeys(cwd, ["mcp"]);
     const user = globalNames();
+    // Read once for every user-scope server below: globalEntry used to re-read (and re-parse, before the parse cache) all
+    // global files per server, on every poll of the dialog.
+    let globalDocs: { file: string; data: Record<string, unknown> }[] = [];
+    try {
+      globalDocs = docsOf(globalFiles());
+    } catch {
+      // As globalNames: an unreadable global file shows its servers as dynamic.
+    }
     const gone = removed.get(cwd);
     if (gone) {
       for (const n of [...gone]) if (!(n in status)) gone.delete(n);
@@ -114,7 +122,7 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
     const servers: McpServerInfo[] = Object.entries(status)
       .filter(([name]) => !o.hidden(name) && !gone?.has(name))
       .map(([name, s]) => {
-        const c = defined[name] ?? (user.has(name) && !project.has(name) ? globalEntry(name) : undefined);
+        const c = defined[name] ?? (user.has(name) && !project.has(name) ? globalEntry(name, globalDocs) : undefined);
         return {
           name,
           status: mapStatus(s.status),
@@ -156,8 +164,18 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
         case "mcp.toggle": {
           // Saved first (it survives a reload of the folder), then applied at once. A user-scope server gets a project override that holds only `enabled`.
           const path = mcpPath(msg.name, msg.enabled ? "/connect" : "/disconnect");
+          const known = ownProject(cwd, msg.name);
           editProjectFile(cwd, ["mcp", msg.name, "enabled"], msg.enabled);
-          await raced(call(cwd, path));
+          try {
+            await raced(call(cwd, path));
+          } catch (e) {
+            // A server OpenCode no longer knows (dynamic and gone, deleted elsewhere, restarted) must not leave a fresh
+            // `enabled` entry behind: that orphan made mcp.add refuse the name until the file was edited by hand, and a
+            // user-scope server showed as "project" scope. Only the entry this click created is rolled back; "late"
+            // (OpenCode still loading) keeps the write: the toggle may still apply.
+            if (!known) editProjectFile(cwd, ["mcp", msg.name], undefined);
+            throw e;
+          }
           return await list(cwd);
         }
         case "mcp.reconnect": {

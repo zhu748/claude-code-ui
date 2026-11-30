@@ -161,9 +161,9 @@ describe("first use", () => {
     for (let i = 0; i < 5; i++) await press({ key: "ArrowRight" });
     expect(tour()!.dataset.step).toBe("basics-end");
     await act(async () => [...tour()!.querySelectorAll("button")].find((b) => b.textContent === "Add project")!.click());
-    await act(async () => {});
+    // The Open project dialog is a lazy chunk (app.test.tsx waits for it the same way).
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="open-project-dialog"]')).not.toBeNull(), { timeout: 10_000 });
     expect(tour()).toBeNull();
-    expect(document.querySelector('[data-testid="open-project-dialog"]')).not.toBeNull();
     expect(saved()).toMatchObject({ basics: "done" });
   });
 });

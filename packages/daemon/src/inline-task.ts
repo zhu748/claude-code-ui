@@ -80,7 +80,9 @@ export function createInlineTask(deps: InlineTaskDeps): DaemonToolGroup {
   const real = deps.real ?? ((p: string) => p);
   const running = new Map<string, number>();
 
-  /** Appends files in input order while they fit the budget; the rest are named in a trailer and the run gets Read and Grep for them. */
+  /** Appends files in input order while they fit the budget; the rest are named in a trailer and the run gets Read and Grep for them.
+   * Synchronous on purpose: the whole input budget is 250 KB (a bounded read), and the tool's contract is that a call
+   * reaches its run — or its refusal — without an await in between. */
   function readFiles(cwd: string, files: string[]) {
     const root = real(cwd);
     const found = files.map((f) => {
@@ -130,8 +132,9 @@ export function createInlineTask(deps: InlineTaskDeps): DaemonToolGroup {
     async run({ sessionId, cwd, signal, toolUseId }: DaemonToolCtx, a: Args) {
       const mcp = a.mcp ?? [];
       checkMcp(mcp);
-      const { parts: files, left } = readFiles(cwd, a.files ?? []);
+      // Before the reads: a call over the limit used to read all its files first, then get refused.
       if ((running.get(sessionId) ?? 0) >= INLINE_MAX_PER_SESSION) throw new ToolError(`At most ${INLINE_MAX_PER_SESSION} inline tasks run at once in a session: wait for one to finish.`);
+      const { parts: files, left } = readFiles(cwd, a.files ?? []);
       const spec: InlineSpec = {
         text: files.length ? `${a.prompt}\n\n${files.join("\n")}` : a.prompt,
         title: (a.prompt.split("\n")[0] ?? "").trim().slice(0, TITLE_CHARS),

@@ -642,7 +642,10 @@ export function createDaemon(opts: {
   };
   const broadcast = (m: ServerMessage) => {
     if (m.type === "sessions.changed" || m.type === "settings_changed") (reposCache.clear(), clearSearchCache());
-    connections.forEach((ws) => send(ws, m));
+    // Serialized once for every connection: settings_changed carries the whole settings and reaches every open tab,
+    // and a sessions.changed burst (one per turn start and end) used to re-stringify the same message per connection.
+    const data = JSON.stringify(m);
+    connections.forEach((ws) => sendPrepared(ws, data));
   };
   // ponytail: side sessions are not counted; a restart ends their running turns too.
   const updater: Updater | undefined =
@@ -1641,47 +1644,52 @@ export function createDaemon(opts: {
 
   /** session.delete, also the web app's Remove and worker_remove: the error to report, or undefined once the session is gone. */
   async function deleteSessionById(id: string, force = false): Promise<{ code: string; message: string } | undefined> {
-    // A restore already in flight would put the session back after the delete; let it finish, then close it below.
-    for (const q of restoreQueue) if (q.id === id) q.background = false;
-    await restoring.get(id);
-    const at = await locate(id);
-    if (!at) return { code: "unknown_session", message: `no session ${id}` };
-    const state = at.live?.info().state;
-    // `force` (an Aside popup closing): Session.close() ends the CLI and abandons its pending requests.
-    if (!force && (state === "running" || state === "needs_input")) return { code: "session_running", message: "stop the session before deleting it" };
-    // The CLI exits first: it writes session metadata on exit, which would recreate the transcript. A failed delete keeps the transcript.
-    autoContinue.cancel(id);
-    queue.drop(id);
+    // In `deleting` from the start, and cleared on every exit path: a findSession that arrives while the awaits below
+    // run used to be able to start a new restore (deleting was only set after locate()), reviving a deleted session.
     deleting.add(id);
-    sessions.delete(id);
-    syncRunning();
-    orchestration.forget(id);
-    touched.delete(id);
     try {
-      await at.live?.close();
-      await catalogues.ownerOf(id, at.live)?.delete(id, at);
-    } catch (e) {
-      return { code: "delete_failed", message: (e as Error).message };
+      // A restore already in flight would put the session back after the delete; let it finish, then close it below.
+      for (const q of restoreQueue) if (q.id === id) q.background = false;
+      await restoring.get(id);
+      const at = await locate(id);
+      if (!at) return { code: "unknown_session", message: `no session ${id}` };
+      const state = at.live?.info().state;
+      // `force` (an Aside popup closing): Session.close() ends the CLI and abandons its pending requests.
+      if (!force && (state === "running" || state === "needs_input")) return { code: "session_running", message: "stop the session before deleting it" };
+      // The CLI exits first: it writes session metadata on exit, which would recreate the transcript. A failed delete keeps the transcript.
+      autoContinue.cancel(id);
+      queue.drop(id);
+      sessions.delete(id);
+      syncRunning();
+      orchestration.forget(id);
+      touched.delete(id);
+      try {
+        await at.live?.close();
+        await catalogues.ownerOf(id, at.live)?.delete(id, at);
+      } catch (e) {
+        return { code: "delete_failed", message: (e as Error).message };
+      } finally {
+        // A refresh the Engine held back for this running session no longer waits for it.
+        catalogues.ownerOf(id, at.live)?.settled?.();
+      }
+      caches.delete(id);
+      // Mirrored-session maps, as dropGone: a deleted session's id never comes back (a UUID).
+      stamps.delete(id);
+      transcriptCwds.delete(id);
+      // The folder of a session whose CLI a /clear heir still uses stays with the heir.
+      if (!folderInUse(id)) await uploads.remove(uploadStorageId(id)).catch((e) => console.error(`session ${id}: removing its uploads failed:`, e));
+      if (settings.get(id)) saveSettings(() => settings.delete([id]));
+      briefs.delete(id);
+      if (appSettings.get().back.marks[id]) {
+        try {
+          appSettings.changeMarks((marks) => void delete marks[id]);
+          broadcastSettings();
+        } catch (e) {
+          console.error(`session ${id}: removing its back marks failed:`, e);
+        }
+      }
     } finally {
       deleting.delete(id);
-      // A refresh the Engine held back for this running session no longer waits for it.
-      catalogues.ownerOf(id, at.live)?.settled?.();
-    }
-    caches.delete(id);
-    // Mirrored-session maps, as dropGone: a deleted session's id never comes back (a UUID).
-    stamps.delete(id);
-    transcriptCwds.delete(id);
-    // The folder of a session whose CLI a /clear heir still uses stays with the heir.
-    if (!folderInUse(id)) await uploads.remove(uploadStorageId(id)).catch((e) => console.error(`session ${id}: removing its uploads failed:`, e));
-    if (settings.get(id)) saveSettings(() => settings.delete([id]));
-    briefs.delete(id);
-    if (appSettings.get().back.marks[id]) {
-      try {
-        appSettings.changeMarks((marks) => void delete marks[id]);
-        broadcastSettings();
-      } catch (e) {
-        console.error(`session ${id}: removing its back marks failed:`, e);
-      }
     }
     broadcast({ type: "sessions.changed", deleted: id });
     return undefined;
@@ -1791,7 +1799,14 @@ export function createDaemon(opts: {
       const data = p && p.size === size && p.mtime === mtime ? Buffer.from(p.data, "base64") : undefined;
       if (!data || data.length !== want) return void res.destroy();
       at += want;
-      if (!res.write(data)) await new Promise<void>((ok) => (res.once("drain", ok), res.once("close", ok)));
+      // One pair of listeners per wait, both removed when either fires: a slow client pulling a large file waits many
+      // times, and the leaked "close" half of each pair used to pile up on the same response (MaxListeners warnings).
+      if (!res.write(data))
+        await new Promise<void>((ok) => {
+          const done = () => (res.off("drain", done), res.off("close", done), ok());
+          res.once("drain", done);
+          res.once("close", done);
+        });
     }
     res.end();
   };
@@ -2336,8 +2351,10 @@ export function createDaemon(opts: {
     // unvisited entry never expires). Evicting the oldest nonce is the close-time cleanup; a key asked for again gets a fresh nonce.
     const MAX_MEDIA_NONCES = 512;
     const nonceFor = (key: string) => {
+      // A hit refreshes the key to the back (re-insert), so eviction takes the least recently used, not the oldest
+      // issued: a tab re-showing an old image must not have its still-streaming nonce evicted and destroyed.
       const again = mediaNonces.get(key);
-      if (again !== undefined) return again;
+      if (again !== undefined) return (mediaNonces.delete(key), mediaNonces.set(key, again), again);
       if (mediaNonces.size >= MAX_MEDIA_NONCES) {
         const [oldestKey, oldestNonce] = mediaNonces.entries().next().value!;
         mediaNonces.delete(oldestKey);
@@ -2588,7 +2605,12 @@ const statText = (st: ConnStat, buffered?: string) =>
 
 function send(ws: Conn, m: ServerMessage) {
   if (ws.readyState !== ws.OPEN) return;
-  const data = JSON.stringify(m);
+  sendPrepared(ws, JSON.stringify(m));
+}
+
+/** A message already serialized (broadcast: one JSON.stringify for all connections, not one per connection). */
+function sendPrepared(ws: Conn, data: string) {
+  if (ws.readyState !== ws.OPEN) return;
   ws.send(data);
   const st = connStats.get(ws);
   if (st) (st.sentMsgs++, (st.sentBytes += Buffer.byteLength(data)));

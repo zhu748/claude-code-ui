@@ -46,11 +46,32 @@ export function createFolderReloads(o: {
     }
     if (!waiting.size && timer) (clearInterval(timer), (timer = undefined));
   };
+  /** One reload at a time per folder (`run`), folders in parallel: a slow engine's reload must not hold back the other
+   *  folders' retries. With `all` one engine reload covers every folder (`run` passes them all, `done` clears them all),
+   *  so only the first pending folder starts — as before. A failed reload keeps the folder pending (the interval
+   *  retries); a rejection never escapes to a timer. */
   const retry = async () => {
-    for (const cwd of [...waiting.keys()]) {
-      if (running.has(cwd) || !waiting.has(cwd)) continue;
-      if (await run(cwd)) done(cwd);
+    const ids = [...waiting.keys()];
+    if (o.all) {
+      const cwd = ids[0];
+      if (cwd === undefined || running.has(cwd) || !waiting.has(cwd)) return;
+      try {
+        if (await run(cwd)) done(cwd);
+      } catch {
+        // stays pending; the interval retries it
+      }
+      return;
     }
+    await Promise.all(
+      ids.map(async (cwd) => {
+        if (running.has(cwd) || !waiting.has(cwd)) return;
+        try {
+          if (await run(cwd)) done(cwd);
+        } catch {
+          // stays pending; the interval retries it
+        }
+      }),
+    );
   };
   const arm = () => {
     if (timer) return;
@@ -73,11 +94,13 @@ export function createFolderReloads(o: {
     },
     settled() {
       if (!waiting.size) return;
-      void retry().then(() => {
-        if (!waiting.size || again) return;
-        again = setTimeout(() => ((again = undefined), void retry()), o.settledRetryMs ?? SETTLED_RETRY_MS);
-        again.unref();
-      });
+      void retry()
+        .catch(() => {})
+        .then(() => {
+          if (!waiting.size || again) return;
+          again = setTimeout(() => ((again = undefined), void retry().catch(() => {})), o.settledRetryMs ?? SETTLED_RETRY_MS);
+          again.unref();
+        });
     },
     pending: (cwd) => waiting.has(cwd),
     close() {

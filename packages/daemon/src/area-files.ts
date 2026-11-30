@@ -127,7 +127,7 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
       // Closed first: NTFS may set the write time when the handle closes, and the editor keeps this value as its next baseMtime.
       closeSync(fd);
       fd = undefined;
-      clearSearchCache();
+      clearSearchCache(file);
       return r.reply({ mtime: statSync(file).mtimeMs });
     } catch (err) {
       return fsFail(r, err, path);
@@ -217,7 +217,7 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
       writingReplace = true;
     }
     const ctl = dry ? (replacing = new AbortController()) : undefined;
-    const o = { allowed, snapshot: (f: string, why: "replace" | "restore") => localHistory.before(f, why), undo: replaceUndo, afterWrite: clearSearchCache };
+    const o = { allowed, snapshot: (f: string, why: "replace" | "restore") => localHistory.before(f, why), undo: replaceUndo, afterWrite: () => clearSearchCache(cwd) };
     try {
       const r = isUndo ? await undoReplace(cwd, msg.id, msg.unsaved ?? [], o) : await replaceInFiles(cwd, { query: msg.query, regex: !!msg.regex, replace: msg.replace, dryRun: dry, files: msg.files }, { ...o, signal: ctl?.signal });
       // Counts only: the query and the replacement may hold a secret.
@@ -367,20 +367,20 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
 
   const create = async (msg: Msg<"fs.create">, res: Respond) => {
     const r = createEntry(fsOps, msg.path, msg.dir === true);
-    if (!("code" in r)) clearSearchCache();
+    if (!("code" in r)) clearSearchCache(msg.path);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
   const rename = async (msg: Msg<"fs.rename">, res: Respond) => {
     if (msg.dir !== undefined && typeof msg.dir !== "string") return res.fail("bad_request", "dir must be a string");
     const r = await renameEntry(fsOps, msg.path, msg.name, msg.dir, msg.replace === true, (f) => localHistory.before(f, "paste"));
-    if (!("code" in r)) clearSearchCache();
+    if (!("code" in r)) clearSearchCache(msg.path);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
   const remove = async (msg: Msg<"fs.delete">, res: Respond) => {
     const r = await deleteEntry(fsOps, msg.path, msg.dryRun === true);
-    if (!("code" in r)) clearSearchCache();
+    if (!("code" in r)) clearSearchCache(msg.path);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
@@ -391,7 +391,7 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
 
   const copy = async (msg: Msg<"fs.copy">, res: Respond) => {
     const r = await copyEntry(fsOps, msg.from, msg.to);
-    if (!("code" in r)) clearSearchCache();
+    if (!("code" in r)) clearSearchCache(msg.to);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
@@ -405,13 +405,13 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
     if (!Number.isSafeInteger(msg.offset) || msg.offset < 0 || typeof msg.data !== "string" || msg.data.length > Math.ceil(CHUNK_BYTES / 3) * 4 + 4) return res.fail("bad_request", "offset must be an integer, data a base64 string of at most CHUNK_BYTES");
     if (msg.mode !== undefined && !Number.isSafeInteger(msg.mode)) return res.fail("bad_request", "mode must be an integer");
     const r = await writeFileChunk(fsOps, msg.path, msg.offset, Buffer.from(msg.data, "base64"), msg.mode);
-    if (!("code" in r) && msg.offset === 0) clearSearchCache();
+    if (!("code" in r) && msg.offset === 0) clearSearchCache(msg.path);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
   const duplicate = async (msg: Msg<"fs.duplicate">, res: Respond) => {
     const r = await duplicateFile(fsOps, msg.path);
-    if (!("code" in r)) clearSearchCache();
+    if (!("code" in r)) clearSearchCache(msg.path);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
@@ -479,7 +479,7 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
     "fs.workspaceUpload": async (msg, res) => {
       const result = await ctx.workspaceUploads.request(msg);
       if ("code" in result) return res.fail(result.code, result.message);
-      if (result.path) clearSearchCache();
+      if (result.path) clearSearchCache(result.path);
       res.reply(result);
     },
     "fs.duplicate": duplicate,

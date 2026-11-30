@@ -7,7 +7,7 @@ import { DiffSkeleton, MultiFileDiff } from "./diffs.tsx";
 import { useColorTheme, useDark } from "./theme.ts";
 import { DIFF_THEMES, diffThemes } from "./code-palette.ts";
 import type { ToolUIPart } from "ai";
-import { createContext, Suspense, use, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, memo, Suspense, use, useEffect, useMemo, useState, type ReactNode } from "react";
 import { SendToBackIcon, Maximize2Icon, PanelsTopLeftIcon, SquareArrowOutUpRightIcon } from "lucide-react";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
@@ -59,9 +59,10 @@ const note = (b: unknown) => {
 /** The output with each base64 block replaced by its one-line note. */
 const redact = (output: unknown) => (Array.isArray(output) ? output.map((b) => note(b) ?? b) : output);
 
-// The CLI wraps a tool's error message in <tool_use_error> tags.
+// The CLI wraps a tool's error message in <tool_use_error> tags. `?? ""`: a tool_result without content yields
+// undefined; a blank beats a crash in Lines' string methods.
 const text = (output: unknown) =>
-  typeof output === "string" ? output.replace(/^<tool_use_error>([\s\S]*?)\s*<\/tool_use_error>$/, "$1") : JSON.stringify(redact(output), null, 2);
+  (typeof output === "string" ? output.replace(/^<tool_use_error>([\s\S]*?)\s*<\/tool_use_error>$/, "$1") : JSON.stringify(redact(output), null, 2)) ?? "";
 
 // themeType follows the app theme (`.dark` on <html>), not the OS: "system" would ignore the theme toggle.
 export const DIFF_OPTIONS: FileDiffOptions<undefined, undefined> = {
@@ -89,12 +90,14 @@ export function useExpanded(id: string, force = false) {
 }
 
 /** `awaiting`: the call waits for a permission answer, so the card is held open; except an Edit/Write with a diff,
- *  which stays collapsed because the permission panel shows that diff (GH-86); a click still expands it. */
-export function ToolCard(props: { call: ToolCall; result?: ToolResult; awaiting?: boolean; /** An ExitPlanMode call's plan (planOfPart); absent: its `input.plan`. */ plan?: string; /** An inline_task call's child steps (GH-734). */ run?: RunSteps }) {
+ *  which stays collapsed because the permission panel shows that diff (GH-86); a click still expands it.
+ *  Memoized: a timeline batch re-renders every visible row's shell (VirtualTimeline Row), but a card re-renders only when
+ *  its call, result, awaiting, plan or run changed — parts and results keep identity across views (store.ts groupsOf). */
+export const ToolCard = memo(function ToolCard(props: { call: ToolCall; result?: ToolResult; awaiting?: boolean; /** An ExitPlanMode call's plan (planOfPart); absent: its `input.plan`. */ plan?: string; /** An inline_task call's child steps (GH-734). */ run?: RunSteps }) {
   // GH-734: the inline_task call is a run card with the steps of its child parts.
   if (inlineTaskTool(props.call.tool)) return <InlineTaskCard call={props.call} result={props.result} awaiting={props.awaiting} run={props.run} />;
   return <PlainToolCard {...props} />;
-}
+});
 
 function PlainToolCard({ call, result, awaiting, plan }: { call: ToolCall; result?: ToolResult; awaiting?: boolean; plan?: string; run?: RunSteps }) {
   const t = useT();
@@ -723,8 +726,13 @@ const MAX_LINES = 20;
 function Lines({ id, text, error, plain = false, wrap = false, tail = false }: { id: string; text: string; error: boolean; plain?: boolean; wrap?: boolean; tail?: boolean }) {
   const t = useT();
   const { open: all, onOpenChange: setAll } = useExpanded(`lines:${id}`);
-  const lines = text.replace(/\n$/, "").split("\n");
-  const shown = all ? lines.join("\n") : (tail ? lines.slice(-MAX_LINES) : lines.slice(0, MAX_LINES)).join("\n");
+  // Memoized: streaming appends re-render this card per chunk; splitting (and re-joining) the whole, ever-growing
+  // output every time is O(n) per chunk, O(n²) over a turn (GH review: long build logs).
+  const { shown, count } = useMemo(() => {
+    const safe = typeof text === "string" ? text : "";
+    const lines = safe.replace(/\n$/, "").split("\n");
+    return { shown: all ? safe.replace(/\n$/, "") : (tail ? lines.slice(-MAX_LINES) : lines.slice(0, MAX_LINES)).join("\n"), count: lines.length };
+  }, [text, all, tail]);
   return (
     <div>
       <pre
@@ -744,9 +752,9 @@ function Lines({ id, text, error, plain = false, wrap = false, tail = false }: {
             ))
           : shown}
       </pre>
-      {lines.length > MAX_LINES && (
+      {count > MAX_LINES && (
         <button type="button" className="mt-1 text-muted-foreground text-xs hover:underline" onClick={() => setAll(!all)}>
-          {all ? t("session.toolCard.showLess") : t("session.toolCard.showAll", { count: lines.length })}
+          {all ? t("session.toolCard.showLess") : t("session.toolCard.showAll", { count })}
         </button>
       )}
     </div>

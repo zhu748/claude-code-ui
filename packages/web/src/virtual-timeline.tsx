@@ -13,6 +13,9 @@ const TOP_THRESHOLD = 1;
 /** Height of the sticky bar, most 2 lines on a narrow screen. */
 const BAR = 56;
 
+/** No sticky items (the sticky prop absent). */
+const EMPTY_INDICES: number[] = [];
+
 /** A text field that opens the on-screen keyboard on a touch screen. */
 const typesText = (el: EventTarget | null) =>
   el instanceof HTMLElement &&
@@ -148,16 +151,33 @@ export function VirtualTimeline<T>({
 
   // A tab hidden by Activity runs this cleanup; shown again, the follow effect below takes it back to the bottom if it
   // was there (the virtualizer restores any other offset itself).
+  // The sticky items' indices of the current items array, computed once per items/sticky pair: the stuck scan walks just
+  // them instead of calling `sticky` (regexes on user text) for every item from the end down to the bar.
+  const stickyAt = useRef<{ items: T[]; sticky: typeof sticky; at: number[] }>({ items: [], sticky: undefined, at: [] });
+  const stickyIndices = () => {
+    const s = latest.current.sticky;
+    const c = stickyAt.current;
+    if (!s) return EMPTY_INDICES;
+    if (c.items !== items || c.sticky !== s) stickyAt.current = { items, sticky: s, at: items.reduce<number[]>((a, it, i) => (s(it, i) ? (a.push(i), a) : a), []) };
+    return stickyAt.current.at;
+  };
   // The last sticky item whose top is above the viewport top (-1: none). ponytail: linear scan, binary search if 10k+ items.
   const updateStuck = () => {
-    const { items, sticky } = latest.current;
+    // While pinned nothing can be stuck (the bar renders only while unpinned), and every pinned→unpinned transition
+    // commits and re-runs this from the layout effect below: skipping saved a full walk per scroll event and per
+    // streaming batch, which was the common case.
+    if (pin.current) return;
     const top = scrollRef.current!.scrollTop;
     let found = -1;
-    if (sticky) {
-      for (let i = Math.min(items.length, v.measurementsCache.length) - 1; i >= 0; i--) {
-        const m = v.measurementsCache[i]!;
+    if (latest.current.sticky) {
+      const at = stickyIndices();
+      const cache = v.measurementsCache;
+      for (let k = at.length - 1; k >= 0; k--) {
+        const i = at[k]!;
+        if (i >= cache.length) continue;
+        const m = cache[i]!;
         // A sticky item that starts under the bar is the newest: it is in view, so nothing is stuck (no bar over its top).
-        if (m.start < top + BAR && sticky(items[i]!, i)) {
+        if (m.start < top + BAR) {
           if (m.start < top - 1) found = i;
           break;
         }

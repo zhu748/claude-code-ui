@@ -42,8 +42,13 @@ const git = async (dir: string, args: string[]) => {
 };
 
 const listings = new Map<string, { at: number; files: Promise<string[]> }>();
-/** Drops every cached repository listing (the daemon wrote a file, or sessions/settings changed). */
-export const clearSearchCache = () => listings.clear();
+/** Drops the cached listings of the repositories that contain `path` (one save used to drop every repository's, and a
+ *  big repo's `ls-files --others --exclude-standard` costs seconds); without a path, every listing (the daemon wrote a
+ *  file somewhere unknown, or sessions/settings changed). */
+export const clearSearchCache = (path?: string) => {
+  if (path === undefined) return void listings.clear();
+  for (const k of [...listings.keys()]) if (path === k || path.startsWith(k + "/") || path.startsWith(k + "\\")) listings.delete(k);
+};
 
 /** Cached listing per repository: `ttl` ms, the in-flight load is shared, a failed load is not kept, at most `cached` repositories. */
 function gitFiles(dir: string, allowed: (p: string) => boolean): Promise<string[]> {

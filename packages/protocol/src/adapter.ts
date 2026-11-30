@@ -363,10 +363,12 @@ export function createAdapter(opts: { resumed?: boolean } = {}) {
         const rest = content.filter((b) => {
           if (b.type !== "tool_result") return true;
           const isError = b.is_error ?? false;
+          // `?? ""`: a tool_result block without `content` (an old or external transcript) used to yield output: undefined,
+          // which the web timeline rendered as a blank card at best and a TypeError at worst.
           const output =
             Array.isArray(b.content) && b.content.every((c) => c.type === "text")
               ? b.content.map((c) => c.text).join("\n")
-              : b.content;
+              : (b.content ?? "");
           const result: Part = { type: "tool_result", id: `${b.tool_use_id}:result`, toolUseId: b.tool_use_id, output, isError };
           const call = calls.get(b.tool_use_id);
           const path = call?.type === "tool_call" ? (call.input as { file_path?: unknown }).file_path : undefined;

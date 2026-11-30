@@ -438,9 +438,12 @@ export function repoSafetyAsync(cwd: string, since = performance.now() - SHARE_M
       const top = s.top;
       const pin = wsl ? await pinEnv(top) : {};
       const gitAsync = wsl ? (_cwd: string, args: string[]) => runGit({ cwd: top, args, env: { ...gitOpts(top).env, ...pin }, timeout: GIT_TIMEOUT_MS, maxBuffer: 1 << 30, idempotent: true }).then((r) => r.stdout.toString("utf8")) : gitProcess;
+      // Config first, then the worktree walk and the index listing together: each step only adds its own flags and
+      // fields (the answer is the OR of them all, exactly the serial scan's), and a scan runs on every permission
+      // decision whose epoch moved — the serial form paid walk and listing one after the other, each up to its own
+      // timeout. The listing stays behind the config read: its unborn-HEAD fallback would start git calls of its own,
+      // and on a failed scan those used to keep running past the answer (a thread replaced under the next scan's feet).
       readConfig(s, await gitAsync(top, CONFIG_ARGS));
-      // The Bash tool of such a project may run the host's git (Windows): its system and global config count too.
-      if (wsl) readConfig(s, await hostConfig());
       const seen = { n: 0, until: performance.now() + gitThreadConfig.walkDeadlineMs };
       const walk = async (d: string, depth: number): Promise<boolean> => {
         const subs: string[] = [];
@@ -448,23 +451,26 @@ export function repoSafetyAsync(cwd: string, since = performance.now() - SHARE_M
         for (const x of subs) if (!(await walk(x, depth + 1))) return false;
         return true;
       };
-      if (!s.out.unsafe) await walk(s.top, 0);
-      if (!s.out.unsafe) {
-        let text = "";
+      const walked = walk(s.top, 0);
+      walked.catch(() => {}); // handled below; a rejection while the listing runs must not warn
+      let text = "";
+      try {
         try {
-          try {
-            text = await gitAsync(s.top, LS_ARGS);
-          } catch (e) {
-            if (await headExistsAsync(() => gitAsync(s!.top, HEAD_ARGS))) throw e;
-            text = await gitAsync(s.top, LS_ARGS_NO_HEAD);
-          }
+          text = await gitAsync(top, LS_ARGS);
         } catch (e) {
-          if (inRepo(s.top)) throw e;
+          // Unborn HEAD (no tree to list): the index is all there is. A HEAD that exists but did not list fails closed.
+          if (await headExistsAsync(() => gitAsync(top, HEAD_ARGS))) throw e;
+          text = await gitAsync(top, LS_ARGS_NO_HEAD);
         }
-        listing(s, text);
+      } catch (e) {
+        if (inRepo(top)) throw e;
       }
+      // The Bash tool of such a project may run the host's git (Windows): its system and global config count too.
+      if (wsl) readConfig(s, await hostConfig());
+      await walked;
+      if (!s.out.unsafe) listing(s, text);
       return s.out;
-    } catch {
+    } catch (e) {
       return failClosed(s);
     }
   })().finally(() => {

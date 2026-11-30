@@ -73,6 +73,16 @@ export function connect(opts: {
   const terminalListeners = new Set<(m: TerminalMessage) => void>();
   const streams = new Map<string, (m: SearchResultMessage) => void>();
   const pending = new Map<string, { resolve: (r: unknown) => void; reject: (e: Error) => void }>();
+  // Requests stopped here (timeout / abort) may still get a late reply on the socket; remembering the ids keeps
+  // those replies out of the "daemon error" console noise (they are expected, not unsolicited).
+  const stoppedIds = new Set<string>();
+  const rememberStopped = (id: string) => {
+    stoppedIds.add(id);
+    if (stoppedIds.size > 64) {
+      const oldest = stoppedIds.values().next().value!;
+      stoppedIds.delete(oldest);
+    }
+  };
   let ws: WebSocket | undefined;
   let isOpen = false;
   let closed = false;
@@ -165,7 +175,8 @@ export function connect(opts: {
     if (m.type === "sessions.search.result") return streams.get(m.reqId)?.(m), false;
     const p = m.reqId ? pending.get(m.reqId) : undefined;
     // A reply that arrives after its socket went down: markDown already rejected the request.
-    if (!p) return sockDown || console.error("daemon error", m), false;
+    // A reply to a request stopped here (timed out / aborted): drop it silently.
+    if (!p) return sockDown || (m.reqId !== undefined && stoppedIds.delete(m.reqId)) || console.error("daemon error", m), false;
     pending.delete(m.reqId!);
     m.type === "reply" ? p.resolve(m.result) : p.reject(Object.assign(new Error(m.message), { code: m.code, size: m.size }));
     return true;
@@ -345,6 +356,7 @@ export function connect(opts: {
     const stop = (error: Error) => {
       stopError = error;
       pending.delete(reqId);
+      rememberStopped(reqId);
       reject(error);
     };
     const abort = () => stop(new DOMException("Request cancelled", "AbortError"));

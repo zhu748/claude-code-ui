@@ -14,7 +14,9 @@ const READ_ONLY = ["-c", "core.fsmonitor=false", "-c", "protocol.allow=never"];
 /** Parent reads never start git inside a submodule (`git status` there runs unpinned with the submodule's own config); a moved gitlink still shows. `git.ignoreSubmodules` on: `--ignore-submodules` (a moved gitlink is hidden too). */
 const NO_SUBMODULE_STATUS = "--ignore-submodules=dirty";
 const submoduleFlag = (ignore?: boolean) => (ignore ? "--ignore-submodules" : NO_SUBMODULE_STATUS);
-const readEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" });
+// LC_ALL=C (as the write path already does): the read paths match English git stderr (NO_COMMITS, blame's "no such path",
+// auth failures in git-remote.ts); without it a non-English locale makes those branches never match.
+const readEnv = () => ({ ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" });
 /** true = urgent (graph), false = normal (status bar, lists), "low" = Clean up scan and warming. */
 export type Tier = boolean | "low";
 /** Runs `fn`s with at most `n` running at a time, the rest in arrival order; urgent (graph) calls start before queued normal ones, low ones last. An aborted waiter never starts. */
@@ -269,6 +271,10 @@ let uncached = 0;
  * Opaque stamp of the repository's refs, from file stats only (no process): HEAD, packed-refs, reftable list, worktree HEADs
  * and every folder under refs/. A loose ref update is a lock-file rename in its folder, so the folder mtime changes; a
  * working-tree edit does not change it. "-" without a readable `.git`; "*<n>" (never equal) past 5000 folders.
+ *
+ * Not cached in time on purpose: every consumer (git.log's stamp, a status's fingerprint) compares two stamps to decide
+ * whether git must run again, so a stamp served stale — even for milliseconds — reads as "nothing changed" right after a
+ * commit. (A batch-scoped memo would need the callers to share one pass.)
  */
 export async function refsStamp(cwd: string): Promise<string> {
   const top = (await gitTopOf(cwd)) ?? cwd;

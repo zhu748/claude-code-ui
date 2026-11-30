@@ -420,12 +420,15 @@ export function SessionList({
   const activeSession = list.find((s) => s.id === activeId);
   // Select active session: open what hides the row (clearing a search or switching to the row's archived view first), then scroll to it; `focus`: move the focus to it.
   const [reveal, setReveal] = useState<{ id: string; focus: boolean }>();
-  const activeKeys = (() => {
+  // Memoized like `nested` and `shown` above: this regrouping (nestWorkers + a full groupByCwd sort + revealKeys) walks
+  // the whole session list, and it used to run on every render — every streaming batch and every keystroke in the file
+  // editor — even though only "Select active session" reads the result.
+  const activeKeys = useMemo(() => {
     if (!activeSession) return undefined;
     const a = activeSession.archived;
     const nv = nestWorkers(list, a);
     return revealKeys(activeSession.id, groupByCwd(nv.top, "", projects, a, worktrees, nv.workers, merge), nv.workers, a);
-  })();
+  }, [activeSession, list, projects, worktrees, merge]);
   const revealActive = (focus: boolean) => {
     const keys = activeKeys;
     if (!activeSession || !keys) return;

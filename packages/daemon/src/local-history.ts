@@ -115,34 +115,47 @@ export function createLocalHistory(opts: { dir: string; settings: (path: string)
       }
     })());
 
-  return {
-    /**
-     * The one entry point: `content` (the agent case) is stored as is; without it the file on disk is read now, before the write that follows.
-     * Never throws and never waits for the disk.
-     */
-    before(path: string, reason: HistoryReason, content?: string) {
-      try {
-        const p = opts.allowed(path);
-        // The Project of the file decides (Project override of `enabled`), looked up on the resolved path.
-        const s = p ? opts.settings(p) : undefined;
-        if (!p || !s?.enabled || excluded(p, s.exclude)) return;
-        const text = content ?? readDisk(p);
-        if (text === undefined || Buffer.byteLength(text) > MAX_BYTES) return;
-        if (queue.length >= MAX_PENDING || pendingBytes + text.length > MAX_PENDING_BYTES) {
-          dropped++;
-          if (now() - loggedAt > 60_000) {
-            loggedAt = now();
-            console.error(`local history queue full: ${dropped} entries dropped so far`);
-          }
-          return;
+  /** The cheap half of `before`'s guards: whether a snapshot read for the path would be kept at all (git-write's async reads ask first). */
+  const wants = (path: string): boolean => {
+    try {
+      const p = opts.allowed(path);
+      const s = p ? opts.settings(p) : undefined;
+      return !!p && !!s?.enabled && !excluded(p, s.exclude);
+    } catch {
+      return false;
+    }
+  };
+  /**
+   * The one entry point: `content` (the agent case, and git-write's async reads) is stored as is; without it the file on
+   * disk is read now, before the write that follows. Never throws and never waits for the disk.
+   */
+  const before = ((path: string, reason: HistoryReason, content?: string) => {
+    try {
+      const p = opts.allowed(path);
+      // The Project of the file decides (Project override of `enabled`), looked up on the resolved path.
+      const s = p ? opts.settings(p) : undefined;
+      if (!p || !s?.enabled || excluded(p, s.exclude)) return;
+      const text = content ?? readDisk(p);
+      if (text === undefined || Buffer.byteLength(text) > MAX_BYTES) return;
+      if (queue.length >= MAX_PENDING || pendingBytes + text.length > MAX_PENDING_BYTES) {
+        dropped++;
+        if (now() - loggedAt > 60_000) {
+          loggedAt = now();
+          console.error(`local history queue full: ${dropped} entries dropped so far`);
         }
-        queue.push({ path: p, reason, content: text, time: now() });
-        pendingBytes += text.length;
-        void drain();
-      } catch (e) {
-        console.error("local history before failed:", e);
+        return;
       }
-    },
+      queue.push({ path: p, reason, content: text, time: now() });
+      pendingBytes += text.length;
+      void drain();
+    } catch (e) {
+      console.error("local history before failed:", e);
+    }
+  }) as ((path: string, reason: HistoryReason, content?: string) => void) & { wants: (path: string) => boolean };
+  before.wants = wants;
+
+  return {
+    before,
     /** Entries dropped because the queue was full (tests, diagnostics). */
     dropped: () => dropped,
     /** Newest first, after every queued entry is written. */

@@ -118,12 +118,23 @@ export function TerminalPanel({
   // Bumped by a click on the tab already selected: its shell takes the focus again.
   const [focusTick, setFocusTick] = useState(0);
 
+  // The cwd of this render: `create`'s round-trip may outlive a folder switch (the list effect has its own stale flag).
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+
   const create = async (focus = true, asLogin?: true) => {
     setError(undefined);
     focusShell.current = focus;
+    const at = cwdRef.current;
     try {
       // The size is fixed by the view's fit right after it attaches.
-      const { terminal } = await client.request<TerminalCreateResult>({ type: "terminal.create", cwd, cols: 80, rows: 24, ...(asLogin && { login: true }) });
+      const { terminal } = await client.request<TerminalCreateResult>({ type: "terminal.create", cwd: at, cols: 80, rows: 24, ...(asLogin && { login: true }) });
+      // A folder switch while the create was out: the shell belongs to the old folder. It used to land in the new
+      // folder's list anyway and even became its persisted selection; it is closed instead of leaked.
+      if (at !== cwdRef.current) {
+        client.request({ type: "terminal.close", terminalId: terminal.id }).catch(() => undefined);
+        return;
+      }
       setTerminals((ts) => [...ts, terminal]);
       setActiveId(terminal.id);
     } catch (e) {
@@ -325,6 +336,10 @@ function TerminalView({
   live.current = { title, cwd, onSend };
   const [menuShown, dismissMenu] = useMenuGate(String(selSeq), hasSel && active && !!onSend && !menuOpen);
   const sentFromMenu = useRef(false);
+  // The listeners below (installed once) need the current value: only while the floating menu is on screen does a
+  // scrolled selection re-read its anchor, and only a menu that can show needs its delay restarted.
+  const menuShownRef = useRef(false);
+  menuShownRef.current = menuShown;
   const canPaste = typeof navigator.clipboard?.readText === "function";
 
   /** Rect of the cell `pos` (buffer coordinates) in the screen, undefined when its row is not visible. */
@@ -401,9 +416,16 @@ function TerminalView({
         );
     });
     t.onResize(({ cols, rows }) => connected.current && client.request({ type: "terminal.resize", terminalId: id, cols, rows }).catch(() => {}));
-    t.onSelectionChange(() => (setSelSeq((n) => n + 1), setHasSel(t.hasSelection())));
-    // Only while a selection is on screen: the floating menu re-reads its anchor as the rows scroll under it.
-    t.onScroll(() => t.hasSelection() && setTick((n) => n + 1));
+    // A drag-select fires this on every mousemove: the delay-restarting seq is bumped only while the floating menu can
+    // show (Add-to-chat on an active terminal); without one the view used to re-render per mousemove for nothing.
+    t.onSelectionChange(() => {
+      const has = t.hasSelection();
+      setHasSel(has);
+      if (live.current.onSend && activeRef.current) setSelSeq((n) => n + 1);
+    });
+    // Only while the floating menu is on screen: the rows scrolling under it move its anchor. Any selection used to
+    // re-render the view on every output line of a streaming shell.
+    t.onScroll(() => menuShownRef.current && t.hasSelection() && setTick((n) => n + 1));
     t.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
       // The ContextMenu key opens the menu next to the selection end, else the cursor. Shift+F10 stays the shell's.

@@ -42,11 +42,14 @@ function loadPref(): LocalePref {
 }
 
 /** The text of `key` in `locale`: plural form by `vars.count`, `{name}` placeholders filled from `vars`. */
+const pluralRules = new Map<string, Intl.PluralRules>();
+// Cached per locale like `formats` below: constructing Intl.PluralRules costs, and translate() runs per row in lists.
+const rulesOf = (locale: string) => pluralRules.get(locale) ?? pluralRules.set(locale, new Intl.PluralRules(locale)).get(locale)!;
 export function translate(locale: string, key: Key, vars?: Vars): string {
   const m: Message | undefined = (Object.hasOwn(LOCALES, locale) ? LOCALES[locale].messages[key] : undefined) ?? en.messages[key];
   // Unreachable through the Key type; a stale key from outside the type shows nothing rather than the raw key.
   if (m === undefined) return "";
-  const text = typeof m === "string" ? m : (m[new Intl.PluralRules(locale).select(Number(vars?.count ?? 0))] ?? m.other);
+  const text = typeof m === "string" ? m : (m[rulesOf(locale).select(Number(vars?.count ?? 0))] ?? m.other);
   return vars ? text.replace(/\{(\w+)\}/g, (all: string, name: string) => (name in vars ? String(vars[name]) : all)) : text;
 }
 

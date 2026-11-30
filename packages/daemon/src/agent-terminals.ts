@@ -30,6 +30,8 @@ export type TerminalPort = {
   /** Every open terminal. */
   all: () => { id: string; title: string; cwd: string; login: boolean }[];
   buffer: (id: string) => string | undefined;
+  /** The terminal's buffer revision (changes on every append or trim), for the cleanup cache; absent: never cached. */
+  rev?: (id: string) => number | undefined;
   write: (id: string, data: string) => "unknown_terminal" | "input_backlog" | "write_failed" | undefined;
   /** Output and exit events of a terminal until the returned detach; undefined when it is gone. */
   attach: (id: string, l: { output: (data: string) => void; exit: (code: number) => void }) => (() => void) | undefined;
@@ -38,6 +40,7 @@ export type TerminalPort = {
 export const terminalPort = (terminals: Terminals): TerminalPort => ({
   all: () => terminals.all(),
   buffer: (id) => terminals.get(id)?.buffer,
+  rev: (id) => terminals.get(id)?.rev,
   write: (id, data) => {
     const t = terminals.get(id);
     return t ? terminals.write(t, data) : "unknown_terminal";
@@ -102,6 +105,29 @@ export function createAgentTerminals(deps: AgentTerminalsDeps): DaemonToolGroup 
     const r = redactSecrets(plainText(raw), deps.known(), context);
     return { ...r, ...cap(r.text) };
   };
+  /** plainText + redactSecrets of a terminal's whole scrollback, keyed by the buffer revision and a signature of the known
+   * secrets: agents poll terminal_read (and every terminal_run hands the scrollback as its redaction context), and each
+   * call used to repeat the char-by-char cleanup and one split/join per known and learned secret over all 256 KB. */
+  const wholeCache = new Map<string, { rev: number; known: string; plain: string; text: string; count: number }>();
+  const wholeRedacted = (id: string): { plain: string; text: string; count: number } | undefined => {
+    const buffer = deps.terminals.buffer(id);
+    if (buffer === undefined) return undefined;
+    const known = deps.known();
+    // Count and total length: a token added to or removed from the store changes it, so its secrets are not answered stale.
+    const knownSig = `${known.length}:${known.reduce((n, k) => n + k.length, 0)}`;
+    const rev = deps.terminals.rev?.(id);
+    if (rev !== undefined) {
+      const c = wholeCache.get(id);
+      if (c && c.rev === rev && c.known === knownSig) return c;
+    }
+    const plain = plainText(buffer);
+    const r = redactSecrets(plain, known);
+    if (rev !== undefined) {
+      if (wholeCache.size >= 64) wholeCache.clear();
+      wholeCache.set(id, { rev, known: knownSig, plain, text: r.text, count: r.count });
+    }
+    return { plain, text: r.text, count: r.count };
+  };
   const guard = () => {
     if (!deps.enabled()) throw new ToolError('Terminal access is turned off (Settings > Terminal access, "Let sessions use open terminals").');
   };
@@ -126,10 +152,9 @@ export function createAgentTerminals(deps: AgentTerminalsDeps): DaemonToolGroup 
     async run({ cwd }: DaemonToolCtx, a: { terminal: string; lines?: number }) {
       guard();
       const { term } = await resolve(cwd, a.terminal);
-      const buffer = deps.terminals.buffer(term.id);
-      if (buffer === undefined) throw new ToolError("The terminal was closed.");
       // Redacted before the line window: a window that starts inside a private key would miss its BEGIN line.
-      const whole = redactSecrets(plainText(buffer), deps.known());
+      const whole = wholeRedacted(term.id);
+      if (!whole) throw new ToolError("The terminal was closed.");
       const all = whole.text.split("\n");
       if (all.at(-1) === "") all.pop();
       const picked = all.slice(-(a.lines ?? READ_LINES_DEFAULT));
@@ -171,7 +196,10 @@ export function createAgentTerminals(deps: AgentTerminalsDeps): DaemonToolGroup 
         try {
           detach = deps.terminals.attach(term.id, {
             output: (d) => {
-              raw = (raw + d).slice(-RAW_MAX);
+              // Lazy trim, as the Terminal panel's own scrollback: at the cap every chunk used to allocate the sum and
+              // re-slice the full 256 KB window, and a busy shell writes many chunks a second.
+              raw = raw + d;
+              if (raw.length > 2 * RAW_MAX) raw = raw.slice(-RAW_MAX);
               clearTimeout(quiet);
               quiet = setTimeout(finish, QUIET_MS, "quiet");
             },
@@ -181,7 +209,8 @@ export function createAgentTerminals(deps: AgentTerminalsDeps): DaemonToolGroup 
           const err = deps.terminals.write(term.id, `${a.command}\r`);
           if (err) throw new ToolError(WRITE_ERRORS[err]);
           const why = await done;
-          const { text, count, truncated } = clean(raw, plainText(deps.terminals.buffer(term.id) ?? ""));
+          // The window is cut once here, not on every chunk; the scrollback as redaction context comes from the cache.
+          const { text, count, truncated } = clean(raw.slice(-RAW_MAX), wholeRedacted(term.id)?.plain ?? "");
           return { title: term.title, output: text, quiet: why === "quiet", truncated, redacted: count, ...(exited !== undefined && { exited }) };
         } finally {
           detach?.();

@@ -60,15 +60,17 @@ export function cutLine(text: string, ranges: [number, number][] | undefined, ma
   return { text: (s > 0 ? "…" : "") + text.slice(s, e) + (e < text.length ? "…" : ""), ranges: shifted, cut: true };
 }
 
-// A user regex can backtrack without end (`x|(a+)+b`), and a JS RegExp cannot be interrupted: regex highlights run in a thread
-// that is killed at the deadline (the match lines then have empty ranges), so the event loop is never blocked.
-// shortcut: one thread per regex search with results (about 30 ms); keep one alive if that shows up in a profile.
+// A user regex can backtrack without end (`x|(a+)+b`), and a JS RegExp cannot be interrupted: regex highlights run in a
+// thread that is killed at the deadline (the match lines then have empty ranges), so the event loop is never blocked.
+// One persistent thread serves every search (a fresh Worker per search cost ~30 ms of spawn per request); requests carry
+// an id. The thread is dropped at a deadline or an abort — a burning backtracking regex ends with it — or after a
+// minute idle, and the next request starts a fresh one.
 const HIGHLIGHT_THREAD = `
 const { parentPort } = require("node:worker_threads");
-parentPort.on("message", ({ query, texts }) => {
+parentPort.on("message", ({ id, query, texts }) => {
   let re;
-  try { re = new RegExp(query, "gi"); } catch { return parentPort.postMessage(undefined); }
-  parentPort.postMessage(texts.map((t) => {
+  try { re = new RegExp(query, "gi"); } catch { return parentPort.postMessage({ id, ranges: undefined }); }
+  parentPort.postMessage({ id, ranges: texts.map((t) => {
     const out = [];
     re.lastIndex = 0;
     for (let m = re.exec(t); m && out.length < 50; m = re.exec(t)) {
@@ -76,8 +78,44 @@ parentPort.on("message", ({ query, texts }) => {
       else out.push([m.index, m.index + m[0].length]);
     }
     return out;
-  }));
+  }) });
 });`;
+
+let hlWorker: Worker | undefined;
+let hlNext = 0;
+const hlPending = new Map<number, (r: [number, number][][] | undefined) => void>();
+let hlIdle: NodeJS.Timeout | undefined;
+/** Terminates the thread and answers every pending request with "no ranges". */
+function hlDrop(): void {
+  const w = hlWorker;
+  hlWorker = undefined;
+  if (hlIdle) (clearTimeout(hlIdle), (hlIdle = undefined));
+  const pending = [...hlPending.values()];
+  hlPending.clear();
+  if (w) void w.terminate();
+  pending.forEach((done) => done(undefined));
+}
+function hlStart(): Worker | undefined {
+  try {
+    const w = new Worker(HIGHLIGHT_THREAD, { eval: true });
+    // Only the in-flight deadline timers hold the loop open, never the thread itself.
+    w.unref();
+    w.on("message", ({ id, ranges }: { id: number; ranges?: [number, number][][] }) => {
+      const done = hlPending.get(id);
+      if (done === undefined) return;
+      hlPending.delete(id);
+      if (!hlPending.size && hlIdle === undefined) {
+        hlIdle = setTimeout(hlDrop, 60_000);
+        hlIdle.unref();
+      }
+      done(ranges);
+    });
+    w.on("error", hlDrop);
+    return (hlWorker = w);
+  } catch {
+    return undefined;
+  }
+}
 
 /** Highlight ranges of each text; undefined when the query is no JS RegExp or a regex search ran out of `ms` (or `signal` fired). */
 export function highlights(query: string, regex: boolean, texts: string[], ms: number, signal: AbortSignal): Promise<[number, number][][] | undefined> {
@@ -87,21 +125,16 @@ export function highlights(query: string, regex: boolean, texts: string[], ms: n
   }
   if (!texts.length) return Promise.resolve([]);
   return new Promise((resolve) => {
-    let w: Worker | undefined;
-    const done = (r?: [number, number][][]) => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", stop);
-      void w?.terminate();
-      resolve(r);
-    };
-    const stop = () => done();
-    const timer = setTimeout(stop, ms);
+    const w = hlWorker ?? hlStart();
+    if (!w) return void resolve(undefined);
+    const id = ++hlNext;
+    if (hlIdle) (clearTimeout(hlIdle), (hlIdle = undefined));
+    hlPending.set(id, (r) => (clearTimeout(timer), signal.removeEventListener("abort", stop), resolve(r)));
+    const timer = setTimeout(() => (hlDrop(), resolve(undefined)), ms);
+    const stop = () => (hlDrop(), resolve(undefined));
     signal.addEventListener("abort", stop, { once: true });
     try {
-      w = new Worker(HIGHLIGHT_THREAD, { eval: true });
-      w.on("message", done);
-      w.on("error", stop);
-      w.postMessage({ query, texts });
+      w.postMessage({ id, query, texts });
     } catch {
       stop();
     }

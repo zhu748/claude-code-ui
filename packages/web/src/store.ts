@@ -256,9 +256,26 @@ export function hitKey(items: TimelineItem[], hit: SearchHit, query: string): st
  * One pass per view builds every group (the run cards of a streaming batch each asked for their own child list before);
  * a view is immutable — each event makes a new one — so the groups cache with it and die with it. The returned arrays are
  * shared: callers only read them (withoutResultText and friends return new arrays).
+ *
+ * The item wrappers are shared across views: parts are immutable and wrappers read-only, so an event that replaces one
+ * part leaves every other row's item identity intact. Row-level memo (VirtualTimeline's Row, PartView) then re-renders
+ * only the rows the event touched, not the whole visible window, per streaming batch.
  */
 const groupsOf = (() => {
   const cache = new WeakMap<SessionView, Map<string | undefined, TimelineItem[]>>();
+  const partItems = new WeakMap<Part, TimelineItem>();
+  const contextItems = new WeakMap<ToolCall, { item: TimelineItem; calls: ToolCall[] }>();
+  const partItem = (part: Part): TimelineItem => partItems.get(part) ?? partItems.set(part, { kind: "part", part }).get(part)!;
+  // Keyed by the group's last call; the full identity check keeps a rebuilt group from reusing a wrapper whose
+  // composition changed (a retracted or replaced mid-group call).
+  const contextItem = (calls: ToolCall[]): TimelineItem => {
+    const last = calls[calls.length - 1]!;
+    const hit = contextItems.get(last);
+    if (hit && hit.calls.length === calls.length && hit.calls.every((c, i) => c === calls[i])) return hit.item;
+    const item: TimelineItem = { kind: "context", id: calls[0]!.id, calls };
+    contextItems.set(last, { item, calls });
+    return item;
+  };
   return (s: SessionView) => {
     let groups = cache.get(s);
     if (groups) return groups;
@@ -269,10 +286,9 @@ const groupsOf = (() => {
       if (HIDDEN.has(part.type)) continue;
       const items = groups.get(part.parentId) ?? [];
       const prev = items.at(-1);
-      if (isContextCall(part) && prev?.kind === "context") prev.calls.push(part);
-      else if (isContextCall(part) && prev?.kind === "part" && isContextCall(prev.part))
-        items[items.length - 1] = { kind: "context", id: prev.part.id, calls: [prev.part, part] };
-      else items.push({ kind: "part", part });
+      if (isContextCall(part) && prev?.kind === "context") items[items.length - 1] = contextItem([...prev.calls, part]);
+      else if (isContextCall(part) && prev?.kind === "part" && isContextCall(prev.part)) items[items.length - 1] = contextItem([prev.part, part]);
+      else items.push(partItem(part));
       groups.set(part.parentId, items);
     }
     cache.set(s, groups);

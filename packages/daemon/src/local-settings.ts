@@ -1,9 +1,9 @@
 // Claude Code's local settings file (`.claude/settings.local.json`): where the CLI reads it, and a hardened read-modify-write.
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { runGit } from "./git-runner.ts";
 
 /** A settings file that cannot be read or written; the message names the file. */
 export class SettingsFileError extends Error {}
@@ -39,10 +39,15 @@ export function updateSettingsFile(root: string, mutate: (settings: Record<strin
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     mkdirSync(dir, { recursive: true });
+    // Re-checked after mkdir: a `.claude` that did not exist at the realpath check above can have become a symlink
+    // in between (mkdirSync no-ops on a link), and the "wx" flag below only guards the temp file name, not the
+    // directory it lands in. The rethrow keeps the clearer message.
+    if (lstatSync(dir).isSymbolicLink()) throw new SettingsFileError(`${dir} points outside the project`);
     // "wx": never writes through a path that already exists (a planted symlink).
     writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n", { flag: "wx", mode });
     renameSync(tmp, file);
   } catch (e) {
+    if (e instanceof SettingsFileError) throw e;
     rmSync(tmp, { force: true });
     throw new SettingsFileError(`cannot write ${file}: ${(e as Error).message}`);
   }
@@ -52,11 +57,16 @@ type Env = { platform: NodeJS.Platform; home: string; uid: number | undefined };
 const REAL_ENV = (): Env => ({ platform: process.platform, home: homedir(), uid: process.getuid?.() });
 
 function git(cwd: string): Promise<string[]> {
-  return new Promise((resolve, reject) =>
-    execFile("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], { cwd, timeout: 10_000 }, (err, stdout) =>
-      err ? reject(err) : resolve(stdout.trim().split("\n")),
-    ),
-  );
+  // Through the git runner's worker thread, like every other git call: even an async child_process spawn costs the
+  // main thread (a Windows AV scan can hold the loop for hundreds of ms), and this runs on "Always allow" and
+  // settings paths. Falls back to child processes of this thread when no worker thread can start.
+  return runGit({
+    cwd,
+    args: ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+    env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
+    timeout: 10_000,
+    idempotent: true,
+  }).then((r) => r.stdout.toString("utf8").trim().split("\n"));
 }
 
 const ownedBy = (path: string, uid: number | undefined) => {

@@ -417,7 +417,13 @@ export function createSessionFollow(host: FollowHost) {
     apply(events: Event[]): Effect[] {
       const next = { ...views };
       const out = effects.classify(events, (id) => views[id]?.state);
-      for (const e of events) next[e.sessionId] = applyEvent(next[e.sessionId] ?? emptySession(), e);
+      for (const e of events) {
+        // An event of a session no view holds and nothing asked for: one that arrived after a drop (the unsubscribe
+        // is still on the wire) must not re-materialize a half-empty zombie view — it would sit in `views`, join the
+        // unread and prompted scans and come back as a background follow at the next resync, until that resync drops it.
+        if (!(e.sessionId in next) && !requested.has(e.sessionId) && !fromCache.has(e.sessionId)) continue;
+        next[e.sessionId] = applyEvent(next[e.sessionId] ?? emptySession(), e);
+      }
       commit(next);
       return out;
     },

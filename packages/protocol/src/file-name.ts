@@ -1,4 +1,6 @@
 const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+// One encoder for every validation (file and folder create/rename): a fresh one per call was pure allocation.
+const ENCODER = new TextEncoder();
 
 export type FileNameProblem = "empty" | "dots" | "slash" | "control" | "long" | "windowsChars" | "trailingDot" | "reserved";
 
@@ -9,7 +11,7 @@ export function fileNameProblem(name: string, windows: boolean): FileNameProblem
   if (/[/\\]/.test(name)) return "slash";
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(name)) return "control";
-  if (new TextEncoder().encode(name).length > 255) return "long";
+  if (ENCODER.encode(name).length > 255) return "long";
   if (windows) {
     if (/[<>:"|?*]/.test(name)) return "windowsChars";
     if (/[. ]$/.test(name)) return "trailingDot";

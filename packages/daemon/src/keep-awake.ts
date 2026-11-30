@@ -3,6 +3,9 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join } from "node:path";
 
+/** How long a failed inhibitor stays failed before the next update may try again. */
+const KEEP_AWAKE_RETRY_MS = 30_000;
+
 export type Inhibitor = { cmd: string; args: string[] };
 export type KeepAwake = ReturnType<typeof createKeepAwake>;
 
@@ -18,9 +21,11 @@ export function createKeepAwake(o: { inhibitor?: Inhibitor; spawn?: typeof nodeS
   const spawn = o.spawn ?? nodeSpawn;
   let child: ChildProcess | undefined;
   let error: string | undefined;
+  let failedAt = 0;
   const listeners = new Set<() => void>();
   const fail = (msg: string) => {
     child = undefined;
+    failedAt = Date.now();
     error = `${basename(o.inhibitor!.cmd)}: ${msg}`;
     console.error(`keep awake: ${error}`);
     listeners.forEach((l) => l());
@@ -34,7 +39,10 @@ export function createKeepAwake(o: { inhibitor?: Inhibitor; spawn?: typeof nodeS
     status: () => ({ supported: !!o.inhibitor, ...(error && { error }) }),
     update(want: boolean) {
       if (!want) return stop();
-      if (child || error || !o.inhibitor) return;
+      // A died or failed inhibitor is retried at most once per 30 s (an update comes with every session state change):
+      // an inhibitor killed once (OOM, an OS update) used to never come back until the user toggled the setting off and on.
+      if (child || (error && Date.now() - failedAt < KEEP_AWAKE_RETRY_MS) || !o.inhibitor) return;
+      if (error) ((error = undefined), listeners.forEach((l) => l()));
       // The stdin pipe stays open: its end (daemon death) is what stops the Linux inhibitor.
       const c = (child = spawn(o.inhibitor.cmd, o.inhibitor.args, { stdio: ["pipe", "ignore", "pipe"], windowsHide: true }));
       let last = "";

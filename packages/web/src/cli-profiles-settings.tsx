@@ -161,17 +161,17 @@ function HostProfiles({ request, side }: { request: Ask; side: string }) {
               <fieldset disabled={busy} className="min-w-0 space-y-3">
                 <Field label={t("settings.cli.name")}><input className={input} value={editor.name} maxLength={80} required onChange={(e) => edit({ name: e.target.value })} /></Field>
                 <Field label={t("settings.cli.endpoint")} hint={t(engine === "claude" ? "settings.cli.claudeEndpoint" : "settings.cli.openCodeEndpoint")}>
-                  <input className={input} type="url" inputMode="url" placeholder={engine === "claude" ? "https://llm.example.com" : "https://llm.example.com/v1"} value={editor.endpoint} required onChange={(e) => edit({ endpoint: e.target.value })} />
+                  <input className={input} type="url" inputMode="url" placeholder={t(engine === "claude" ? "settings.cli.claudeEndpointPlaceholder" : "settings.cli.openCodeEndpointPlaceholder")} value={editor.endpoint} required onChange={(e) => edit({ endpoint: e.target.value })} />
                 </Field>
                 {engine === "claude" ? (
                   <Field label={t("settings.cli.auth")}><select className={input} value={editor.auth} onChange={(e) => edit({ auth: e.target.value as FormProfile["auth"] })}>
-                    <option value="apiKey">X-Api-Key</option>
-                    <option value="bearer">Bearer</option>
+                    <option value="apiKey">{t("settings.cli.authApiKey")}</option>
+                    <option value="bearer">{t("settings.cli.authBearer")}</option>
                   </select></Field>
                 ) : (
                   <Field label={t("settings.cli.format")}><select className={input} value={editor.format} onChange={(e) => edit({ format: e.target.value as FormProfile["format"] })}>
-                    <option value="openai">OpenAI Chat Completions</option>
-                    <option value="anthropic">Anthropic Messages</option>
+                    <option value="openai">{t("settings.cli.formatOpenai")}</option>
+                    <option value="anthropic">{t("settings.cli.formatAnthropic")}</option>
                   </select></Field>
                 )}
                 <Field label={t("settings.cli.key")} hint={saved?.hasKey ? t("settings.cli.keySaved") : undefined}>

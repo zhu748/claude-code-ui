@@ -50,5 +50,7 @@ export async function sendOnce(first: FirstSend, sessionId: string, key: unknown
   } else {
     spend(first, sessionId);
   }
-  return done;
+  // `res`, not `done`: a `send` that rejects used to hand the raw rejection to the caller although the failure was already
+  // folded into `res` above.
+  return res;
 }

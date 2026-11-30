@@ -1833,6 +1833,15 @@ class OpenCode2Session implements EngineSession {
   takesQueued = () => this.session.currentState() === "idle" && this.session.pendingCount() === 0;
 }
 
+
+/** Bounded insert for maps keyed by cwd, provider or session id: a long-lived daemon meets more of them than any one
+ *  user needs at once, and these caches only ever grew (the TTL refreshes a hit, it never evicts). */
+const rememberBounded = <K, V>(m: Map<K, V>, key: K, value: V, max = 256) => {
+  m.delete(key);
+  m.set(key, value);
+  while (m.size > max) m.delete(m.keys().next().value!);
+};
+
 class OpenCode2EngineImpl implements Engine {
   readonly name = "opencode" as const;
   readonly support = OPENCODE2_SUPPORT;
@@ -1877,7 +1886,7 @@ class OpenCode2EngineImpl implements Engine {
             if (!project?.canonical) throw new Error("no project folder");
             return { projectID: row.projectID, worktree: project.canonical };
           })();
-          projects.set(key, hit);
+          rememberBounded(projects, key, hit);
           hit.catch(() => projects.delete(key));
         }
         return hit.then((v) => v, () => undefined);
@@ -1955,7 +1964,8 @@ class OpenCode2EngineImpl implements Engine {
   private readonly early = new EarlyEvents();
   takeEarly = (sid: string) => this.early.take(sid);
 
-  /** The session of ours a session belongs to (itself, or the root of its parent chain), undefined when none is ours. Read once per session id. */
+  /** The session of ours a session belongs to (itself, or the root of its parent chain), undefined when none is ours. Read once per session id.
+   *  Bounded: one entry per foreign session id ever asked about, growing without end before; an evicted answer only costs one re-read. */
   private readonly owners = new Map<string, Promise<string | undefined>>();
   ownerOf = (sid: string): Promise<string | undefined> => this.find(sid).catch(() => undefined);
   /** Rejects when a read failed (nothing is kept for it: the next request asks again); an answer, "not ours" included, is kept until a session is added. */
@@ -1967,7 +1977,9 @@ class OpenCode2EngineImpl implements Engine {
         .client()
         .then((c) => c.session.get({ sessionID: sid }))
         .then((row) => (row.parentID ? this.find(row.parentID) : undefined)));
+      this.owners.delete(sid);
       this.owners.set(sid, mine);
+      while (this.owners.size > 2048) this.owners.delete(this.owners.keys().next().value!);
       mine.catch(() => this.owners.get(sid) === mine && this.owners.delete(sid));
     }
     return hit;
@@ -2043,7 +2055,7 @@ class OpenCode2EngineImpl implements Engine {
         await new Promise((r) => setTimeout(r, AGENT_POLL_MS));
       }
     })());
-    this.agentLists.set(cwd, entry);
+    rememberBounded(this.agentLists, cwd, entry);
     list.catch(() => this.agentLists.get(cwd)?.list === list && this.agentLists.delete(cwd));
     return list;
   }
@@ -2054,7 +2066,7 @@ class OpenCode2EngineImpl implements Engine {
       try {
         const l = (await (await this.server.client()).agent.list({ location: { directory: cwd } })).data as unknown as Agent2[];
         if (!l.length || this.agentLists.get(cwd) !== entry) return;
-        this.agentLists.set(cwd, { at: Date.now(), ttl: AGENTS_MS, list: Promise.resolve(l) });
+        rememberBounded(this.agentLists, cwd, { at: Date.now(), ttl: AGENTS_MS, list: Promise.resolve(l) });
         this.defaults.delete(cwd); // the default agent may be one of the own agents the first list lacked
         for (const s of this.sessions.values()) if (s.cwd === cwd) void s.refreshAgents();
       } catch {
@@ -2083,10 +2095,10 @@ class OpenCode2EngineImpl implements Engine {
       const configured = (docs as { info?: { default_agent?: string } }[]).map((d) => d.info?.default_agent).filter(Boolean).at(-1);
       const pick = primary.find((a) => a.id === configured)?.id ?? primary.find((a) => a.id === "build")?.id ?? primary[0]?.id ?? "build";
       if (failed) this.defaults.delete(cwd);
-      else this.defaultKnown.set(cwd, pick);
+      else rememberBounded(this.defaultKnown, cwd, pick);
       return pick;
     })();
-    this.defaults.set(cwd, { at: Date.now(), name });
+    rememberBounded(this.defaults, cwd, { at: Date.now(), name });
     return name;
   }
   /** The primary agents (default first) and the subagents of a folder, from the one cached agent list. */
@@ -2117,7 +2129,7 @@ class OpenCode2EngineImpl implements Engine {
       const raw = (await c.command.list({ location: { directory: cwd } })).data as unknown as { name: string; description?: string }[];
       return [...LOCAL_COMMANDS, ...raw.filter((x) => !LOCAL_NAMES.includes(x.name)).map((x) => ({ name: x.name, description: x.description ?? "", argumentHint: "" }))];
     })();
-    this.commandLists.set(cwd, { at: Date.now(), list });
+    rememberBounded(this.commandLists, cwd, { at: Date.now(), list });
     list.catch(() => this.commandLists.get(cwd)?.list === list && this.commandLists.delete(cwd));
     return list;
   }

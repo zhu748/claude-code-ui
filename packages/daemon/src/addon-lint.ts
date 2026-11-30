@@ -252,10 +252,10 @@ const inside = (dir: string, path: string) => {
   return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
 };
 
-/** `asset-missing` per declared asset without a file, `asset-large` per file over 2 MB. */
-function lintAssets(root: string, m: AddonManifest): AddonLint[] {
+/** `asset-missing` per declared asset without a file, `asset-large` per file over 2 MB. `states`: `assetStates` computed by the caller (toInfo needs it too; it used to be walked twice per addon per list). */
+function lintAssets(m: AddonManifest, states: Record<string, AddonAssetState> | undefined): AddonLint[] {
   const out: AddonLint[] = [];
-  for (const [aid, st] of Object.entries(assetStates(root, m) ?? {})) {
+  for (const [aid, st] of Object.entries(states ?? {})) {
     const file = m.assets![aid]!.path;
     if (!st.present) out.push({ level: "warning", code: "asset-missing", name: aid, file });
     else if (st.size! > ASSET_LARGE_BYTES) out.push({ level: "warning", code: "asset-large", name: aid, file, count: Math.round(st.size! / 1024) });
@@ -286,11 +286,11 @@ function lintEffects(m: AddonManifest): AddonLint[] {
   return out;
 }
 
-export function lintAddon(root: string, m: AddonManifest, find?: (addon: string, theme: string) => AddonTheme | undefined): AddonLint[] {
+export function lintAddon(root: string, m: AddonManifest, find?: (addon: string, theme: string) => AddonTheme | undefined, assets?: Record<string, AddonAssetState>): AddonLint[] {
   const out: AddonLint[] = [];
   if (m.css && m.themes.length) out.push({ level: "warning", code: "top-level-css", file: m.css });
   out.push(...lintContrast(m));
-  out.push(...lintAssets(root, m));
+  out.push(...lintAssets(m, assets ?? assetStates(root, m)));
   out.push(...lintExtends(m, find));
   out.push(...lintEffects(m));
   const files = [...new Set([m.css, ...m.themes.map((t) => t.css)].filter((f): f is string => !!f))];

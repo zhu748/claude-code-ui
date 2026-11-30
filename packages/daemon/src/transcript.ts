@@ -192,6 +192,8 @@ export function cliTurnRunning(claudeDir: string, sessionId: string, anyStatus =
   } catch {
     return false;
   }
+  // Not cached by mtime on purpose: the CLI rewrites its status within one mtime tick (idle and busy are even the same
+  // length), so a cached read can miss a transition; the poll stays as it was.
   return names.some((n) => {
     try {
       const { pid, sessionId: id, status } = JSON.parse(readFileSync(join(dir, n), "utf8"));

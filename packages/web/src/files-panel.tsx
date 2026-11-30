@@ -1,5 +1,5 @@
 // File tree and CodeMirror editor tabs (docs/spec.md "Layout", "Editor"). Files are read and saved through the daemon.
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { basicSetup, EditorView } from "codemirror";
 import { Compartment, EditorState, Prec } from "@codemirror/state";
 import { gotoLine } from "@codemirror/search";
@@ -32,6 +32,7 @@ import { MediaView } from "./media-view.tsx";
 import { FileIcon } from "./file-icon.tsx";
 import { FILE_LINK_PROPS, FileBaseContext, FileImageContext, FileLinkContext } from "./file-links.tsx";
 import { FileTree, type FileTreeHandle } from "./file-tree.tsx";
+import { useStableProps } from "@/lib/utils";
 import { blameBase, blameEffects } from "./blame-gutter.ts";
 import { blameEntries, type BlameEntry } from "./blame.ts";
 import { TimelinePanel } from "./timeline-panel.tsx";
@@ -56,6 +57,12 @@ export const TREE_BESIDE_PX = 672;
 const TREE_WIDTH_KEY = "claude-ui.filesTreeWidth";
 
 export { EditorSync };
+
+/** The memoized tree with stabilized callbacks: a keystroke in the editor re-renders the panel (its store snapshot),
+ *  but the tree skips the render unless a value prop changed (the memo'd FileTree compares them). */
+function StableFileTree(props: ComponentProps<typeof FileTree>) {
+  return <FileTree {...useStableProps(props)} />;
+}
 
 /**
  * Tabs are keyed by absolute path and kept across sessions; the panel shows those inside `cwd`. `onSend` gets an `@path#lines` mention.
@@ -291,7 +298,7 @@ export function FilesPanel({
           data-testid="file-tree" data-part="file-tree"
           aria-label={tr("files.panel.tree")}
         >
-          <FileTree
+          <StableFileTree
             key={`${side ?? LOCAL_SIDE}:${cwd}`}
             client={client}
             cwd={cwd}
@@ -755,7 +762,7 @@ export function FileEditor({
                 doc={active.draft}
                 viewRef={viewRef}
                 onSend={(state) => onSend(selectionMention(state, path, cwd))}
-                onSelect={(s) => (setSel(s), setSeq((n) => n + 1))}
+                onSelect={(s) => (setSel(s), s !== undefined && setSeq((n) => n + 1))}
                 onChange={(draft) => update(path, (t) => ({ ...pin(t), draft }))}
                 goto={goto?.path === path ? goto : undefined}
                 onGoto={store.clearGoto}

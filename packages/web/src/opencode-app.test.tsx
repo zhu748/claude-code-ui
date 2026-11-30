@@ -78,7 +78,8 @@ it("a new-session draft in a side folder asks that side for the OpenCode models,
   settings = { ...settings, sessions: { engine: "opencode" } };
   list = { sessions: [], projects: ["/p/side"], engines: [claude, oc(["default"])], sideEngines: { "wsl:Ubuntu": [claude, oc(["default", "bypassPermissions"])] }, cwdSides: { "/p/side": "wsl:Ubuntu" }, sides: [{ id: "local", label: "Local", state: "ready" }, { id: "wsl:Ubuntu", label: "Ubuntu", state: "ready" }] };
   await mount(tabHash(NEW_TAB));
-  expect(modelRequests()).toContainEqual({ type: "models.list", engine: "opencode", cwd: "/p/side" });
+  // The explicit `side` wins the routing (sides.ts `target`): the request names the side the folder belongs to.
+  expect(modelRequests()).toContainEqual({ type: "models.list", engine: "opencode", cwd: "/p/side", side: "wsl:Ubuntu" });
 
   // The provider set changed: every OpenCode list is asked again, also the side's.
   const before = modelRequests().length;

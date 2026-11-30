@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect as netConnect, createServer as netServer, type AddressInfo } from "node:net";
 import { homedir, networkInterfaces, userInfo } from "node:os";
@@ -130,11 +130,11 @@ const attachedFile = join(configDir(), "side-attached.json");
 const hubPush = createPush({ desktop: () => state.appSettings.get().notifications.desktop, ...((osNotify === false || startedBy) && { notify: false as const }) });
 let attachPush: (p: Parameters<Push["send"]>[0]) => void = () => {};
 const push: Push = { ...hubPush, send: async (p) => (attachPush(p), hubPush.send(p)) };
-const distros = process.platform === "win32" ? wslDistros() : [];
+// The three probes run together: a hung CLI (a wedged Docker engine, an AV-scanned ssh) used to delay the daemon's start
+// by the sum of their timeouts, one probe after another, before the server even bound.
+const [distros, docker, ssh] = await Promise.all([process.platform === "win32" ? wslDistros() : Promise.resolve([]), dockerCli(), sshCli()]);
 const sidePackage = sidePackageDir();
 const sideKey = () => sideKeyOf(sidePackage);
-const docker = dockerCli();
-const ssh = sshCli();
 const sshConfig = sshConfigPath();
 // A hub that never starts a side keeps its parts from another hub's prune (7 days unused).
 if (existsSync(join(sideCacheDir(), safeKey(version)))) markUsed(sideCacheDir(), safeKey(version));
@@ -348,32 +348,19 @@ function sideChild(child: ChildProcess): SideProcess {
 }
 
 /** Whether the docker CLI is on PATH (the engine may be down: discovery then finds no containers). */
-function dockerCli() {
-  try {
-    execFileSync("docker", ["--version"], { timeout: 5_000, windowsHide: true, stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
+function dockerCli(): Promise<boolean> {
+  return new Promise((ok) => execFile("docker", ["--version"], { timeout: 5_000, windowsHide: true }, (e) => ok(!e)));
 }
 
 /** Whether the ssh command is on PATH (`ssh -V` prints to stderr; no ssh: no SSH Sides, no error). */
-function sshCli() {
-  try {
-    execFileSync("ssh", ["-V"], { timeout: 5_000, windowsHide: true, stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
+function sshCli(): Promise<boolean> {
+  return new Promise((ok) => execFile("ssh", ["-V"], { timeout: 5_000, windowsHide: true }, (e) => ok(!e)));
 }
 
 /** The installed WSL distros; none when WSL is not installed. */
-function wslDistros() {
-  try {
-    return parseDistros(execFileSync("wsl.exe", ["-l", "-q"], { timeout: 10_000, windowsHide: true }));
-  } catch {
-    return [];
-  }
+function wslDistros(): Promise<string[]> {
+  // "buffer": wsl.exe prints UTF-16, not UTF-8.
+  return new Promise((ok) => execFile("wsl.exe", ["-l", "-q"], { timeout: 10_000, windowsHide: true, encoding: "buffer" }, (e, out) => ok(e ? [] : parseDistros(out as Buffer))));
 }
 
 function readJson(file: string): unknown {

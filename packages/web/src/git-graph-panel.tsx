@@ -268,7 +268,14 @@ export function GraphPanel({ client, cwd, hidden = false, exact = false, onRefre
   useEffect(() => {
     if (wanted.current && commits.some((c) => c.hash === wanted.current)) (setSelected(wanted.current), (wanted.current = undefined));
   }, [commits]);
-  const index = commits.findIndex((c) => c.hash === selected);
+  // The virtualizer re-renders on every scroll event: a hash→index map (built when a page lands) replaces the
+  // O(n) findIndex over all loaded commits that this used to run per scroll frame.
+  const indexOf = useMemo(() => {
+    const m = new Map<string, number>();
+    commits.forEach((c, i) => m.set(c.hash, i));
+    return m;
+  }, [commits]);
+  const index = selected !== undefined ? (indexOf.get(selected) ?? -1) : -1;
   const scroller = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [listWidth, setListWidth] = useState(() => loadListWidth(GRAPH_LIST_WIDTH_KEY));

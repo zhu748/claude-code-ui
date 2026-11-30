@@ -70,7 +70,11 @@ async function lastMessageAt(projectsDir: string, cwd: string, sessionId: string
   if (hit && hit.listed === listed) return hit.at;
   const read = await lastEntryTime(file, TAIL_BYTES);
   if (!read) return undefined;
+  // Bounded: one entry per transcript ever listed grows without end on a long-lived daemon; an evicted entry only
+  // costs one tail re-read.
+  lastMessageCache.delete(file);
   lastMessageCache.set(file, { version: read.version, listed, at: read.at });
+  while (lastMessageCache.size > 2048) lastMessageCache.delete(lastMessageCache.keys().next().value!);
   return read.at;
 }
 

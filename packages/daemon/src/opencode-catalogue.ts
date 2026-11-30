@@ -146,8 +146,14 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
     const permission = await openCodeEngine.block(mode, cwd, agent); // may reject: before the counter goes up
     openCodeCreating++;
     const row = await openCode.request<OpenCodeSessionRow>("/session", { method: "POST", directory: cwd, timeoutMs: 0, resend: true, body: { permission } }).finally(() => openCodeCreating--);
+    if (ctx.isRemoving(cwd) || !existsSync(cwd)) {
+      // The POST already created it server-side: without the delete it stayed in OpenCode's store forever (nothing else
+      // cleans an unknown id), like quickCompact and forkForAside clean up theirs.
+      await openCode.request(`/session/${row.id}`, { method: "DELETE", directory: cwd }).catch(() => undefined);
+      return undefined;
+    }
     openCodeEngine.noteCreated(row.id, permission);
-    return ctx.isRemoving(cwd) || !existsSync(cwd) ? undefined : row;
+    return row;
   }
 
   /** A new OpenCode session in `cwd` with the rules of its mode (tracked, its project added); undefined when the folder is being removed meanwhile. Throws OpenCode's error. */

@@ -463,12 +463,26 @@ const rootOf = (dir: string, name: string, r: Record_) => {
 const subpathOk = (p: unknown): p is string =>
   typeof p === "string" && p !== "" && !p.includes("\0") && !p.includes("\\") && !isAbsolute(p) && p.split("/").length <= 3 && p.split("/").every((s) => s !== "" && s !== "." && s !== ".." && s !== ".git" && !s.startsWith("-"));
 
+/** Manifests parsed per root, kept while addon.json's stat stays (json-file.ts's stat-keyed pattern): addons.list runs on
+ * every websocket connect and every config.changed, and each addon's manifest — a read, a JSON parse and a realpath/stat
+ * per entry path — used to be recomputed from scratch every time (dev mode edits change the stat and re-parse by themselves). */
+const MANIFEST_CACHE = new Map<string, { size: number; mtimeMs: number; value: { manifest: AddonManifest } }>();
+const MANIFEST_CACHE_MAX = 300;
+
 /** The manifest of the addon on disk, or the error that stops it loading. */
 function load(root: string, name: string): { manifest: AddonManifest } | { error: string } {
   try {
-    const m = parseManifest(JSON.parse(readFileSync(join(root, "addon.json"), "utf8")), root);
+    const file = join(root, "addon.json");
+    const st = statSync(file, { throwIfNoEntry: false });
+    if (!st) return { error: "addon.json not found" };
+    const c = MANIFEST_CACHE.get(root);
+    if (c && c.size === st.size && c.mtimeMs === st.mtimeMs) return c.value;
+    const m = parseManifest(JSON.parse(readFileSync(file, "utf8")), root);
     if (m.name !== name) return { error: `name changed from "${name}" to "${m.name}"` };
-    return { manifest: m };
+    if (MANIFEST_CACHE.size >= MANIFEST_CACHE_MAX) MANIFEST_CACHE.clear();
+    const value = { manifest: m };
+    MANIFEST_CACHE.set(root, { size: st.size, mtimeMs: st.mtimeMs, value });
+    return value;
   } catch (e) {
     return { error: e instanceof SyntaxError ? "addon.json is not valid JSON" : e instanceof ConfigError ? e.message : (e as NodeJS.ErrnoException).code === "ENOENT" ? "addon.json not found" : `cannot read the addon: ${(e as Error).message}` };
   }
@@ -490,8 +504,9 @@ export function toInfo(name: string, r: Record_, dir: string, nonce = "", last?:
   if (!manifest) return { ...base, state: "error", error: redactUrls((l as { error: string }).error) };
   const wrong = "error" in l ? undefined : incompatible(manifest, ctx.appVersion);
   const state = wrong ? "error" : !covered(manifest, r.approved) ? "needs_approval" : r.enabled ? "enabled" : "disabled";
-  const lint = lintAddon(root, manifest, ctx.find); // warnings only (addon-lint.ts): never changes the state
+  // Walked once, used twice: the lint's asset findings and the wire form each ran `assetStates` (a real-path check per asset).
   const assets = assetStates(root, manifest);
+  const lint = lintAddon(root, manifest, ctx.find, assets); // warnings only (addon-lint.ts): never changes the state
   return { ...base, manifest, ...(assets && { assets }), ...("error" in l ? { error: redactUrls(l.error) } : wrong ? { error: wrong } : {}), ...(lint.length && { lint }), state, ...(state === "enabled" && { base: `/addon/${nonce}/${name}/` }) };
 }
 

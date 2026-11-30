@@ -1543,6 +1543,15 @@ class OpenCodeSession implements EngineSession {
   takesQueued = () => this.session.currentState() === "idle" && this.session.pendingCount() === 0;
 }
 
+
+/** Bounded insert for maps keyed by cwd, provider or session id: a long-lived daemon meets more of them than any one
+ *  user needs at once, and these caches only ever grew (the TTL refreshes a hit, it never evicts). */
+const rememberBounded = <K, V>(m: Map<K, V>, key: K, value: V, max = 256) => {
+  m.delete(key);
+  m.set(key, value);
+  while (m.size > max) m.delete(m.keys().next().value!);
+};
+
 class OpenCodeEngineImpl implements Engine {
   readonly name = "opencode" as const;
   readonly support = OPENCODE_SUPPORT;
@@ -1582,7 +1591,7 @@ class OpenCodeEngineImpl implements Engine {
             if (!row?.projectID || !path?.worktree) throw new Error("no project id or worktree");
             return { projectID: row.projectID, worktree: path.worktree };
           })();
-          projects.set(key, hit);
+          rememberBounded(projects, key, hit);
           hit.catch(() => projects.delete(key));
         }
         return hit.then((v) => v, () => undefined);
@@ -1630,10 +1639,10 @@ class OpenCodeEngineImpl implements Engine {
       const configured = (await this.server.request<{ default_agent?: string }>("/config", { directory: cwd }).catch(() => undefined))?.default_agent;
       const pick = primary.find((a) => a.name === configured)?.name ?? primary.find((a) => a.name === "build")?.name ?? primary[0]?.name ?? "build";
       if (failed) this.defaults.delete(cwd);
-      else this.defaultKnown.set(cwd, pick);
+      else rememberBounded(this.defaultKnown, cwd, pick);
       return pick;
     })();
-    this.defaults.set(cwd, { at: Date.now(), name });
+    rememberBounded(this.defaults, cwd, { at: Date.now(), name });
     return name;
   }
   /** The primary agents of a folder, the default agent first (the chooser preselects the first). */
@@ -1653,7 +1662,7 @@ class OpenCodeEngineImpl implements Engine {
     // Waits for OpenCode's load of the folder (first answers take 2-5 s): never cut off (see brokenMcp); a callback that must not wait is not given one.
     // A failure drops the entry, so the next call (session open, resync, the chooser's retry) asks again.
     const list = this.server.request<OpenCodeAgent[]>("/agent", { directory: cwd, timeoutMs: 0 });
-    this.agentLists.set(cwd, { at: Date.now(), list });
+    rememberBounded(this.agentLists, cwd, { at: Date.now(), list });
     list.catch(() => this.agentLists.delete(cwd));
     return list;
   }
@@ -1671,7 +1680,7 @@ class OpenCodeEngineImpl implements Engine {
       // Repaired and still 499: the break is not the folder's (ProviderStateBroken). A refused repair (busy, status read failed) says nothing about the server: the 499 stays as it is.
       const again = () => read().catch((e) => Promise.reject(brokenState(e) ? new ProviderStateBroken() : e));
       const mine: Promise<ProviderList> = (hit = read().catch(async (err) => (brokenState(err) && (await this.repairFolder(cwd)) ? again() : Promise.reject(err))));
-      this.providerLists.set(key, mine);
+      rememberBounded(this.providerLists, key, mine);
       mine.catch(() => this.providerLists.get(key) === mine && this.providerLists.delete(key));
     }
     return strict ? hit : hit.catch(() => ({ providers: [] }));
@@ -1745,7 +1754,7 @@ class OpenCodeEngineImpl implements Engine {
     const list = read()
       .catch(async (err) => (brokenState(err) && (await this.repairFolder(cwd)) ? read() : Promise.reject(err)))
       .then((l) => [...LOCAL_COMMANDS, ...l.filter((c) => !LOCAL_NAMES.includes(c.name)).map((c) => ({ name: c.name, description: c.description ?? "", argumentHint: (c.hints ?? []).join(" ") }))]);
-    this.commandLists.set(cwd, { at: Date.now(), list });
+    rememberBounded(this.commandLists, cwd, { at: Date.now(), list });
     list.catch(() => this.commandLists.delete(cwd));
     return list;
   }

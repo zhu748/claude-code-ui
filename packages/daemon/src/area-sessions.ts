@@ -55,7 +55,10 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
   const unsubscribes = new Map<string, () => void>();
   /** This connection's session feeds: events go to the socket while its buffer allows, else from the log later (feed.ts). */
   const feeds = createFeeds(conn.ws, (e) => {
-    const part = e.part.type === "user_text" ? omitMedia(e.part) : e.part;
+    // Large base64 payloads (a screenshot in a tool_result, a pasted image) are left out of the wire event and load on
+    // demand (session.media, GH-274) — the snapshot path already omits them; the live and replay paths used to push a
+    // multi-MB frame into every subscriber's feed, where it blocked smaller events behind the buffer watermarks.
+    const part = omitMedia(e.part);
     conn.send(part === e.part ? e : { ...e, part });
   });
   let subscribeOrder = 0;
