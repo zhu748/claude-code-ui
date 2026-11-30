@@ -4,14 +4,15 @@
 // one token. The token of the global URL's origin is also written as `jiraToken` + `jiraOrigin`, the format of older daemons sharing the file.
 import { randomUUID } from "node:crypto";
 import { createJsonFile } from "./json-file.ts";
-import { LABEL_NAME_MAX } from "@claude-ui/protocol";
+import { LABEL_NAME_MAX, type CliChange, type Engine } from "@claude-ui/protocol";
 import { nameOk } from "./settings.ts";
+import { parseCliConfig, updateCliConfig, type CliConfig } from "./cli-profiles.ts";
 
 // `legacy` lives in memory only: the file held a token without its origin (saved before GH-487).
 /** A named Claude token (`claude setup-token`) the user pasted (GH-615); `token` leaves this file only as the env of a CLI process. */
 type ClaudeAccount = { id: string; name: string; token: string };
 export const CLAUDE_ACCOUNTS_MAX = 20;
-type Stored = { jiraToken?: string; jiraOrigin?: string; jiraTokens?: Record<string, string>; jiraTokenReset?: true; legacy?: true; claudeAccounts?: ClaudeAccount[] };
+type Stored = { jiraToken?: string; jiraOrigin?: string; jiraTokens?: Record<string, string>; jiraTokenReset?: true; legacy?: true; claudeAccounts?: ClaudeAccount[]; cli?: CliConfig };
 const parse = (raw: unknown): Stored => {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const accounts = (Array.isArray(r.claudeAccounts) ? r.claudeAccounts : [])
@@ -20,7 +21,7 @@ const parse = (raw: unknown): Stored => {
   const listed = Object.fromEntries(Object.entries(r.jiraTokens && typeof r.jiraTokens === "object" && !Array.isArray(r.jiraTokens) ? r.jiraTokens : {}).filter(([, v]) => typeof v === "string" && v));
   // The old format wins for its origin: an older daemon may have replaced that token after this one wrote the map.
   const tokens: Record<string, string> = typeof r.jiraToken === "string" && r.jiraToken && typeof r.jiraOrigin === "string" ? { ...listed, [r.jiraOrigin]: r.jiraToken } : listed;
-  const rest = { ...(accounts.length && { claudeAccounts: accounts }), ...(Object.keys(tokens).length && { jiraTokens: tokens }) };
+  const rest = { ...(accounts.length && { claudeAccounts: accounts }), ...(Object.keys(tokens).length && { jiraTokens: tokens }), ...(r.cli !== undefined && { cli: parseCliConfig(r.cli) }) };
   if (typeof r.jiraToken === "string" && r.jiraToken) return typeof r.jiraOrigin === "string" ? { jiraToken: r.jiraToken, jiraOrigin: r.jiraOrigin, ...rest } : { legacy: true, ...rest };
   return r.jiraTokenReset === true ? { jiraTokenReset: true, ...rest } : rest;
 };
@@ -55,12 +56,21 @@ export function createSecrets({ file }: { file?: string } = {}) {
     return store.get();
   };
   return {
+    cliConfig: () => get().cli ?? parseCliConfig(undefined),
+    changeCli(engine: Engine, change: CliChange, allowBypass: boolean) {
+      store.change((d) => {
+        const configuration = d.cli ?? parseCliConfig(undefined);
+        updateCliConfig(configuration, engine, change, allowBypass);
+        d.cli = configuration;
+      });
+    },
     /** The saved Claude token accounts; never the tokens. */
     claudeAccounts: (): { id: string; name: string }[] => (get().claudeAccounts ?? []).map(({ id, name }) => ({ id, name })),
     /** Every stored secret value, only to redact them from terminal output handed to an agent (agent-terminals.ts); never sent anywhere. */
     values: (): string[] => {
       const d = get();
-      return [...new Set([...(d.jiraToken ? [d.jiraToken] : []), ...Object.values(d.jiraTokens ?? {})]), ...(d.claudeAccounts ?? []).map((a) => a.token)];
+      const cliKeys = Object.values(d.cli ?? {}).flatMap((config) => config.profiles.flatMap((profile) => profile.key ? [profile.key] : []));
+      return [...new Set([...(d.jiraToken ? [d.jiraToken] : []), ...Object.values(d.jiraTokens ?? {}), ...(d.claudeAccounts ?? []).map((a) => a.token), ...cliKeys])];
     },
     /** Only for the env of a CLI process. */
     claudeToken: (id: string): string | undefined => get().claudeAccounts?.find((a) => a.id === id)?.token,

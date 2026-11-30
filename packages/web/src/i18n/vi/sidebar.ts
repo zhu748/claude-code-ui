@@ -155,6 +155,10 @@ export default {
   "sidebar.state.closed": "đã đóng",
   // open-project.tsx
   "sidebar.op.title": "Mở dự án",
+  "sidebar.op.newFolder": "Thư mục mới",
+  "sidebar.op.folderName": "Tên thư mục",
+  "sidebar.op.createFolder": "Tạo",
+  "sidebar.op.cancelCreate": "Hủy",
   "sidebar.op.windowsFolder": "Đây là thư mục Windows. Phiên của nó thuộc về Windows, nơi CLI Windows và VS Code nhìn thấy.",
   "sidebar.op.openOnWindows": "Mở {path} trên Windows",
   "sidebar.op.settingUp": "Đang thiết lập…",

@@ -11,6 +11,14 @@ The **Files** pane: a file tree and a simple editor for the session's folder. It
 3. Edit it and press <kbd>Ctrl</kbd>+<kbd>S</kbd> (<kbd>⌘</kbd> <kbd>S</kbd> on Mac) to save.
 4. To find a file by name, press <kbd>Ctrl</kbd>+<kbd>P</kbd> (**Open file**).
 
+## Upload files
+
+After opening a project or worktree, choose **Upload files** in the Files pane. The picker supports multiple files and saves them in that workspace. To pick a different destination, open a folder's menu and choose **Upload files here**. You can also drop or paste individual files into the tree.
+
+Uploads resume from the last confirmed position after a connection interruption. To resume after reloading the page, select the original file when prompted. Uploaded bytes are staged until the file is complete, and unfinished uploads expire after 24 hours without progress. If a destination name is taken, you can keep both files or explicitly replace an existing file.
+
+File uploads have no application size limit. Available disk space and the destination filesystem determine how large a file can be.
+
 ## File view
 
 - The tree shows a file-type icon and a git status mark (modified, added, untracked…) for each file. A file inside a nested repository or a submodule gets the mark of its own repository. A repository folder shows a repository icon and a submodule an archive icon; neither gets a single `U` from the parent. Right-click one for **Show changes** or **Show graph**: they switch the [repository selector](changes#repositories) of Changes and Git graph.
@@ -54,9 +62,9 @@ The three **Reveal**, **Open in** and **Open with Default App** items start a pr
 - **Copy** or **Cut** a row (menu, <kbd>Ctrl</kbd>+<kbd>C</kbd> or <kbd>Ctrl</kbd>+<kbd>X</kbd>; <kbd>⌘</kbd> on Mac), then **Paste** into a folder (menu on a folder or on empty tree space, <kbd>Ctrl</kbd>+<kbd>V</kbd>). A cut row is dimmed until you paste it.
 - Drag a row onto a folder to move it. It always asks first ("Move … into …?"). Hold <kbd>Alt</kbd> (<kbd>Option</kbd> on Mac) to copy.
 - It works across [sides](wsl-docker): copy a file on your computer and paste it into a WSL distro, a container or an SSH host. The bytes go through the browser, 1 MiB at a time. The dialog then says "Copy … into … on *side*?".
-- Files and folders dragged from your system into the tree are uploaded. Files pasted from your system clipboard are uploaded too. A folder pasted from the system clipboard is refused; drag it instead.
+- Files and folders dragged from your system into the tree are uploaded. Files pasted from your system clipboard are uploaded too. A folder pasted from the system clipboard is refused; drag it instead. Individual files use the resumable upload flow above.
 - A name that exists in the target asks: **Replace**, **Skip** or **Keep both** ("name copy.ext"), with **Apply to all** when more clashes wait. **Replace** saves the replaced file in [Local history](timeline#local-history-file-timeline).
-- A progress line "Copying 12 of 340 files" with **Cancel** shows for a long copy. Cancel leaves nothing behind. Limits: 10,000 entries and 512 MiB per paste. Links are not copied between machines.
+- A progress line "Copying 12 of 340 files" with **Cancel** shows for a long copy. Cancel leaves nothing behind. Tree copies and folder drops are limited to 10,000 entries and 512 MiB per transfer. Links are not copied between machines.
 
 ## Find in files
 

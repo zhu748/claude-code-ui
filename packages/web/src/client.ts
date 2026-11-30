@@ -314,26 +314,47 @@ export function connect(opts: {
   }
   const stopWakeEvents = (opts.wakeEvents ?? browserWakeEvents)((force) => wake(force), () => (hiddenAt = Date.now()));
 
-  async function send<T>(msg: Request, reqId: string, expired = () => false, onSent?: () => void): Promise<T> {
-    await ready;
-    if (expired()) throw new Error("timed out");
-    if (ws?.readyState !== WebSocket.OPEN) throw new Error("disconnected");
-    ws.send(JSON.stringify({ ...msg, reqId }));
-    onSent?.();
-    return new Promise<T>((resolve, reject) => pending.set(reqId, { resolve: resolve as (r: unknown) => void, reject }));
+  async function send<T>(msg: Request, reqId: string, interrupted?: Promise<never>, onSent?: () => void, stopped?: () => Error | undefined): Promise<T> {
+    await (interrupted ? Promise.race([ready, interrupted]) : ready);
+    const error = stopped?.();
+    if (error) throw error;
+    const socket = ws;
+    if (socket?.readyState !== WebSocket.OPEN) throw new Error("disconnected");
+    return new Promise<T>((resolve, reject) => {
+      pending.set(reqId, { resolve: resolve as (r: unknown) => void, reject });
+      try {
+        socket.send(JSON.stringify({ ...msg, reqId }));
+        onSent?.();
+      } catch (err) {
+        pending.delete(reqId);
+        reject(err);
+      }
+    });
   }
 
   let lastReqId = 0;
   /** Waits for a connection; rejects if it drops before the reply, or with "timed out" after `timeoutMs` (waiting for the connection included). `onSent`: called right after the request is written to the socket. */
-  function request<T>(msg: Request, { timeoutMs, onSent }: { timeoutMs?: number; onSent?: () => void } = {}): Promise<T> {
+  function request<T>(msg: Request, { timeoutMs, onSent, signal }: { timeoutMs?: number; onSent?: () => void; signal?: AbortSignal } = {}): Promise<T> {
     // A counter, not crypto.randomUUID(): that needs a secure context, and --lan serves plain http://<LAN IP>.
     const reqId = String(++lastReqId);
-    if (!timeoutMs) return send<T>(msg, reqId, undefined, onSent);
-    let t: ReturnType<typeof setTimeout>;
-    let expired = false;
-    const timeout = new Promise<never>((_, reject) => (t = setTimeout(() => (expired = true, pending.delete(reqId), reject(new Error("timed out"))), timeoutMs)));
-    // A request that timed out waiting for the connection is not sent on reconnect.
-    return Promise.race([send<T>(msg, reqId, () => expired, onSent), timeout]).finally(() => clearTimeout(t));
+    if (!timeoutMs && !signal) return send<T>(msg, reqId, undefined, onSent);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopError: Error | undefined;
+    let reject!: (error: Error) => void;
+    const interrupted = new Promise<never>((_, fail) => (reject = fail));
+    const stop = (error: Error) => {
+      stopError = error;
+      pending.delete(reqId);
+      reject(error);
+    };
+    const abort = () => stop(new DOMException("Request cancelled", "AbortError"));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+    if (timeoutMs) timer = setTimeout(() => stop(new Error("timed out")), timeoutMs);
+    return Promise.race([send<T>(msg, reqId, interrupted, onSent, () => stopError), interrupted]).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    });
   }
 
   return {

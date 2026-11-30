@@ -95,6 +95,8 @@ export interface EngineCatalogue {
   onServerUp?(cb: () => void): void;
   /** The app settings changed (`settings.set`). */
   settingsChanged?(before: Settings, after: Settings): void;
+  /** A change to the child process environment. False when a running operation holds the reload. */
+  runtimeChanged?(): Promise<boolean>;
   /** Requests only this Engine answers (its provider login, its server restart). */
   requests?: Partial<Record<ClientMessage["type"], EngineRequest>>;
   close(): Promise<void>;

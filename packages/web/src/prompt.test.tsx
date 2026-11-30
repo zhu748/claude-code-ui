@@ -237,6 +237,26 @@ it("attach: an image type the API does not take (svg, bmp, heic) is uploaded as 
   expect($("image-strip")).toBeNull();
 });
 
+it("keeps successful attachments in a mixed batch and holds Enter while one file is uploading", async () => {
+  let finish!: (path: string) => void;
+  const onUpload = async (file: File) => {
+    if (file.name === "bad.txt") throw new Error("destination unavailable");
+    return new Promise<string>((resolve) => (finish = resolve));
+  };
+  const onPrompt = vi.fn(async () => {});
+  const { $, box } = await render({ onUpload, onPrompt });
+  await type(box, "read this");
+  const input = $("attach-input") as HTMLInputElement;
+  Object.defineProperty(input, "files", { value: [new File(["x"], "bad.txt"), new File(["y"], "good.txt")], configurable: true });
+  await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })));
+  await vi.waitFor(() => expect($("attachment-progress")?.textContent).toContain("good.txt"));
+  await key(box, { key: "Enter" });
+  expect(onPrompt).not.toHaveBeenCalled();
+  await act(async () => finish("/upload/u-123456/good.txt"));
+  expect(box.value).toContain("@/upload/u-123456/good.txt");
+  expect($("prompt-error")?.textContent).toContain("bad.txt · destination unavailable");
+});
+
 // ---- OS files pasted or dropped on the prompt box (GH-613) ----
 
 const fileEvent = (box: HTMLElement, type: "paste" | "drop", files: File[], dirs: string[] = []) => {

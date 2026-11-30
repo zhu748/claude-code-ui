@@ -10,7 +10,7 @@ The groups sit under four headings:
 | --- | --- |
 | App | Appearance, General, Layout, Notifications, Keyboard |
 | Sessions | Orchestration, Focus, Chat, New sessions, Usage limits, Local history |
-| Integrations | Git, Jira, Claude account, OpenCode, Open in app |
+| Integrations | Git, Jira, Claude account, CLI profiles, OpenCode, Open in app |
 | System | Sides, Launcher, Performance, Help & about |
 
 Most settings are **kept in this browser** only. Orchestration, Focus, Chat, New sessions, Usage limits (except the ring), Local history, Git, Jira, Claude account, OpenCode, Sides, Launcher, Performance and desktop notifications are saved in the daemon and apply to every browser.
@@ -173,6 +173,17 @@ Picks the account that the Claude CLI processes of the daemon use. The list hold
 | **Add a token account** | **Name** and **Token**, then **Add**. Create the token with `claude setup-token`. It is stored on the daemon's computer and never shown again (the row says **Token set**). |
 
 With two or more accounts you can also switch from the plan meter (the usage ring) or with **Switch Claude account…** in the [command palette](../features/palette). With a cloud provider (Bedrock, Vertex, Foundry) in the daemon's environment the CLI uses it and the account has no effect.
+
+## CLI profiles
+
+Select the daemon that runs the CLI, then pick **Claude Code** or **OpenCode**. Add a provider profile with a base URL, credential and at least one model ID. Save it, then select **Use** by the profile. Select **Use** by **Use CLI configuration** to return to the CLI's existing provider and login. The app stores credentials on that daemon and only shows whether one is saved. Changing a URL or authentication type requires entering the credential again or clearing it.
+
+- **Claude Code** accepts Anthropic Messages base URLs, such as `https://gateway.example.com`, with `X-Api-Key` or Bearer authentication. Its default model and optional Sonnet, Opus and Haiku aliases select the IDs the gateway understands. When aliases are blank they use the profile's default model. [Claude Code gateway documentation](https://code.claude.com/docs/en/llm-gateway)
+- **OpenCode** accepts OpenAI Chat Completions and Anthropic Messages providers. Enter the API base URL expected by the provider, such as `https://gateway.example.com/v1`. Enter the actual context and output limits together when you know them. The daemon generates configuration for the installed OpenCode major version. Project and managed CLI configuration may take precedence. [OpenCode providers](https://opencode.ai/docs/providers/) · [OpenCode version migration](https://opencode.ai/docs/migrate-v1/)
+- **CLI behavior** applies even when you use the CLI's own provider configuration. **Don’t ask** denies actions that still require approval. **Bypass approvals** is available when the daemon starts with permission bypass enabled. The setting applies to new sessions, and each session can still choose its available modes. [Claude Code permission modes](https://code.claude.com/docs/en/permission-modes)
+- **Automatic compaction** can be inherited, enabled or disabled. Claude Code supports an auto-compact window, an earlier threshold, a maximum output setting and a timeout for API response headers. OpenCode supports a compaction reserve. The Claude window field controls the compaction calculation. The model provider determines the model's actual context limit. [Claude Code environment variables](https://code.claude.com/docs/en/env-vars) · [OpenCode compaction](https://opencode.ai/docs/compaction/)
+
+Claude Code applies provider and environment changes on its next CLI process. OpenCode reloads its server after current operations finish. When a session explicitly selects a model from a previously active provider, pick an available model or **Default** to use the active profile.
 
 ## OpenCode
 

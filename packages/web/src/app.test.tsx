@@ -96,7 +96,7 @@ let el: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 // The dialogs and panels are lazy chunks (GH-775): load them once up front, so a test that opens one is not racing the first transform of its modules.
 beforeAll(() =>
-  Promise.all(["./file-dialog.tsx", "./files-panel.tsx", "./changes-panel.tsx", "./settings-dialog.tsx", "./viewer-dialog.tsx", "./artifacts-pane.tsx", "./mcp-dialog.tsx", "./skills-dialog.tsx", "./plugins-dialog.tsx", "./addons-dialog.tsx", "./shells-dialog.tsx", "./cleanup-dialog.tsx", "./create-worktree-dialog.tsx", "./pairing-form.tsx", "./find-in-files.tsx"].map((m) => import(/* @vite-ignore */ m))),
+  Promise.all(["./file-dialog.tsx", "./files-panel.tsx", "./changes-panel.tsx", "./settings-dialog.tsx", "./viewer-dialog.tsx", "./artifacts-pane.tsx", "./mcp-dialog.tsx", "./skills-dialog.tsx", "./plugins-dialog.tsx", "./addons-dialog.tsx", "./shells-dialog.tsx", "./cleanup-dialog.tsx", "./create-worktree-dialog.tsx", "./open-project.tsx", "./pairing-form.tsx", "./find-in-files.tsx"].map((m) => import(/* @vite-ignore */ m))),
   60_000,
 );
 
@@ -189,7 +189,7 @@ it.each([
   ["quick open", () => press({ key: "p", code: "KeyP", ctrlKey: true }), '[aria-modal="true"]'],
   ["the Open project dialog", async () => {
     await act(async () => el.querySelector<HTMLElement>('[data-testid="open-project"]')!.click());
-    await act(async () => {});
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="open-project-dialog"]')).not.toBeNull(), { timeout: 10_000 });
   }, '[data-testid="open-project-dialog"]'],
 ])("an open dialog owns the keyboard: Ctrl+K does nothing while %s shows", async (_name, open, shown) => {
   await open();
@@ -4271,7 +4271,7 @@ describe("GH-430: panels on the new-session tab", () => {
     }
   });
 
-  it("AC7: below 1024px the new-session tab shows no side or bottom panel and no titlebar toggles", async () => {
+  it("at 390px the new-session tab can open workspace uploads before sending a prompt", async () => {
     width = 390;
     localStorage.setItem("claude-ui.terminalOpen", "1");
     await rerender();
@@ -4279,7 +4279,12 @@ describe("GH-430: panels on the new-session tab", () => {
     expect(q("panel-toggle")).toBeNull();
     expect(q("terminal-toggle-titlebar")).toBeNull();
     expect(q("bottom-panel")).toBeNull();
-    expect(panelShown("side-panel")).toBe(false);
+    expect(q("pane-session")?.getAttribute("aria-selected")).toBe("true");
+    const before = sent.length;
+    await clickId("pane-files");
+    expect(q("pane-files")?.getAttribute("aria-selected")).toBe("true");
+    await vi.waitFor(() => expect(q("workspace-upload-picker")).not.toBeNull());
+    expect(sent.slice(before).some((message) => message.type === "session.create")).toBe(false);
     width = 1440;
   });
 
@@ -5131,6 +5136,8 @@ describe("GH-396 Files and Git graph in the main area", () => {
     try {
       await press(E);
       expect(toastEl()!.textContent).toContain("Open a session to show Files.");
+      await clickId("draft-workspace-files");
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="file-dialog"] [data-testid="workspace-upload-picker"]')).not.toBeNull());
     } finally {
       restore2();
     }

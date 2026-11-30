@@ -13,11 +13,11 @@ import { createDispatch, type ClientType, type Connection, type DispatchedType, 
 
 export type GitTypes = Extract<ClientType, `git.${string}`>;
 export type WorktreeTypes = Extract<ClientType, `worktree.${string}`>;
-export type FilesTypes = Exclude<Extract<ClientType, `fs.${string}`>, "fs.upload"> | Extract<ClientType, `history.${string}` | "media.read">;
+export type FilesTypes = Exclude<Extract<ClientType, `fs.${string}`>, "fs.upload" | "fs.attachmentUpload"> | Extract<ClientType, `history.${string}` | "media.read">;
 export type TerminalTypes = Extract<ClientType, `terminal.${string}`>;
 export type ConfigTypes = Extract<ClientType, `mcp.${string}` | `plugins.${string}` | `marketplace.${string}` | `skills.${string}`>;
 export type EngineTypes = Extract<ClientType, `opencode.${string}`>;
-export type SettingsTypes = "settings.get" | "settings.set" | "settings.project" | "launcher.shortcut" | Extract<ClientType, `jira.${string}` | `claude.account.${string}` | `perf.${string}` | `push.${string}` | `addons.${string}` | `update.${string}`>;
+export type SettingsTypes = "settings.get" | "settings.set" | "settings.project" | "launcher.shortcut" | Extract<ClientType, `cli.${string}` | `jira.${string}` | `claude.account.${string}` | `perf.${string}` | `push.${string}` | `addons.${string}` | `update.${string}`>;
 
 /** The sessions, the remainder of the dispatched types: every new type has exactly one home. */
 export type SessionsTypes = Exclude<DispatchedType, EngineTypes | SettingsTypes | GitTypes | WorktreeTypes | FilesTypes | TerminalTypes | ConfigTypes>;

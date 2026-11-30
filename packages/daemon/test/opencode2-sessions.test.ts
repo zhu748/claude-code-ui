@@ -167,6 +167,16 @@ describe("OpenCode 2 sessions", { timeout: TEST_MS }, () => {
     expect(d.log().filter((l) => l.type === "start")).toEqual([]);
   });
 
+  it("applies the saved CLI approval mode to a new session and its OpenCode rules", async () => {
+    const d = await boot({ allowBypass: true });
+    await d.ok({ type: "cli.configure", engine: "opencode", change: { action: "runtime", runtime: { approval: "bypassPermissions" } } });
+    expect(await d.ok({ type: "session.defaultMode", engine: "opencode", cwd: d.project })).toEqual({ mode: "bypassPermissions" });
+    const created = (await d.ok({ type: "session.create", engine: "opencode", cwd: d.project })).session;
+    expect(created.permissionMode).toBe("bypassPermissions");
+    const [post] = d.requests("POST", "/api/session");
+    expect(post!.body.permissions).toEqual(expect.arrayContaining([...modeRules("bypassPermissions"), ...MCP]));
+  });
+
   it("a prompt streams the recorded turn: Bash card, permission card, Allow replies once, result, text and one turn result with this turn's tokens", async () => {
     const d = await boot({ script: ["shell"] });
     const s = await d.open();

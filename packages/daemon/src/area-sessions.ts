@@ -3,7 +3,7 @@
 // Per-connection state: the session subscriptions and feeds and the running transcript search; `close` releases them.
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { DEFAULT_ENGINE, ENGINES, EFFORTS, imageBlock, KNOWN_HASH_MAX, LOCAL_SIDE, KNOWN_ID_MAX, KNOWN_MAX, MAX_SEARCH_CHARS, MIN_SEARCH_CHARS, isSupported, MAX_UPLOAD_BYTES, PERMISSION_MODES, BACK_MARKS_MAX, type AsideOpenResult, type PromptResult, type QuickCompactResult, type RewindMode, type SessionIdsResult } from "@claude-ui/protocol";
+import { DEFAULT_ENGINE, DRAFT_TOKEN, ENGINES, EFFORTS, imageBlock, KNOWN_HASH_MAX, LOCAL_SIDE, KNOWN_ID_MAX, KNOWN_MAX, MAX_SEARCH_CHARS, MIN_SEARCH_CHARS, isSupported, MAX_UPLOAD_BYTES, MAX_PROMPT_IMAGE_BYTES, omitMedia, parsePromptImageUpload, PERMISSION_MODES, BACK_MARKS_MAX, type AttachmentEntry, type AttachmentOwner, type AsideOpenResult, type PromptResult, type QuickCompactResult, type RewindMode, type SessionIdsResult } from "@claude-ui/protocol";
 import type { SessionsTypes } from "./areas.ts";
 import type { DaemonContext } from "./daemon-context.ts";
 import type { Area, Connection, Handlers, Msg, Respond } from "./dispatch.ts";
@@ -21,7 +21,7 @@ import { redact } from "./plugins.ts";
 import { trim } from "./projects.ts";
 import { clearSearchCache } from "./search.ts";
 import type { Session } from "./session.ts";
-import { SESSION_DIR } from "./uploads.ts";
+import { SESSION_DIR, uploadStorageId } from "./uploads.ts";
 import { remember, sendOnce } from "./first-send.ts";
 import { MEDIA_CHUNK, MEDIA_TTL_MS } from "./media.ts";
 
@@ -54,7 +54,10 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
   const { sessions, findSession, restoreRefusal, locate, titleOf, list, listVersions, sessionIds, catalogues, rememberEngine, rememberLastUsed, addProject, projects, allowed, inside, refused, isRemoving, deleting, uploads, firstSend, localFiles, localFilesCache, mirror, holds, unhold, queue, sendPrompt, runBash, autoContinue, briefDropped, briefFailed, startBrief, dropQueuedBrief, asideOf, settings, saveSettings, orchestration, deleteSessionById, appSettings, broadcast, broadcastSettings, clock, perfMon, logEpoch, media, checkArtifact, readArtifactPiece, scratchpadRoot, within, transcripts, transcriptCwd, sessionCwd, projectsDir, port, opts } = ctx;
   const unsubscribes = new Map<string, () => void>();
   /** This connection's session feeds: events go to the socket while its buffer allows, else from the log later (feed.ts). */
-  const feeds = createFeeds(conn.ws, (e) => conn.send(e));
+  const feeds = createFeeds(conn.ws, (e) => {
+    const part = e.part.type === "user_text" ? omitMedia(e.part) : e.part;
+    conn.send(part === e.part ? e : { ...e, part });
+  });
   let subscribeOrder = 0;
   let searching: AbortController | undefined;
   const find = async (r: Respond, id: string, background = false) => {
@@ -107,7 +110,7 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
   const defaultMode = async (msg: Msg<"session.defaultMode">, r: Respond) => {
     const cwd = typeof msg.cwd === "string" && allowed(msg.cwd);
     if (!cwd) return r.fail("cwd_not_allowed", `outside the allowlisted roots: ${msg.cwd}`);
-    return r.reply({ mode: (await catalogues.byName(DEFAULT_ENGINE)?.startMode(cwd)) ?? "default" });
+    return r.reply({ mode: (await catalogues.byName(msg.engine ?? DEFAULT_ENGINE)?.startMode(cwd)) ?? "default" });
   };
   const commands = async (msg: Msg<"session.commands">, r: Respond) => {
     const cwd = typeof msg.cwd === "string" && allowed(msg.cwd);
@@ -208,7 +211,12 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     if (!s) return;
     if (typeof msg.partId !== "string" || msg.partId.length > 200 || !Number.isInteger(msg.index) || msg.index < 0) return r.fail("bad_request", "partId must be a part id and index a non-negative integer");
     const dataUrl = s.media(msg.partId, msg.index);
-    return dataUrl ? r.reply({ dataUrl }) : r.fail("unknown_media", `no media ${msg.index} in part ${msg.partId}`);
+    if (!dataUrl) return r.fail("unknown_media", `no media ${msg.index} in part ${msg.partId}`);
+    if (msg.offset === undefined && msg.length === undefined) return r.reply({ dataUrl });
+    const { offset, length } = msg;
+    if (offset === undefined || length === undefined || !Number.isSafeInteger(offset) || offset < 0 || offset > dataUrl.length ||
+      !Number.isSafeInteger(length) || length < 1 || length > 1024 * 1024) return r.fail("bad_request", "Invalid media range.");
+    return r.reply({ dataUrl: dataUrl.slice(offset, offset + length), total: dataUrl.length });
   };
   const artifactPreview = async (msg: Msg<"artifact.preview">, r: Respond) => {
     const s = await find(r, msg.sessionId);
@@ -252,13 +260,41 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     unsubscribes.delete(msg.sessionId);
     return r.reply({});
   };
+  function promptImages(msg: { images?: string[] }, s: Session, r: Respond): string[] | undefined {
+    const images = msg.images ?? [];
+    if (!Array.isArray(images)) return r.fail("bad_images", "Expected an array of images."), undefined;
+    const out: string[] = [];
+    let remaining = MAX_PROMPT_IMAGE_BYTES;
+    for (const image of images) {
+      const inline = imageBlock(image);
+      if (inline) {
+        const data = inline.source.data;
+        const bytes = Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+        remaining -= bytes;
+        if (remaining < 0) return r.fail("bad_images", "The images exceed the combined size limit."), undefined;
+        out.push(image);
+        continue;
+      }
+      const ref = parsePromptImageUpload(image);
+      const data = ref && (() => {
+        try {
+          return uploads.readImage(uploadStorageId(s.uploadOwner), ref.id, Math.min(remaining, MAX_UPLOAD_BYTES));
+        } catch {
+          return undefined;
+        }
+      })();
+      if (!ref || !data) return r.fail("bad_images", "An uploaded image is missing, invalid or exceeds the combined size limit."), undefined;
+      remaining -= data.length;
+      out.push(`data:${ref.mime};base64,${data.toString("base64")}`);
+    }
+    return out;
+  }
   const prompt = async (msg: Msg<"session.prompt">, r: Respond) => {
     const s = await find(r, msg.sessionId);
     if (!s) return;
     autoContinue.cancel(s.id);
-    const images = msg.images ?? [];
-    if (!Array.isArray(images) || !images.every((i) => imageBlock(i)))
-      return r.fail("bad_images", "images must be base64 data URLs of type png, jpeg, gif or webp");
+    const images = promptImages(msg, s, r);
+    if (!images) return;
     if (typeof msg.text !== "string" || (!msg.text.trim() && !images.length)) return r.fail("bad_prompt", "empty prompt");
     const { err, reply } = await sendOnce(firstSend, s.id, msg.once, async () => {
       const out: PromptResult = {};
@@ -272,9 +308,8 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
   const enqueue = async (msg: Msg<"session.enqueue">, res: Respond) => {
     const s = await find(res, msg.sessionId);
     if (!s) return;
-    const images = msg.images ?? [];
-    if (!Array.isArray(images) || !images.every((i) => imageBlock(i)))
-      return res.fail("bad_images", "images must be base64 data URLs of type png, jpeg, gif or webp");
+    const images = promptImages(msg, s, res);
+    if (!images) return;
     if (typeof msg.text !== "string" || (!msg.text.trim() && !images.length)) return res.fail("bad_prompt", "empty prompt");
     if (!s.isLive()) return res.fail("session_not_live", `session ${s.id} is ${s.info().state}`);
     const r = queue.enqueue(s.id, { text: msg.text, images });
@@ -362,28 +397,120 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     }
     return r.reply({ session: s.info() });
   };
+  const attachmentOwner = async (msg: { sessionId?: string; draft?: string; cwd?: string }, r: Respond, legacy = false) => {
+    if (msg.sessionId !== undefined) {
+      if (typeof msg.sessionId !== "string" || (legacy && !SESSION_DIR.test(msg.sessionId)) || deleting.has(msg.sessionId) || (!sessions.has(msg.sessionId) && !(await locate(msg.sessionId)))) {
+        return r.fail("unknown_session", "no such session"), undefined;
+      }
+      return uploadStorageId(sessions.get(msg.sessionId)?.uploadOwner ?? msg.sessionId);
+    }
+    if (msg.draft !== undefined) {
+      if (!legacy && !allowed(msg.cwd)) return r.fail("cwd_not_allowed", "The attachment's workspace is outside the configured roots."), undefined;
+      const owner = uploads.ownerOfDraft(msg.draft);
+      if (!owner) r.fail(typeof msg.draft === "string" && uploads.draftClaimed(msg.draft) ? "draft_claimed" : "bad_upload", "This draft token is invalid or has already been used.");
+      return owner;
+    }
+    return r.fail("bad_upload", "sessionId or draft required; reload the page"), undefined;
+  };
   const upload = async (msg: Msg<"fs.upload">, r: Respond) => {
     if (typeof msg.data !== "string" || typeof msg.name !== "string") return r.fail("bad_upload", "name and data (base64) required");
-    let owner: string | undefined;
-    if (msg.sessionId !== undefined) {
-      if (typeof msg.sessionId !== "string" || !SESSION_DIR.test(msg.sessionId) || deleting.has(msg.sessionId) || !(await locate(msg.sessionId)))
-        return r.fail("unknown_session", "no such session");
-      // After /clear the heir's CLI still reads its parent's folder: the file goes where the CLI can read it.
-      owner = sessions.get(msg.sessionId)?.uploadOwner ?? msg.sessionId;
-    } else if (msg.draft !== undefined) {
-      owner = uploads.ownerOfDraft(msg.draft);
-      if (!owner) return typeof msg.draft === "string" && uploads.draftClaimed(msg.draft) ? r.fail("draft_claimed", "draft already used; use a new draft or the sessionId") : r.fail("bad_upload", "draft must be 64 hex characters");
-    } else return r.fail("bad_upload", "sessionId or draft required; reload the page");
+    if (msg.data.length > Math.ceil(MAX_UPLOAD_BYTES / 3) * 4) return r.fail("too_large", `larger than ${MAX_UPLOAD_BYTES} bytes: ${msg.name}`);
     const buf = Buffer.from(msg.data, "base64");
     if (buf.length > MAX_UPLOAD_BYTES) return r.fail("too_large", `larger than ${MAX_UPLOAD_BYTES} bytes: ${msg.name}`);
     try {
+      const owner = await attachmentOwner(msg, r, true);
+      if (!owner) return;
       const path = uploads.store(owner, msg.name, buf);
       clearSearchCache();
       return r.reply({ path });
     } catch (err) {
-      return r.fail("fs_error", String(err));
+      return r.fail("fs_error", (err as Error).message);
     }
   };
+  const attachmentUpload = async (msg: Msg<"fs.attachmentUpload">, r: Respond) => {
+    try {
+      const owner = await attachmentOwner(msg, r);
+      if (!owner) return;
+      const result = await uploads.transfer(owner, msg.id, msg);
+      if ("code" in result) return r.fail(result.code, result.message);
+      return r.reply(result);
+    } catch (err) {
+      return r.fail("fs_error", (err as Error).message);
+    }
+  };
+  async function attachmentDirectories(msg: AttachmentOwner, r: Respond) {
+    if (msg.sessionId !== undefined) {
+      const active = await attachmentOwner(msg, r);
+      if (!active) return;
+      const owner = uploadStorageId(msg.sessionId);
+      return { owner, shared: active === owner ? undefined : active };
+    }
+    if (!allowed(msg.cwd)) return r.fail("cwd_not_allowed", "The attachment's workspace is outside the configured roots."), undefined;
+    if (typeof msg.draft !== "string" || !DRAFT_TOKEN.test(msg.draft)) return r.fail("bad_upload", "Invalid draft token."), undefined;
+    if (uploads.draftClaimed(msg.draft)) return r.fail("draft_claimed", "This draft was claimed by a chat session. Open the attachments there."), undefined;
+    return { owner: uploads.knownDraft(msg.draft), shared: undefined };
+  }
+
+  const attachmentsList = async (msg: Msg<"attachments.list">, r: Respond) => {
+    const dirs = await attachmentDirectories(msg, r);
+    if (!dirs) return;
+    try {
+      const entries: AttachmentEntry[] = [];
+      if (dirs.owner) entries.push(...uploads.listAttachments(dirs.owner));
+      if (dirs.shared) entries.push(...uploads.listAttachments(dirs.shared).map((entry) => ({ ...entry, shared: true })));
+      entries.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
+      return r.reply({ entries });
+    } catch (err) {
+      return r.fail("fs_error", (err as Error).message);
+    }
+  };
+
+  const attachmentsDelete = async (msg: Msg<"attachments.delete">, r: Respond) => {
+    const dirs = await attachmentDirectories(msg, r);
+    if (!dirs) return;
+    const owner = msg.shared === true ? dirs.shared : dirs.owner;
+    try {
+      if (!owner || !uploads.deleteAttachment(owner, msg)) return r.fail("not_found", "The attachment is gone or has changed.");
+      return r.reply({});
+    } catch (err) {
+      return r.fail("fs_error", (err as Error).message);
+    }
+  };
+
+  const attachmentsDownload = async (msg: Msg<"attachments.download">, r: Respond) => {
+    const dirs = await attachmentDirectories(msg, r);
+    if (!dirs) return;
+    const owner = msg.shared === true ? dirs.shared : dirs.owner;
+    try {
+      const file = owner && uploads.readAttachment(owner, msg, 0, 0);
+      if (!owner || !file) return r.fail("not_found", "The attachment is gone or has changed.");
+      const nonce = conn.nonceFor(`attachment\0${owner}\0${msg.id}\0${msg.version}`);
+      media.set(nonce, {
+        src: { kind: "bytes", download: true, mime: "application/octet-stream", name: file.name, read: async (offset, length) => uploads.readAttachment(owner, msg, offset, length) },
+        ws: conn.ws,
+        used: Date.now(),
+      });
+      return r.reply({ url: `/media/${nonce}/${encodeURIComponent(file.name)}`, name: file.name });
+    } catch (err) {
+      return r.fail("fs_error", (err as Error).message);
+    }
+  };
+
+  const attachmentsRead = async (msg: Msg<"attachments.read">, r: Respond) => {
+    if (!conn.fromHub) return r.fail("bad_request", "Attachment pieces are only read by the Hub.");
+    const { offset, length } = msg;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 || length > MEDIA_CHUNK) return r.fail("bad_request", "Invalid attachment range.");
+    const dirs = await attachmentDirectories(msg, r);
+    if (!dirs) return;
+    const owner = msg.shared === true ? dirs.shared : dirs.owner;
+    try {
+      const piece = owner && uploads.readAttachment(owner, msg, offset, length);
+      return piece ? r.reply(piece) : r.fail("not_found", "The attachment is gone or has changed.");
+    } catch (err) {
+      return r.fail("fs_error", (err as Error).message);
+    }
+  };
+
   const cancelContinue = async (msg: Msg<"session.cancelContinue">, r: Respond) => {
     // No find(): a cancel must not restore a session.
     autoContinue.cancel(msg.sessionId);
@@ -747,6 +874,11 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     "session.setPermissionMode": setModeOrEffort,
     "session.setEffort": setModeOrEffort,
     "fs.upload": upload,
+    "fs.attachmentUpload": attachmentUpload,
+    "attachments.list": attachmentsList,
+    "attachments.delete": attachmentsDelete,
+    "attachments.download": attachmentsDownload,
+    "attachments.read": attachmentsRead,
     "session.cancelContinue": cancelContinue,
     "session.interrupt": interrupt,
     "session.stopSubagent": stopSubagent,

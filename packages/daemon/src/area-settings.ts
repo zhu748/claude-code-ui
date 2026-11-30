@@ -12,6 +12,7 @@ import { usesOauthToken } from "./plan-usage.ts";
 import type { ProjectRef, Settings, SettingsPatch } from "@claude-ui/protocol";
 import { jiraOriginsInUse, jiraSettings, ownJiraUrl } from "./project-overrides.ts";
 import { overrideAccounts, withoutOverrideAccount } from "./settings.ts";
+import { activeProfile, publicCliConfig } from "./cli-profiles.ts";
 
 const REF_MAX = 4096;
 /** The `project` of a jira.* request: absent, or a Side id and a folder as short strings. */
@@ -25,10 +26,12 @@ const projectRefProblem = (p: unknown): string | undefined => {
 export type SettingsAreaContext = Pick<
   DaemonContext,
   | "appSettings"
+  | "allowCliBypass"
   | "secrets"
   | "jira"
   | "settingsReply"
   | "broadcastSettings"
+  | "broadcast"
   | "testAccount"
   | "applyAccountToken"
   | "claudeLoginChanged"
@@ -47,6 +50,34 @@ export type SettingsAreaContext = Pick<
 
 export function createSettingsArea(ctx: SettingsAreaContext, conn: Pick<Connection, "ws" | "sameHost" | "fromHub">): Area<SettingsTypes> {
   const { appSettings, secrets, jira, opts } = ctx;
+  const cliConfig = () => publicCliConfig(secrets.cliConfig(), ctx.allowCliBypass);
+  const configureCli = async (msg: Msg<"cli.configure">, { reply, fail }: Respond) => {
+    const { engine } = msg;
+    const processConfig = (configuration: ReturnType<typeof secrets.cliConfig>) => {
+      const { approval: _approval, ...runtime } = configuration[engine].runtime;
+      return JSON.stringify([activeProfile(configuration, engine), runtime]);
+    };
+    let before: string;
+    let approval: unknown;
+    try {
+      const configuration = secrets.cliConfig();
+      if (engine !== "claude" && engine !== "opencode") return fail("bad_settings", "Unknown CLI.");
+      before = processConfig(configuration);
+      approval = configuration[engine].runtime.approval;
+      secrets.changeCli(engine, msg.change, ctx.allowCliBypass);
+    } catch (err) {
+      return fail("bad_settings", (err as Error).message);
+    }
+    let appliesWhenIdle = false;
+    const after = secrets.cliConfig();
+    if (before !== processConfig(after)) {
+      if (engine === "claude") ctx.claudeLoginChanged();
+      else appliesWhenIdle = (await ctx.catalogues.byName(engine)?.runtimeChanged?.()) === false;
+    }
+    if (!conn.fromHub) ctx.broadcastSettings();
+    else if (approval !== after[engine].runtime.approval) ctx.broadcast({ type: "config.changed", kind: "models", cwd: "" });
+    return reply({ ...cliConfig(), ...(appliesWhenIdle && { appliesWhenIdle: true }) });
+  };
 
   const jiraToken = async (msg: Msg<"jira.token">, { reply, fail }: Respond) => {
     if (msg.token !== null && typeof msg.token !== "string") return fail("bad_settings", "token must be a string or null");
@@ -218,6 +249,8 @@ export function createSettingsArea(ctx: SettingsAreaContext, conn: Pick<Connecti
     },
     "perf.clear": (_msg, { reply }) => (ctx.perfMon.clear(), reply({})),
     "settings.get": (_msg, { reply }) => reply(ctx.settingsReply()),
+    "cli.get": (_msg, { reply }) => reply(cliConfig()),
+    "cli.configure": configureCli,
     "jira.token": jiraToken,
     "claude.account.add": accountAdd,
     "claude.account.remove": accountRemove,

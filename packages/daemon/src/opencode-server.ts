@@ -142,6 +142,7 @@ export type OpenCodeServerOpts = {
   lookup?: LookupOpts;
   /** Test seam: added to the daemon's environment for the child. */
   env?: () => NodeJS.ProcessEnv;
+  runtime?: (major: 1 | 2, env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
   now?: () => number;
   startTimeoutMs?: number;
   /** Test seam: the reconnect delay of the event stream (default 1 s growing to 10 s) and how long a prompt waits for the stream (default 5 s). */
@@ -254,12 +255,14 @@ export function createOpenCodeServer(o: OpenCodeServerOpts) {
     let counted = false;
     const count = () => !counted && ((counted = true), fastExits.push(startedAt));
     const run = invocation(cmd[0]!, [...cmd.slice(1), "serve", "--hostname", "127.0.0.1", "--port", "0"]);
-    const config = major === 2 ? defaultConfig(env()) : {};
+    const base = env();
+    const runtime = o.runtime?.(major, base) ?? {};
+    const config = major === 2 ? defaultConfig(base) : {};
     // The document belongs to this start: removed when the child ends (stop, crash) or never spawned.
     const dropConfig = () => config.OPENCODE_CONFIG && rmSync(dirname(config.OPENCODE_CONFIG), { recursive: true, force: true });
     const proc = spawn(process.execPath, ["-e", SERVE_WATCHER, run.file, ...run.args], {
       // OpenCode 1: the `task` tool may run a subagent in the background (GH-1014); a value in the user's environment wins.
-      env: { ...config, ...(major === 1 && { OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: "true" }), ...env(), OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: password },
+      env: { ...config, ...(major === 1 && { OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS: "true" }), ...base, ...runtime, OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: password },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -465,6 +468,7 @@ export function createOpenCodeServer(o: OpenCodeServerOpts) {
     /** The path setting changed: stop, and forget crashes (the new binary gets a fresh start). */
     reset: () => ((gen += 1), (fastExits = []), (lastError = undefined), (lastMajor = undefined), (dataDir = undefined), stop()),
     running: () => !!up && !!child,
+    starting: () => starting.size > 0,
     /** `cb` runs after each start that came up (the server is usable then). Returns the way to stop listening. */
     onUp: (cb: () => void) => (upListeners.add(cb), () => void upListeners.delete(cb)),
     /** Major version of the running server, else of the last successful `check()`; undefined until one of them happened. */

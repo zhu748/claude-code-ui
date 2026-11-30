@@ -282,7 +282,10 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/__zombie") (Server.prototype.close.call(server), (zombie = true));
     if (url.pathname === "/__drop") (clients.forEach((c) => c.end()), clients.clear());
     // The process stays, the server is gone (a dead server whose exit the daemon has not seen): no new connection, every open one dropped.
-    if (url.pathname === "/__dying") return void res.end(JSON.stringify({ ok: true }), () => (dying = true));
+    if (url.pathname === "/__dying") {
+      dying = true;
+      return void res.end(JSON.stringify({ ok: true }));
+    }
     if (url.pathname === "/__deaf") return void (res.end(), setTimeout(() => (server.close(), sockets.forEach((c) => c.destroy()), setInterval(() => {}, 1e9)), 50));
     return json(200, { ok: true });
   }
@@ -539,7 +542,12 @@ const server = createServer(async (req, res) => {
   return json(404, { name: "NotFoundError", data: { message: `no route ${req.method} ${url.pathname}` } });
 });
 const sockets = new Set();
-server.on("connection", (c) => (dying ? c.resetAndDestroy() : (sockets.add(c), c.on("close", () => sockets.delete(c)))));
+server.on("connection", (c) => {
+  // A reset during the handshake looks like a failed connect. Wait for the first bytes so the client has connected.
+  if (dying) return void c.prependOnceListener("data", () => c.resetAndDestroy());
+  sockets.add(c);
+  c.on("close", () => sockets.delete(c));
+});
 server.listen(port, hostname, () => {
   log({ type: "start", pid: process.pid, argv: args, passwordSet: true, backgroundSubagents: process.env.OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS, hostname, port: server.address().port });
   console.log(`opencode server listening on http://${hostname}:${server.address().port}`);

@@ -9,7 +9,7 @@ import { syntaxHighlighting } from "@codemirror/language";
 import { LOCAL_SIDE, type FsMediaResult, type GitBlameResult, type GitRepo } from "@claude-ui/protocol";
 import { canOpenSide, externalEntries, useOpenExternal } from "./open-external-menu.ts";
 import { ContextMenu } from "@base-ui/react/context-menu";
-import { ChevronDownIcon, ChevronRightIcon, ChevronsDownUpIcon, ExternalLinkIcon, FolderInputIcon, LocateFixedIcon, Maximize2Icon, MessageSquarePlusIcon, RotateCwIcon, SquareArrowOutUpRightIcon, TextQuoteIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, ChevronsDownUpIcon, ExternalLinkIcon, FolderInputIcon, LocateFixedIcon, Maximize2Icon, MessageSquarePlusIcon, RotateCwIcon, SquareArrowOutUpRightIcon, TextQuoteIcon, UploadIcon } from "lucide-react";
 import { SelectionMenu, useMenuGate } from "./selection-menu.tsx";
 import { count, tipMiddleClick } from "./recommendations.ts";
 import { Button } from "@/components/ui/button";
@@ -43,6 +43,8 @@ import { setEditorOf } from "./find-in-files.ts";
 import { docText, lineBreaks, replaceDoc, selectionMention, selectionQuote } from "./editor-doc.ts";
 import { createEditorStore, useEditorStore, useEditorSync, type EditorStore } from "./editor-store.ts";
 import { EditorSync } from "./editor-sync.ts";
+import { useWorkspaceUploads } from "./workspace-uploads.tsx";
+import { WorkspaceUploadProgress } from "./workspace-upload-progress.tsx";
 
 type Client = ReturnType<typeof connect>;
 
@@ -160,6 +162,13 @@ export function FilesPanel({
   const [treeKey, setTreeKey] = useState(0);
   const [filtering, setFiltering] = useState(false);
   const tree = useRef<FileTreeHandle>(undefined);
+  const queue = useWorkspaceUploads();
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const uploadTarget = useRef<{ dir: string; side: string; queue: typeof queue }>(undefined);
+  const chooseUpload = (dir: string) => {
+    uploadTarget.current = { dir, side: side ?? LOCAL_SIDE, queue };
+    uploadInput.current?.click();
+  };
   const editor = store.view;
   const dialog = surface === "dialog";
   const update = store.update;
@@ -283,7 +292,7 @@ export function FilesPanel({
           aria-label={tr("files.panel.tree")}
         >
           <FileTree
-            key={cwd}
+            key={`${side ?? LOCAL_SIDE}:${cwd}`}
             client={client}
             cwd={cwd}
             side={side}
@@ -305,6 +314,8 @@ export function FilesPanel({
             onMention={(es) => onSend(entryMention(es, cwd))}
             onReload={() => setTreeKey((k) => k + 1)}
             onChanged={store.nudge}
+            onChooseUpload={queue ? chooseUpload : undefined}
+            onUploadFiles={queue ? (files, dir) => queue.add(files, dir, side ?? LOCAL_SIDE) : undefined}
             onMoved={store.moved}
             onDeleted={store.deleted}
             dirtyUnder={(path) => Object.values(store.get().tabs).filter((t) => isDirty(t) && inDir(t.path, path)).length}
@@ -320,7 +331,7 @@ export function FilesPanel({
 
   return (
     <div ref={rootRef} className="@container flex min-h-0 flex-1 flex-col" data-testid="files-panel" data-part="files-panel" data-layout={wide ? "beside" : "drawer"}>
-      <div className="flex items-center gap-1 border-b px-2 py-1 text-xs">
+      <div className="flex flex-wrap items-center gap-1 border-b px-2 py-1 text-xs">
         <Button
           ref={filesButton}
           size="xs"
@@ -333,6 +344,19 @@ export function FilesPanel({
         >
           {treeShown ? <ChevronDownIcon /> : <ChevronRightIcon />} {tr("files.title")}
         </Button>
+        {queue && (
+          <>
+            <Button size="xs" variant="ghost" className="shrink-0 max-md:min-h-11 max-md:min-w-11 pointer-coarse:min-h-11 pointer-coarse:min-w-11" onClick={() => chooseUpload(cwd)} title={tr("files.upload.button")} aria-label={tr("files.upload.button")} data-testid="workspace-upload-picker">
+              <UploadIcon /><span className="hidden max-md:inline @min-[380px]:inline">{tr("files.upload.button")}</span>
+            </Button>
+            <input hidden type="file" multiple ref={uploadInput} data-testid="workspace-upload-input" onChange={(e) => {
+              const target = uploadTarget.current;
+              const chosen = Array.from(e.currentTarget.files ?? []);
+              e.currentTarget.value = "";
+              if (target?.queue === queue && chosen.length) queue.add(chosen, target.dir, target.side);
+            }} />
+          </>
+        )}
         {treeShown && (
           <>
             <Button
@@ -373,6 +397,7 @@ export function FilesPanel({
         </Button>
         {headerEnd}
       </div>
+      {queue && visible && <WorkspaceUploadProgress queue={queue} cwd={cwd} side={side ?? LOCAL_SIDE} connected={status === "connected"} onReveal={(path) => revealFolder(path, false)} />}
       {error && <p className="px-2 py-1 text-destructive text-xs">{error}</p>}
       <div className={cn("relative flex min-h-0 flex-1", empty && treeShown ? "flex-col" : "flex-row")}>
       {wide && treeShown && (

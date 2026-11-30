@@ -113,6 +113,7 @@ export type ClaudeDeps = {
   commandsOf(cwd: string): Promise<SlashCommand[]>;
   /** The draft token of a new-session tab's uploads: the session gets their id (one claim per token). */
   claimUpload(draft: string): string | undefined;
+  approval?(): "dontAsk" | "bypassPermissions" | undefined;
   /** Sessions whose delete is in progress. */
   deleting: Set<string>;
   /** Unloads a session whose transcript was deleted outside the daemon; false when it started again or is being deleted. */
@@ -155,7 +156,9 @@ export function createClaudeCatalogue(ctx: CatalogueContext, d: ClaudeDeps): Eng
    */
   const defaultModeFor = async (cwd: string, model = "default") => {
     const settings = ctx.appSettings.get();
-    const mode = projectOverrides(settings, cwd).mode ?? readDefaultMode(d.claudeDir, cwd, await d.localFiles(cwd)) ?? settings.sessions.defaultMode;
+    const cli = d.approval?.();
+    const mode = projectOverrides(settings, cwd).mode ?? (cli === "bypassPermissions" && !ctx.allowBypass ? undefined : cli)
+      ?? readDefaultMode(d.claudeDir, cwd, await d.localFiles(cwd)) ?? settings.sessions.defaultMode;
     return permissionModesFor({ allowBypass: ctx.allowBypass, supportsAuto: d.supportsAuto(model, cwd) }).find((m) => m === mode);
   };
 

@@ -44,6 +44,7 @@ import { ClaudeAccountSection } from "./claude-account-settings.tsx";
 import { JiraSection } from "./jira-settings.tsx";
 import { overridesOf } from "./project-settings.ts";
 import { OpenCodeSection } from "./opencode-settings.tsx";
+import { CliProfilesSettings } from "./cli-profiles-settings.tsx";
 import { OpenAppSection } from "./open-app-settings.tsx";
 import { onDaemonMachine } from "./open-external-menu.ts";
 import { getThemeOptions, setColorTheme, setThemeOption, useColorTheme, useDark, type OptionState } from "./theme.ts";
@@ -977,6 +978,7 @@ function overriddenRows(o: ProjectOverrides): Set<string> {
 export function SettingsDialog({ open, changed = 0, request, onClose, tabGrouping, onTabGrouping, onTerminalPosition, tabCompact = false, onTabCompact, tabAutoClose = "off", onTabAutoClose, onShortcuts, onAddons, onProvidersChanged, onLogin, onRestartGuide, onProjectSettings, push, sides, docker, update, onCheckUpdate, project }: { /** Opens the Project settings dialog of `project` (the Settings dialog closes). */ onProjectSettings?: () => void; /** Opens the Claude login terminal (none: no project is open). */ onLogin?: () => void; /** The project shown: its own commit message instruction gets a row in Settings › Git. */ project?: { cwd: string; name: string; /** Side id of the Project; absent = `local`. */ side?: string }; update?: UpdateInfo; onCheckUpdate?: () => Promise<UpdateCheckResult>; sides?: SideInfo[]; docker?: DockerState; tabAutoClose?: AutoClose; onTabAutoClose?: (v: AutoClose) => void; push?: PushUi; open: boolean; changed?: number; request: <T>(msg: Request) => Promise<T>; onClose: () => void; tabGrouping?: TabGrouping; onTerminalPosition?: (a: Area) => void; onTabGrouping?: (g: TabGrouping) => void; tabCompact?: boolean; onTabCompact?: (on: boolean) => void; onShortcuts?: () => void; onAddons?: () => void; /** An Engine's login or logout happened: its model lists are stale. */ onProvidersChanged?: (engine: Engine) => void; onRestartGuide?: () => void }) {
   const t = useT();
   const [settings, setSettings] = useState<Settings>();
+  const [cliProfiles, setCliProfiles] = useState(false);
   const [error, setError] = useState<string>();
   const [daemon, setDaemon] = useState<SettingsResult["daemon"]>();
   const [saving, setSaving] = useState(false);
@@ -998,7 +1000,7 @@ export function SettingsDialog({ open, changed = 0, request, onClose, tabGroupin
     if (!open) return void setDraft({});
     let live = true;
     ask.current<SettingsResult>({ type: "settings.get" }).then(
-      (r) => live && (setSettings(r.settings), setDaemon(r.daemon), setJiraToken(!!r.jiraToken), setJiraTokenReset(!!r.jiraTokenReset), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined)),
+      (r) => live && (setSettings(r.settings), setCliProfiles(!!r.cliProfiles), setDaemon(r.daemon), setJiraToken(!!r.jiraToken), setJiraTokenReset(!!r.jiraTokenReset), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined)),
       (e: Error) => live && setError(e.message),
     );
     return () => void (live = false);
@@ -1223,6 +1225,7 @@ export function SettingsDialog({ open, changed = 0, request, onClose, tabGroupin
       : []),
     ...(localHistory ? [{ id: "history", title: sectionTitle(localHistory.id), category: "Sessions" as const, body: daemonSection(localHistory) }] : []),
     ...(settings ? [{ id: "account", title: t("settings.group.account"), category: "Integrations" as const, body: <>{project && overrides.account !== undefined && side === LOCAL_SIDE && <OverriddenMarker id="settings-account-overridden" onOpen={openProject} />}<ClaudeAccountSection active={settings.claude?.account ?? ""} accounts={claudeAccounts} envToken={!!daemon?.claudeEnvToken} request={request} onResult={(r) => (setSettings(r.settings), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined))} onError={setError} onLogin={onLogin ?? (() => {})} /></> }] : []),
+    ...(cliProfiles ? [{ id: "cli-profiles", title: t("settings.cli.title"), category: "Integrations" as const, body: <CliProfilesSettings request={request} sides={sides} initialSide={project?.side} /> }] : []),
     ...(git ? [{ id: "git", title: sectionTitle(git.id), category: "Integrations" as const, body: daemonSection(git) }] : []),
     // GH-646: a daemon that lists editors (older ones and Sides have no `editor`). GH-1021: read-only for a browser not on the daemon machine.
     ...(settings?.editor && daemon?.editors

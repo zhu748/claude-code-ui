@@ -5,18 +5,19 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { AddSshHost } from "./add-ssh-host.tsx";
-import { BoxIcon, FolderIcon, SearchIcon, XIcon } from "lucide-react";
-import { LOCAL_SIDE, type FsEntry, type RecentProject, type DockerState, type SideCheck, type SideInfo, type SideSetup } from "@claude-ui/protocol";
+import { BoxIcon, FolderIcon, FolderPlusIcon, SearchIcon, XIcon } from "lucide-react";
+import { fileNameProblem, LOCAL_SIDE, type FsEntry, type RecentProject, type DockerState, type SideCheck, type SideInfo, type SideSetup } from "@claude-ui/protocol";
 import { SidePanel, type PanelState, type RunMode } from "./side-panel.tsx";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { trapTab } from "./focus-trap.ts";
 import { browse, matchFolders } from "./folders.ts";
-import { sepOf, withSep } from "./paths.ts";
+import { isWinPath, sepOf, withSep } from "./paths.ts";
 import { isImeKey } from "./ime.ts";
 import { timeAgo } from "./sessions.ts";
-import { t, useT } from "./i18n.ts";
+import { t, useT, type Key } from "./i18n.ts";
+import { opErrorText } from "./file-tree-menu.ts";
 import { projectName } from "./tabs.ts";
 import { baseName } from "./paths.ts";
 import { LabelIcon } from "./label-icon.tsx";
@@ -33,6 +34,7 @@ export function OpenProjectDialog({
   onOpenChange,
   list,
   onPick,
+  onCreateFolder,
   recent,
   finalFocus,
   sides: listed,
@@ -48,6 +50,7 @@ export function OpenProjectDialog({
   onOpenChange: (open: boolean) => void;
   list: (path?: string, side?: string) => Promise<FsEntry[]>;
   onPick: (cwd: string, side?: string) => Promise<unknown>;
+  onCreateFolder?: (dir: string, name: string, side?: string) => Promise<string>;
   sides?: SideInfo[];
   /** The Docker engine as the hub sees it: any value shows the Docker kind (even with no container), absent: no docker command or an older daemon. */
   docker?: DockerState;
@@ -69,6 +72,22 @@ export function OpenProjectDialog({
   const t = useT();
   const sides = listed?.filter((x) => !x.missing);
   const input = useRef<HTMLInputElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!open || !viewport) return;
+    const resize = () => {
+      popup.current?.style.setProperty("--project-viewport-height", `${viewport.height}px`);
+      popup.current?.style.setProperty("--project-viewport-top", `${viewport.offsetTop}px`);
+    };
+    resize();
+    viewport.addEventListener("resize", resize);
+    viewport.addEventListener("scroll", resize);
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      viewport.removeEventListener("scroll", resize);
+    };
+  }, [open]);
   // Set when a pick starts: the parent closes the dialog before onPick resolves.
   const picked = useRef(false);
   useEffect(() => void (open && (picked.current = false)), [open]);
@@ -86,10 +105,11 @@ export function OpenProjectDialog({
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-overlay" />
         <Dialog.Popup
-          initialFocus={input}
+          ref={popup}
+          initialFocus={() => window.matchMedia?.("(pointer: coarse)").matches ? true : input.current}
           finalFocus={() => (picked.current && finalFocus?.current) || true}
           onKeyDown={trapTab}
-          className="-translate-x-1/2 fixed top-[max(48px,calc((100dvh-480px)/2))] left-1/2 z-50 flex max-h-[min(100dvh-96px,480px)] w-[min(100vw-24px,640px)] flex-col rounded-2xl border bg-card text-foreground shadow-floating outline-none"
+          className="-translate-x-1/2 fixed top-[max(48px,calc((100dvh-480px)/2))] left-1/2 z-50 flex max-h-[min(100dvh-96px,480px)] w-[min(100vw-24px,640px)] flex-col rounded-2xl border bg-card text-foreground shadow-floating outline-none max-md:top-[calc(var(--project-viewport-top,0px)+0.5rem)] max-md:max-h-[calc(var(--project-viewport-height,100dvh)-1rem)] max-md:overflow-y-auto"
           data-testid="open-project-dialog"
           // App shortcuts and Esc (stop turn) skip while an aria-modal dialog shows; Base UI does not set it.
           aria-modal="true"
@@ -104,9 +124,9 @@ export function OpenProjectDialog({
             </Dialog.Close>
           </div>
           {sides && (sides.length > 1 || docker || ssh) ? (
-            <SidePicker input={input} list={list} onPick={pick} recent={recent} sides={sides} docker={docker} ssh={ssh} onAddSshHost={onAddSshHost} onStartSide={onStartSide} onCheckSide={onCheckSide} onUpdateRemote={onUpdateRemote} sideOf={sideOf} />
+            <SidePicker input={input} list={list} onPick={pick} onCreateFolder={onCreateFolder} recent={recent} sides={sides} docker={docker} ssh={ssh} onAddSshHost={onAddSshHost} onStartSide={onStartSide} onCheckSide={onCheckSide} onUpdateRemote={onUpdateRemote} sideOf={sideOf} />
           ) : (
-            <Browser input={input} list={list} onPick={pick} recent={recent} />
+            <Browser input={input} list={list} onPick={pick} onCreateFolder={onCreateFolder} recent={recent} />
           )}
         </Dialog.Popup>
       </Dialog.Portal>
@@ -124,6 +144,7 @@ function SidePicker({
   input,
   list,
   onPick,
+  onCreateFolder,
   recent = [],
   sides,
   docker,
@@ -137,6 +158,7 @@ function SidePicker({
   input: React.RefObject<HTMLInputElement | null>;
   list: (path?: string, side?: string) => Promise<FsEntry[]>;
   onPick: (cwd: string, side?: string) => Promise<unknown>;
+  onCreateFolder?: (dir: string, name: string, side?: string) => Promise<string>;
   recent?: RecentProject[];
   sides: SideInfo[];
   docker?: DockerState;
@@ -326,6 +348,7 @@ function SidePicker({
             input={input}
             list={(path) => list(path, side)}
             onPick={(cwd) => onPick(cwd, side)}
+            onCreateFolder={onCreateFolder && ((dir, name) => onCreateFolder(dir, name, side))}
             onPickRecent={(cwd) => onPick(cwd, sideOf(cwd))}
             recent={recent}
             initial={start.value}
@@ -485,6 +508,7 @@ function Browser({
   input,
   list,
   onPick,
+  onCreateFolder,
   onPickRecent = onPick,
   recent = [],
   initial,
@@ -494,6 +518,7 @@ function Browser({
   input: React.RefObject<HTMLInputElement | null>;
   list: (path?: string) => Promise<FsEntry[]>;
   onPick: (cwd: string) => Promise<unknown>;
+  onCreateFolder?: (dir: string, name: string) => Promise<string>;
   onPickRecent?: (cwd: string) => Promise<unknown>;
   recent?: RecentProject[];
   initial?: string;
@@ -509,6 +534,11 @@ function Browser({
   const [picked, setPicked] = useState<number>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [loadedDir, setLoadedDir] = useState<string>();
+  const [newName, setNewName] = useState<string>();
+  const [creating, setCreating] = useState(false);
+  const createButton = useRef<HTMLButtonElement>(null);
+  const openButton = useRef<HTMLButtonElement>(null);
   const rootPaths = roots?.map((r) => r.path) ?? [];
   // A path set by the browser (start, Tab, click) shows its end: the caret moves there and the input scrolls to it.
   const toEnd = useRef(false);
@@ -535,10 +565,11 @@ function Browser({
     );
   }, []);
   useEffect(() => {
+    setLoadedDir(undefined);
     if (!dir) return void setEntries(roots ?? []);
     let stale = false;
     list(dir).then(
-      (r) => !stale && setEntries(r),
+      (r) => !stale && (setEntries(r), setLoadedDir(dir)),
       // A typed path that does not exist lists nothing.
       () => !stale && setEntries([]),
     );
@@ -566,6 +597,7 @@ function Browser({
     input.current?.focus();
   };
   const pick = async (cwd: string, recent = false) => {
+    if (busy || newName !== undefined) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -574,6 +606,30 @@ function Browser({
       setError((e as Error).message);
     }
     setBusy(false);
+  };
+  const closeCreate = () => {
+    setNewName(undefined);
+    setError(undefined);
+    requestAnimationFrame(() => createButton.current?.focus());
+  };
+  const makeFolder = async () => {
+    if (!dir || loadedDir !== dir || !onCreateFolder || newName === undefined || creating) return;
+    const problem = fileNameProblem(newName, isWinPath(dir));
+    if (problem) return void setError(t(`common.fileName.${problem}` as Key, { name: newName.split(".")[0]! }));
+    setCreating(true);
+    setError(undefined);
+    try {
+      const path = await onCreateFolder(dir, newName);
+      setNewName(undefined);
+      toEnd.current = true;
+      edit(withSep(path));
+      requestAnimationFrame(() => openButton.current?.focus());
+    } catch (e) {
+      const err = e as Error & { code?: string };
+      setError(opErrorText(err.code ?? "", err.message, newName));
+    } finally {
+      setCreating(false);
+    }
   };
   const onKeyDown = (e: KeyboardEvent) => {
     if (isImeKey(e.nativeEvent)) return;
@@ -607,6 +663,7 @@ function Browser({
             autoComplete="off"
             spellCheck={false}
             value={value}
+            disabled={newName !== undefined}
             onChange={(e) => edit(e.target.value)}
             onKeyDown={onKeyDown}
             placeholder={t("sidebar.op.folderPlaceholder")}
@@ -615,7 +672,7 @@ function Browser({
           />
         </label>
       </div>
-      <div className="flex min-h-30 flex-1 flex-col overflow-y-auto px-1.5 pt-1.5 pb-2">
+      <div inert={newName !== undefined} className="flex min-h-30 flex-1 flex-col overflow-y-auto px-1.5 pt-1.5 pb-2 max-md:min-h-12">
         <ul id="folder-list" role="listbox" aria-label={t("sidebar.op.recentAndFolders")} className="flex flex-col gap-px" data-testid="folder-list">
           {rows.map((row, i) => {
             const common = {
@@ -674,17 +731,42 @@ function Browser({
         {roots && !rows.length && <p className="m-auto py-6 text-muted-foreground text-sm">{t("sidebar.op.noFolder", { prefix })}</p>}
       </div>
       {hint?.(value)}
-      <div className="flex items-center gap-2 border-t px-4 py-2">
+      <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t px-4 py-2 max-md:pb-[max(0.5rem,env(safe-area-inset-bottom))]">
         <p
-          className={cn("min-w-0 flex-1 text-sm", error ? "max-h-[min(6rem,20dvh)] select-text overflow-y-auto [overflow-wrap:anywhere]" : "truncate")}
+          className={cn("min-w-0 flex-1 text-sm max-md:basis-full", error ? "max-h-[min(6rem,20dvh)] select-text overflow-y-auto [overflow-wrap:anywhere]" : "truncate")}
           role={error ? "alert" : undefined}
         >
           {error ? <span className="text-destructive">{error}</span> : <span className="text-muted-foreground">{dir}</span>}
         </p>
-        <Button size="sm" disabled={!dir || busy} onClick={() => dir && pick(dir)} data-testid="open-folder" className="max-md:h-11">
-          {dir ? t("sidebar.op.openNamed", { name: baseName(dir) }) : t("sidebar.op.open")}
-        </Button>
-      </div>
+        {newName === undefined ? (
+          <div className="flex min-w-0 gap-2 max-md:w-full">
+            {onCreateFolder && <Button ref={createButton} size="sm" variant="outline" disabled={!dir || loadedDir !== dir || busy} onClick={() => (setError(undefined), setNewName(""))} data-testid="project-new-folder" className="shrink-0 max-md:h-11"><FolderPlusIcon />{t("sidebar.op.newFolder")}</Button>}
+            <Button ref={openButton} size="sm" disabled={!dir || busy} onClick={() => dir && pick(dir)} data-testid="open-folder" className="min-w-0 max-md:ml-auto max-md:h-11">
+              <span className="truncate">{dir ? t("sidebar.op.openNamed", { name: baseName(dir) }) : t("sidebar.op.open")}</span>
+            </Button>
+          </div>
+        ) : (
+          <div className="flex w-full flex-wrap gap-2">
+            <input
+              autoFocus
+              aria-label={t("sidebar.op.folderName")}
+              placeholder={t("sidebar.op.folderName")}
+              className="h-8 min-w-0 flex-1 rounded-md border bg-background px-3 text-sm max-md:h-11 max-md:basis-full max-md:text-base"
+              value={newName}
+              disabled={creating}
+              onChange={(e) => (setNewName(e.target.value), setError(undefined))}
+              onKeyDown={(e) => {
+                if (isImeKey(e.nativeEvent)) return;
+                if (e.key === "Enter") (e.preventDefault(), void makeFolder());
+                if (e.key === "Escape" && !creating) (e.preventDefault(), e.stopPropagation(), closeCreate());
+              }}
+              data-testid="project-folder-name"
+            />
+            <Button size="sm" variant="outline" disabled={creating} onClick={closeCreate} className="max-md:ml-auto max-md:h-11">{t("sidebar.op.cancelCreate")}</Button>
+            <Button size="sm" disabled={creating || !newName.trim()} onClick={() => void makeFolder()} data-testid="project-create-folder" className="max-md:h-11">{t("sidebar.op.createFolder")}</Button>
+          </div>
+        )}
+      </footer>
     </>
   );
 }

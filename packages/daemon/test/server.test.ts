@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { connect, createServer as createNetServer, type AddressInfo } from "node:net";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import type { PageResult, PushPayload, ServerMessage, Snapshot } from "@claude-ui/protocol";
+import type { AttachmentDownloadResult, AttachmentListResult, PageResult, PushPayload, ServerMessage, Snapshot } from "@claude-ui/protocol";
 import { ALL_CAPABILITIES, MAX_TERMINAL_INPUT_BYTES, MAX_UPLOAD_BYTES, PAGE_TURNS, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL } from "@claude-ui/protocol";
 import { ARTIFACT_ASSET_HEADERS, ARTIFACT_HEADERS } from "../src/artifact-preview.ts";
 import { VISUALIZE_CSP, VISUALIZE_SHELL } from "../src/visualize.ts";
@@ -880,6 +880,73 @@ describe("daemon", () => {
     expect(existsSync(join(uploadParent, "..", "x"))).toBe(false);
   });
 
+  it("lists, downloads and deletes only the requested version of a session attachment", async () => {
+    const c = await client();
+    const make = async () => ((await c.request({ type: "session.create", cwd: webRoot })) as { result: { session: { id: string } } }).result.session.id;
+    const sessionId = await make();
+    const other = await make();
+    const name = "会议记录 01.txt";
+    const bytes = Buffer.from("hello world");
+    const up = (await c.request({ type: "fs.upload", sessionId, name, data: bytes.toString("base64") })) as { result: { path: string } };
+    const list = async () => (await c.request({ type: "attachments.list", sessionId }) as { result: AttachmentListResult }).result.entries;
+    const [entry] = await list();
+    expect(entry).toMatchObject({ name, path: up.result.path, size: bytes.length, mtime: expect.any(Number) });
+    const key = { id: entry!.id, version: entry!.version };
+    expect(await c.request({ type: "attachments.list", sessionId: other })).toMatchObject({ result: { entries: [] } });
+    expect(await c.request({ type: "attachments.download", sessionId: other, ...key })).toMatchObject({ code: "not_found" });
+    expect(await c.request({ type: "attachments.delete", sessionId: other, ...key })).toMatchObject({ code: "not_found" });
+    expect(await c.request({ type: "attachments.read", sessionId, ...key, offset: 0, length: 1 })).toMatchObject({ code: "bad_request" });
+    const download = (await c.request({ type: "attachments.download", sessionId, ...key })) as { result: AttachmentDownloadResult };
+    const url = origin() + download.result.url;
+    expect(download.result.name).toBe(name);
+    const response = await fetch(url, { headers: { range: "bytes=6-" } });
+    expect(response.status).toBe(206);
+    expect(response.headers.get("content-disposition")).toBe(`attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+    expect(await response.text()).toBe("world");
+    writeFileSync(up.result.path, "updated");
+    expect((await fetch(url)).status).toBe(404);
+    expect(await c.request({ type: "attachments.delete", sessionId, ...key })).toMatchObject({ code: "not_found" });
+    const [updated] = await list();
+    expect(updated!.version).not.toBe(key.version);
+    expect(await c.request({ type: "attachments.delete", sessionId, id: updated!.id, version: updated!.version })).toMatchObject({ type: "reply" });
+    expect(existsSync(up.result.path)).toBe(false);
+    expect(await list()).toEqual([]);
+    c.ws.close();
+  });
+
+  it("resolves resumable image references for their session and serves the echo in bounded ranges", async () => {
+    const c = await client();
+    const make = async () => ((await c.request({ type: "session.create", cwd: webRoot })) as { result: { session: { id: string } } }).result.session.id;
+    const sessionId = await make();
+    const other = await make();
+    const bytes = Buffer.alloc(24 * 1024, 33);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const id = randomBytes(16).toString("hex");
+    const attach = { type: "fs.attachmentUpload", sessionId, id };
+    expect(await c.request({ ...attach, action: "begin", name: "image", size: bytes.length })).toMatchObject({ result: { offset: 0 } });
+    expect(await c.request({ ...attach, action: "chunk", offset: 0, data: bytes.toString("base64"), digest })).toMatchObject({ result: { offset: bytes.length, digest } });
+    expect(await c.request({ type: "attachments.list", sessionId })).toMatchObject({ result: { entries: [] } });
+    const committed = await c.request({ ...attach, action: "finish" });
+    expect(committed).toMatchObject({ result: { offset: bytes.length, path: expect.any(String) } });
+    expect(await c.request({ type: "attachments.list", sessionId })).toMatchObject({ result: { entries: [{ id, name: "image", size: bytes.length }] } });
+    const next = await client();
+    const receipt = await next.request({ ...attach, action: "finish" });
+    expect(receipt).toMatchObject({ result: (committed as Extract<ServerMessage, { type: "reply" }>).result });
+    const ref = `upload:${id};image/png`;
+    expect(await next.request({ type: "session.prompt", sessionId: other, text: "wrong owner", images: [ref] })).toMatchObject({ code: "bad_images" });
+    await next.request({ type: "session.subscribe", sessionId, sinceSeq: 0 });
+    expect(await next.request({ type: "session.prompt", sessionId, text: "view image", images: [ref] })).toMatchObject({ type: "reply" });
+    const event = await next.waitFor((m) => m.type === "event" && m.sessionId === sessionId && m.part.type === "user_text");
+    if (event.type !== "event" || event.part.type !== "user_text") throw new Error("missing image echo");
+    expect(event.part.images).toEqual([expect.stringMatching(/^omitted:image\/png;/)]);
+    const full = "data:image/png;base64," + bytes.toString("base64");
+    const media = { type: "session.media", sessionId, partId: event.part.id, index: 0 };
+    expect(await next.request({ ...media, offset: 7, length: 128 })).toMatchObject({ result: { dataUrl: full.slice(7, 135), total: full.length } });
+    expect(await next.request(media)).toMatchObject({ result: { dataUrl: full } });
+    next.ws.close();
+    c.ws.close();
+  });
+
   it("refuses an upload above the size limit", async () => {
     const c = await client();
     const created = (await c.request({ type: "session.create", cwd: webRoot })) as { result: { session: { id: string } } };
@@ -907,12 +974,18 @@ describe("daemon", () => {
     const c = await client();
     const T = randomBytes(32).toString("hex");
     const data = Buffer.from("hi").toString("base64");
+    expect(await c.request({ type: "attachments.list", cwd: webRoot, draft: T })).toMatchObject({ result: { entries: [] } });
     const [u1, u2] = (await Promise.all([1, 2].map((n) => c.request({ type: "fs.upload", name: `f${n}.txt`, data, draft: T })))) as { result: { path: string } }[];
     const X = relative(uploadParent, u1!.result.path).split(sep)[0]!;
     expect(X).toMatch(/^[0-9a-f-]{36}$/);
     expect(relative(uploadParent, u2!.result.path).split(sep)[0]).toBe(X);
+    expect(await c.request({ type: "attachments.list", cwd: webRoot, draft: T })).toMatchObject({
+      result: { entries: expect.arrayContaining([{ id: expect.any(String), version: expect.any(String), name: "f1.txt", path: u1!.result.path, size: 2, mtime: expect.any(Number) }]) },
+    });
     const created = (await c.request({ type: "session.create", cwd: webRoot, draft: T })) as { result: { session: { id: string } } };
     expect(created.result.session.id).toBe(X);
+    expect(await c.request({ type: "attachments.list", cwd: webRoot, draft: T })).toMatchObject({ code: "draft_claimed" });
+    expect(await c.request({ type: "attachments.list", sessionId: X })).toMatchObject({ result: { entries: expect.arrayContaining([expect.objectContaining({ path: u1!.result.path }), expect.objectContaining({ path: u2!.result.path })]) } });
     await c.request({ type: "session.prompt", sessionId: X, text: "read it" });
     expect(calls.find((o) => o.sessionId === X)!.additionalDirectories![0]).toBe(join(uploadParent, X));
     // The first message is taken: a duplicated tab's copy of the token makes its own session.
@@ -6067,6 +6140,26 @@ describe("keep-alive ping on a side's virtual connection (GH-263)", () => {
 describe("keep-alive counts progress (GH-760)", () => {
   const nap = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const pingDaemon = () => createDaemon({ webRoot, roots: [webRoot], query: fakeQuery as never, token, pingMs: 30, history: { ...history, getSessionInfo: async () => undefined } as never });
+
+  it("keeps reading a slow WebSocket upload while a fragmented request delivers bytes", async () => {
+    const d = createDaemon({ webRoot, roots: [webRoot], query: fakeQuery as never, token, pingMs: 150, uploadSweepMs: 0 });
+    await new Promise<void>((resolve) => d.listen(0, "127.0.0.1", resolve));
+    const c = await client((d.address() as AddressInfo).port, { autoPong: false });
+    try {
+      c.ws.send('{"type":"ping",', { fin: false });
+      for (let fragment = 0; fragment < 8; fragment++) {
+        await nap(45);
+        expect(c.ws.readyState).toBe(WebSocket.OPEN);
+        c.ws.send(" ", { fin: false });
+      }
+      c.ws.send('"reqId":"slow-frame"}');
+      await vi.waitFor(() => expect(c.inbox).toContainEqual(expect.objectContaining({ type: "reply", reqId: "slow-frame" })));
+    } finally {
+      c.ws.terminate();
+      d.close();
+    }
+  });
+
   /** A socket that never pongs; `buffered` is read at every tick. */
   const mute = (buffered: () => number = () => 0) => {
     const terminate = vi.fn(() => void ws.emit("close"));
@@ -6223,9 +6316,15 @@ describe("uploads after the session id changes under a running CLI", () => {
       expect(calls.length).toBe(queries); // the CLI was not restarted
       expect(granted.additionalDirectories).toEqual([join(P, old)]);
       expect(covered(up.result.path, granted)).toBe(true);
+      const listed = (await c.request({ type: "attachments.list", sessionId: heir })) as { result: AttachmentListResult };
+      expect(listed.result.entries).toMatchObject([{ name: "after-clear.txt", shared: true }]);
+      const [{ id, version }] = listed.result.entries as [AttachmentListResult["entries"][number]];
+      expect(await c.request({ type: "attachments.delete", sessionId: heir, id, version })).toMatchObject({ code: "not_found" });
       // Deleting the parent session keeps the folder while the heir's CLI is still granted it.
       expect(await c.request({ type: "session.delete", sessionId: old })).toMatchObject({ type: "reply" });
       expect(existsSync(up.result.path)).toBe(true);
+      expect(await c.request({ type: "attachments.delete", sessionId: heir, id, version, shared: true })).toMatchObject({ type: "reply" });
+      expect(existsSync(up.result.path)).toBe(false);
     } finally {
       d.close();
     }

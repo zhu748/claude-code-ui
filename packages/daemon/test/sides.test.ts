@@ -972,17 +972,31 @@ describe.skipIf(process.platform === "win32")("docker sides", () => {
 
   it("a draft upload and its session.create route by cwd to the same side; a session upload routes by session", async () => {
     const c = await client(await dport());
-    await c.request({ type: "side.start", side: "docker:dev" });
-    await c.request({ type: "project.open", cwd: dockRoot, side: "docker:dev" });
+    await dsides.refresh();
+    expect(await c.request({ type: "side.start", side: "docker:dev" })).toMatchObject({ type: "reply" });
+    expect(await c.request({ type: "project.open", cwd: dockRoot, side: "docker:dev" })).toMatchObject({ type: "reply" });
     await c.request({ type: "session.list" });
     const draft = "c".repeat(64);
     const up = await c.request({ type: "fs.upload", name: "a.txt", data: "aGk=", cwd: dockRoot, draft });
     expect(up.type).toBe("reply");
+    const listedDraft = await c.request({ type: "attachments.list", cwd: dockRoot, draft, side: "docker:dev" });
+    expect(listedDraft).toMatchObject({ result: { entries: [{ name: "a.txt", path: up.result.path }] } });
     const created = await c.request({ type: "session.create", cwd: dockRoot, draft });
     const id = created.result.session.id;
     expect(up.result.path).toContain(`${sep}${id}${sep}u-`);
     const own = await c.request({ type: "fs.upload", name: "b.txt", data: "aGk=", sessionId: id });
     expect(own.result.path).toContain(`${sep}${id}${sep}u-`);
+    const listed = await c.request({ type: "attachments.list", sessionId: id });
+    const entry = listed.result.entries.find((e: { name: string }) => e.name === "a.txt");
+    const key = { id: entry.id, version: entry.version };
+    const download = await c.request({ type: "attachments.download", sessionId: id, ...key });
+    expect(download).toMatchObject({ type: "reply", result: { url: expect.stringMatching(/^\/media\//), name: "a.txt" } });
+    const response = await fetch(`http://127.0.0.1:${await dport()}${download.result.url}`);
+    expect(response.headers.get("content-disposition")).toMatch(/^attachment/);
+    expect(await response.text()).toBe("hi");
+    expect(await c.request({ type: "attachments.delete", sessionId: id, ...key })).toMatchObject({ type: "reply" });
+    expect(existsSync(up.result.path)).toBe(false);
+    expect(existsSync(own.result.path)).toBe(true);
     c.ws.close();
   });
 

@@ -17,11 +17,11 @@ const list = vi.fn(async (path?: string): Promise<FsEntry[]> => {
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => root?.unmount());
 
-async function render(onPick = vi.fn(async () => {}), recent?: RecentProject[]) {
+async function render(onPick = vi.fn(async () => {}), recent?: RecentProject[], onCreateFolder?: (dir: string, name: string) => Promise<string>) {
   const el = document.createElement("div");
   document.body.append(el);
   root = createRoot(el);
-  await act(async () => root!.render(<OpenProjectDialog open onOpenChange={() => {}} list={list} onPick={onPick} recent={recent} />));
+  await act(async () => root!.render(<OpenProjectDialog open onOpenChange={() => {}} list={list} onPick={onPick} recent={recent} onCreateFolder={onCreateFolder} />));
   const input = () => document.querySelector<HTMLInputElement>('[data-testid="folder-input"]')!;
   const rows = () => [...document.querySelectorAll<HTMLElement>('[data-testid="folder-row"]')].map((r) => r.textContent);
   const type = async (v: string) => {
@@ -64,6 +64,31 @@ it("Enter with a filter picks the best match; clicking a row lists its subfolder
   expect(rows()).toEqual(["packages/", "docs/"]);
   await act(async () => document.querySelector<HTMLElement>('[data-testid="open-folder"]')!.click());
   expect(onPick).toHaveBeenLastCalledWith("/home/u/claude-ui");
+});
+
+it("creates in the browsed directory with a filtered list, then opens the new folder", async () => {
+  const mkdir = vi.fn(async (dir: string, name: string) => `${dir}/${name}`);
+  const { input, type, onPick } = await render(undefined, undefined, mkdir);
+  await type("/home/u/claude-ui/do");
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="project-new-folder"]')!.click());
+  const name = document.querySelector<HTMLInputElement>('[data-testid="project-folder-name"]')!;
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    set.call(name, "../outside");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="project-create-folder"]')!.click());
+  expect(mkdir).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="alert"]')).toBeTruthy();
+  await act(async () => {
+    set.call(name, "新工作区");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="project-create-folder"]')!.click());
+  expect(mkdir).toHaveBeenCalledWith("/home/u/claude-ui", "新工作区");
+  expect(input().value).toBe("/home/u/claude-ui/新工作区/");
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="open-folder"]')!.click());
+  expect(onPick).toHaveBeenCalledWith("/home/u/claude-ui/新工作区");
 });
 
 it("shows the daemon's refusal and an empty match", async () => {

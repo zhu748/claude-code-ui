@@ -4,6 +4,9 @@
 // 2-4 chunks in flight, or a Hub-side job, when users copy big trees between Sides over a slow link.
 // shortcut: closing the tab mid-copy leaves the hidden staging name `.<name>.partial-<hex>` in the target folder; delete it by hand (docs/spec.md).
 import { CHUNK_BYTES, copyName, TRANSFER_MAX_BYTES, TRANSFER_MAX_ENTRIES, type FsChunkResult, type FsPathResult, type FsWalkEntry, type FsWalkResult } from "@claude-ui/protocol";
+import { toBase64 } from "./bytes-base64.ts";
+import { isUploadConnectionError, waitForUploadRetry } from "./chunked-upload.ts";
+import type { RequestError } from "./client.ts";
 import { isWinPath, joinPath, sepOf } from "./paths.ts";
 
 /** One request to the Daemon named by `msg.side`. */
@@ -12,7 +15,7 @@ export type BrowserItem = { rel: string; kind: "file" | "dir"; size: number; fil
 /** One top-level thing to paste: an entry of a Daemon, or files and folders of this computer. */
 export type Item = { kind: "daemon"; name: string; isDir: boolean; side: string; path: string } | { kind: "browser"; name: string; isDir: boolean; items: BrowserItem[] };
 export type Clash = "replace" | "skip" | "keep";
-export type Progress = { files: number; totalFiles: number; bytes: number; totalBytes: number };
+export type Progress = { files: number; totalFiles: number; bytes: number; totalBytes: number; waiting?: boolean };
 /** `moved`: source and new path of each finished item that came from a Daemon. */
 export type TransferResult = { done: string[]; moved: { from: string; to: string }[]; skipped: string[]; linksSkipped: number; /** Cut items whose source stays because a link inside was not copied. */ kept: string[]; /** GH-757: items that failed one by one; the others still ran. */ failed: { name: string; code: string; message: string }[]; cancelled?: boolean; error?: { code: string; message: string; name: string } };
 export type Refusal = { name: string; code: "into_itself" | "too_many" | "too_large" };
@@ -55,11 +58,6 @@ export function planPaste(items: Item[], target: { side: string; dir: string }, 
 
 class Cancelled extends Error {}
 
-function toBase64(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
 const byteLength = (b64: string) => (b64.length * 3) / 4 - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
 
 /** Pastes `items` into `target.dir`. Nothing appears under its final name before it is complete; a failure or cancel removes the staging copy and leaves the source alone. */
@@ -113,8 +111,42 @@ export async function runTransfer(o: {
     }
     if (count > TRANSFER_MAX_ENTRIES) throw Object.assign(new Error("too many"), { code: "too_many" });
     if (totalBytes > TRANSFER_MAX_BYTES) throw Object.assign(new Error("too large"), { code: "too_large" });
-    const prog = { files: 0, totalFiles, bytes: 0, totalBytes };
+    const prog: Progress = { files: 0, totalFiles, bytes: 0, totalBytes };
     const report = () => o.onProgress?.({ ...prog });
+    // The destination is private staging. If a write reply disappeared, compare the stored bytes before retrying it.
+    async function browserChunk(dest: string, at: number, data: string, mode: number) {
+      const write = () => call(target.side, { type: "fs.writeChunk", path: dest, offset: at, data, mode });
+      try {
+        return await write();
+      } catch (err) {
+        if (!isUploadConnectionError(err as RequestError)) throw err;
+        const bytes = byteLength(data);
+        prog.waiting = true;
+        report();
+        try {
+          for (let attempt = 0; ; attempt++) {
+            stop();
+            try {
+              const chunk = await call<FsChunkResult>(target.side, { type: "fs.readChunk", path: dest, offset: at, length: Math.max(1, bytes) })
+                .catch((err: RequestError) => {
+                  if (at === 0 && err.code === "not_found") return undefined;
+                  throw err;
+                });
+              if (chunk?.size === at + bytes && chunk.data === data) return;
+              if (!chunk || chunk.size === at) return await write();
+              throw Object.assign(new Error("The staged file changed while reconnecting."), { code: "conflict" });
+            } catch (error) {
+              const e = error as RequestError;
+              if (attempt >= 5 || (!isUploadConnectionError(e) && e.code !== "exists" && e.code !== "conflict")) throw e;
+              await waitForUploadRetry(Math.min(10_000, 500 * 2 ** attempt), signal);
+            }
+          }
+        } finally {
+          prog.waiting = false;
+          report();
+        }
+      }
+    }
     let all: Clash | undefined;
 
     for (const [i, it] of o.items.entries()) {
@@ -186,7 +218,8 @@ export async function runTransfer(o: {
                 stop();
                 const c = await read(at);
                 const n = byteLength(c.data);
-                await call(target.side, { type: "fs.writeChunk", path: dest, offset: at, data: c.data, mode: e.mode });
+                if (it.kind === "browser") await browserChunk(dest, at, c.data, e.mode);
+                else await call(target.side, { type: "fs.writeChunk", path: dest, offset: at, data: c.data, mode: e.mode });
                 at += n;
                 prog.bytes += n;
                 report();
@@ -211,7 +244,7 @@ export async function runTransfer(o: {
         // Reported as moved only when the source is gone too (a failed delete leaves a copy and a "not moved" line).
         if (moved) res.moved.push(moved);
       } catch (e) {
-        if (e instanceof Cancelled) throw e;
+        if (e instanceof Cancelled || signal?.aborted) throw new Cancelled();
         fail(it.name, e);
       }
     }

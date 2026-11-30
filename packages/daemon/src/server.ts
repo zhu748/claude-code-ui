@@ -1,7 +1,7 @@
 // HTTP server for the built web app plus the WebSocket endpoint at /ws.
 import { planDirs } from "./plan-dirs.ts";
 import { localSettingsFiles } from "./local-settings.ts";
-import { closeSync, createReadStream, existsSync, fstatSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unwatchFile, watchFile, type Stats } from "node:fs";
+import { closeSync, createReadStream, existsSync, fstatSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync, type Stats } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir, hostname as osHostname, tmpdir } from "node:os";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -11,8 +11,8 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
-import { DEFAULT_ENGINE, EFFORTS, type Effort, createAdapter, type Settings, editorLabel, type Engine as EngineName, type PromptResult, type EditorId, imageBlock, LOCAL_SIDE, MAX_UPLOAD_BYTES, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type ArtifactPreviewResult, type BackMark, BACK_BRIEF_MAX, BACK_TAG, type ClientMessage, type ListResult, type MediaReadResult, type ModelInfo, type ServerMessage, type SessionListItem, type SlashCommand, type Worktree } from "@claude-ui/protocol";
-import { deleteSession, forkSession, getSessionInfo, getSessionMessages, getSubagentMessages, listSessions, listSubagents, renameSession, tagSession, type query as sdkQuery, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import { DEFAULT_ENGINE, EFFORTS, type Effort, createAdapter, type Settings, editorLabel, type Engine as EngineName, type PromptResult, type EditorId, imageBlock, LOCAL_SIDE, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type ArtifactPreviewResult, type AttachmentReadResult, type BackMark, BACK_BRIEF_MAX, BACK_TAG, type ClientMessage, type ListResult, type MediaReadResult, type ModelInfo, type ServerMessage, type SessionListItem, type SlashCommand, type Worktree } from "@claude-ui/protocol";
+import { deleteSession, forkSession, getSessionInfo, getSessionMessages, getSubagentMessages, listSessions, listSubagents, query as sdkQuery, renameSession, tagSession, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ARTIFACT_ASSET_HEADERS, ARTIFACT_PREVIEW_MAX, artifactHeaders, assetKey, assetRequestAllowed, assetType, scratchpadOf, sideArtifactUrl } from "./artifact-preview.ts";
 import { configDir } from "./token.ts";
 import { createLocalHistory} from "./local-history.ts";
@@ -33,6 +33,7 @@ import type { DaemonContext, MediaEntry, MediaRead } from "./daemon-context.ts";
 import type { Connection } from "./dispatch.ts";
 import { createJira, jiraOrigin } from "./jira.ts";
 import { createSecrets, type Secrets } from "./secrets.ts";
+import { activeProfile, claudeProfileEnv, claudeProfileSettings, openCodeProfileEnv } from "./cli-profiles.ts";
 import { createWorktree, gitDirsOf, gitEscapes, gitStatus, gitTopOf, limiter, listRepos, listWorktrees, originKeyOf, removeWorktree, WorktreeError, markRepoStale, markWorktreeStale, type CreateWorktreeOptions } from "./git.ts";
 import { createWarmCommitMessage, warmWanted } from "./commit-message.ts";
 import { createNotifier, type Push } from "./push.ts";
@@ -61,7 +62,8 @@ import { EDITORS, type Launcher, type OpenCommand } from "./open-external.ts";
 import { createRouter, type Sides } from "./sides.ts";
 import { createListVersions } from "./list-versions.ts";
 import { createSessionSettings } from "./session-settings.ts";
-import { createUploads } from "./uploads.ts";
+import { createUploads, uploadStorageId } from "./uploads.ts";
+import { createWorkspaceUploads } from "./workspace-uploads.ts";
 import { createFirstSend } from "./first-send.ts";
 import { createUpdater, type Updater } from "./update.ts";
 import { createOrchestration, SERVER as ORCHESTRATION_SERVER } from "./orchestration.ts";
@@ -99,7 +101,7 @@ void ((w: WebSocket): Conn => w);
 
 export { REPLAY_MAX_EVENTS } from "./area-sessions.ts";
 
-/** ws maxPayload (default 100 MiB): a prompt with two images at MAX_UPLOAD_BYTES as base64, plus the JSON around them. */
+/** WebSocket frame bound, including older clients that send inline prompt images. */
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
 /** Transcript restores running at once. */
@@ -247,6 +249,7 @@ export function createDaemon(opts: {
   push?: Push;
   allowBypass?: boolean;
   uploadDir?: string;
+  workspaceUploadDir?: string;
   /** Orphan sweep of the upload parent: first run after 60 s, then every `uploadSweepMs` (default 6 h); 0 = off (tests). */
   uploadSweepMs?: number;
   /** Period of the pass that deletes Asides of daemons on other ports that stopped (default 60 s); tests shorten it. */
@@ -370,7 +373,7 @@ export function createDaemon(opts: {
   };
   const sessionOpts = (initial: Partial<SessionSettings>) => ({
     ...initial,
-    plan: (cwd: string) => plans.ensure(accountKeyOf(cwd)),
+    plan: (cwd: string) => activeProfile(secrets.cliConfig(), "claude") ? undefined : plans.ensure(accountKeyOf(cwd)),
     promptSuggestions: () => appSettings.get().focus.nextForYou,
     chrome: () => appSettings.get().chrome.enabled,
     fork: () => appSettings.get().fork.enabled,
@@ -394,7 +397,7 @@ export function createDaemon(opts: {
     supportsAuto,
     uploadDir: uploadDirOf,
     subagentsDir: (id: string, cwd: string) => transcriptFile(projectsDir, transcriptCwd(id, cwd), id).replace(/\.jsonl$/, "/subagents"),
-    query: opts.query,
+    query: queryWithProfile,
     readTranscript,
     // The stale-turn check reads only the transcript's tail, not the chain and its subagent runs (GH-239).
     transcriptEnd: (id: string, cwd: string) => transcriptEnd(transcriptFile(projectsDir, transcriptCwd(id, cwd), id)),
@@ -431,7 +434,10 @@ export function createDaemon(opts: {
   const projects = opts.projects ?? createProjects();
   const appSettings = opts.appSettings ?? createSettings();
   /** GH-668: the ready process of Generate (the global Claude model, GH-984); used only while `git.commitMessageWarm` is on and the global engine is Claude. */
-  const warmCommit = createWarmCommitMessage(opts.query, () => appSettings.get().git.commitMessageModel || "haiku");
+  const warmCommit = createWarmCommitMessage((input) => queryWithProfile({
+    ...input,
+    options: { ...input.options, env: claudeProfileEnv(secrets.cliConfig(), input.options?.env ?? claudeEnv()) },
+  }), () => appSettings.get().git.commitMessageModel || "haiku");
   /**
    * Orchestration MCP of OpenCode sessions (docs/spec.md "Orchestration"): OpenCode connects to `/opencode-mcp` of this daemon with a
    * per-session bearer token (token -> session id); one stateful transport and server per token, a new `initialize` replaces both.
@@ -511,9 +517,38 @@ export function createDaemon(opts: {
   /** Local history (local-history.ts): `before()` is the one entry point for every write that replaces file content (editor save, agent Edit/Write, git writes). */
   const localHistory = createLocalHistory({ dir: opts.historyDir ?? join(tmpdir(), `claude-ui-history-${randomUUID()}`), settings: (path) => historySettings(appSettings.get(), path), allowed: (p) => allowed(p) });
   const secrets = opts.secrets ?? createSecrets();
+  const profileFlags = new Set<string>();
+  /** Use a private flag settings file so project env overrides cannot redirect a profile's key. The argv contains only the filename. */
+  function queryWithProfile(input: Parameters<typeof sdkQuery>[0]): ReturnType<typeof sdkQuery> {
+    const query = opts.query ?? sdkQuery;
+    const profile = claudeProfileSettings(input.options?.env);
+    if (!profile || typeof input.options?.settings === "string") return query(input);
+    const settings = input.options?.settings;
+    const env = Object.fromEntries(Object.entries(profile).map(([key, value]) => [key, value ?? ""]));
+    const flags = { ...settings, env: { ...settings?.env, ...env } };
+    if (!profile.ANTHROPIC_API_KEY && !profile.ANTHROPIC_AUTH_TOKEN) return query({ ...input, options: { ...input.options, settings: flags } });
+    const dir = mkdtempSync(join(tmpdir(), "claude-ui-profile-"));
+    profileFlags.add(dir);
+    const file = join(dir, "settings.json");
+    const discard = () => {
+      try { rmSync(dir, { recursive: true, force: true }); profileFlags.delete(dir); } catch {}
+    };
+    try {
+      writeFileSync(file, JSON.stringify(flags), { mode: 0o600 });
+      const run = query({ ...input, options: { ...input.options, settings: file } });
+      const close = run.close.bind(run);
+      const finish = run.return?.bind(run);
+      run.close = () => { try { close(); } finally { discard(); } };
+      if (finish) run.return = async (value) => { try { return await finish(value); } finally { discard(); } };
+      return run;
+    } catch (err) {
+      discard();
+      throw err;
+    }
+  }
   const jira = createJira({ config: (project) => jiraSettings(appSettings.get(), project), token: (o) => secrets.jiraToken(o), ...(opts.jiraFetch && { fetch: opts.jiraFetch }) });
   /** `settings.get` / `settings.set` / `jira.token` reply: the settings, the daemon, whether a Jira token is saved (never the token). */
-  const settingsReply = (settings = appSettings.get()) => ({ settings, daemon: daemonInfo(), jiraToken: !!secrets.jiraToken(jiraOrigin(settings.jira.url)), jiraTokens: secrets.jiraOrigins(), projectPatch: true as const, claudeAccounts: secrets.claudeAccounts(), ...(secrets.jiraTokenReset() && { jiraTokenReset: true as const }) });
+  const settingsReply = (settings = appSettings.get()) => ({ settings, daemon: daemonInfo(), cliProfiles: true as const, jiraToken: !!secrets.jiraToken(jiraOrigin(settings.jira.url)), jiraTokens: secrets.jiraOrigins(), projectPatch: true as const, claudeAccounts: secrets.claudeAccounts(), ...(secrets.jiraTokenReset() && { jiraTokenReset: true as const }) });
   /** The Claude account of the settings as the CLI env takes it: undefined = Default, null = CLI login, a token; an unknown id (removed, hand edit) is Default. */
   const accountToken = () => {
     const a = appSettings.get().claude.account;
@@ -522,7 +557,8 @@ export function createDaemon(opts: {
   /** The CLI env of a session in `cwd`: its Project's Claude account when it overrides one (`""` = Default, `"cli"`, an account id; an unknown id is Default, as for the global setting), else the daemon's. */
   const claudeEnvFor = (cwd: string) => {
     const a = projectOverrides(appSettings.get(), cwd).account;
-    return a === undefined ? claudeEnv() : claudeEnv(process.env, a === "cli" ? null : a ? secrets.claudeToken(a) : undefined);
+    const base = a === undefined ? claudeEnv() : claudeEnv(process.env, a === "cli" ? null : a ? secrets.claudeToken(a) : undefined);
+    return claudeProfileEnv(secrets.cliConfig(), base);
   };
   /** An account setting as the CLI env takes it: `""` Default, `"cli"`, a token account id; an unknown id (removed, hand edit) is Default. */
   const accountKey = (a: string) => (a === "" || a === "cli" || secrets.claudeAccounts().some((x) => x.id === a) ? a : "");
@@ -612,7 +648,7 @@ export function createDaemon(opts: {
   const updater: Updater | undefined =
     opts.update && createUpdater({ ...opts.update, busy: () => ({ sessions: [...sessions.values()].filter((s) => s.working()).length, terminals: terminals.count() }), broadcast });
   updater?.start();
-  const config = createConfig({ envFor: claudeEnvFor, query: opts.query, cli: opts.cli, holdMs: opts.configHoldMs, pollMs: opts.configPollMs, onChanged: (kind, cwd) => (commandCache.clear(), broadcast({ type: "config.changed", kind, cwd })) });
+  const config = createConfig({ envFor: claudeEnvFor, query: queryWithProfile, cli: opts.cli, holdMs: opts.configHoldMs, pollMs: opts.configPollMs, onChanged: (kind, cwd) => (commandCache.clear(), broadcast({ type: "config.changed", kind, cwd })) });
   const plugins = createPlugins({
     cli: opts.cli ?? runCli,
     // Plugins are user- or project-wide: every live query reloads, as the extension reloads every open session.
@@ -642,13 +678,24 @@ export function createDaemon(opts: {
   const modelCaches = new Map<string, { list?: ReturnType<typeof listModels>; known: ModelInfo[]; loaded?: true }>();
   /** The account key of a model list request: the folder's Project account, the global one without a folder. */
   const modelKey = (cwd?: string) => (cwd === undefined ? globalAccount() : accountKeyOf(cwd));
+  const profileModels = (): ModelInfo[] | undefined => {
+    const profile = activeProfile(secrets.cliConfig(), "claude");
+    if (!profile) return;
+    const models = profile.models.map((m) => ({ value: m.id, displayName: m.name ?? m.id, description: profile.name }));
+    const selected = models.find((m) => m.value === profile.defaultModel)!;
+    return [{ ...selected, value: "default", profileDefault: true }, ...models];
+  };
   // Sync copy for SessionInfo.permissionModes: every path that builds a SessionInfo for a folder awaits modelList(cwd) first.
   const knownModels = (cwd?: string) => {
+    const custom = profileModels();
+    if (custom) return custom;
     const own = modelCaches.get(modelKey(cwd));
     // Not read yet for this account: the global list stands in until it is.
     return own?.loaded ? own.known : (modelCaches.get(globalAccount())?.known ?? []);
   };
   const modelList = (cwd?: string) => {
+    const custom = profileModels();
+    if (custom) return Promise.resolve(custom);
     const key = modelKey(cwd);
     const entry = modelCaches.get(key) ?? (modelCaches.set(key, { known: [] }), modelCaches.get(key)!);
     return (entry.list ??= listModels(opts.query, claudeEnvOf(key)).then((l) => ((entry.known = l), (entry.loaded = true), l))).catch((e) => {
@@ -659,7 +706,10 @@ export function createDaemon(opts: {
   /** The Claude login or account changed: models, plan usage and live CLIs are read again. */
   const claudeLoginChanged = () => {
     modelCaches.clear();
+    commandCache.clear();
+    config.dropAll();
     for (const s of sessions.values()) {
+      if (s.info().engine === "opencode") continue;
       if (!s.releaseQuery()) s.staleLogin = true;
       else console.log(`session ${s.id}: Claude login changed, CLI closed`);
     }
@@ -724,6 +774,7 @@ export function createDaemon(opts: {
       return [...sessions.values()].some((s) => under(s.cwd)) || [...removing].some(under) || terminals.any(under);
     },
   };
+  const workspaceUploads = createWorkspaceUploads(opts.workspaceUploadDir ?? join(tmpdir(), `claude-ui-workspace-uploads-${randomUUID()}`), fsOps, (path) => localHistory.before(path, "paste"));
 
   /** Worktree paths inside the roots of the added projects, as of the last session.list: their sessions show under the project. */
   let worktreePaths = new Set<string>();
@@ -1016,7 +1067,7 @@ export function createDaemon(opts: {
     const cacheKey = `${cwd}\0${accountKeyOf(cwd)}`;
     const hit = commandCache.get(cacheKey);
     if (hit && Date.now() - hit.at < 60_000) return hit.list;
-    const list = queuedQuery((q) => q.supportedCommands(), opts.query, { cwd, persistSession: false, env: claudeEnvFor(cwd) }).then(
+    const list = queuedQuery((q) => q.supportedCommands(), queryWithProfile, { cwd, persistSession: false, env: claudeEnvFor(cwd) }).then(
       (l) => (createAdapter().commands(l)[0] as { commands: SlashCommand[] }).commands,
     );
     commandCache.set(cacheKey, { at: Date.now(), list });
@@ -1297,7 +1348,7 @@ export function createDaemon(opts: {
     port: () => (http.address() as AddressInfo | null)?.port,
     heldElsewhere: (id) => cliTurnRunning(claudeDir, id, true),
     openCodeAgents: async (cwd) => (await openCodeCatalogue().agents(cwd)).agents.map((a) => a.name),
-    agents: (cwd) => queuedQuery((q) => q.supportedAgents(), opts.query, { cwd, persistSession: false, env: claudeEnvFor(cwd) }).then((l) => l.map((a) => a.name)),
+    agents: (cwd) => queuedQuery((q) => q.supportedAgents(), queryWithProfile, { cwd, persistSession: false, env: claudeEnvFor(cwd) }).then((l) => l.map((a) => a.name)),
     models: () => knownModels(),
     openCodeModels: () => openCodeCatalogue().models(),
     remove: async (id) => {
@@ -1377,6 +1428,7 @@ export function createDaemon(opts: {
         modelList: (cwd) => modelList(cwd),
         uploadDir: uploadDirOf,
         claudeEnvFor: (cwd) => claudeEnvFor(cwd),
+        approval: () => secrets.cliConfig().claude.runtime.approval,
         supportsAuto,
         localFiles,
         commandsOf,
@@ -1387,6 +1439,12 @@ export function createDaemon(opts: {
       }),
       createOpenCodeCatalogues(catalogueCtx, {
         server: opts.opencode,
+        runtime: (major, base) => openCodeProfileEnv(secrets.cliConfig(), major, base),
+        profileModel: () => {
+          const profile = activeProfile(secrets.cliConfig(), "opencode");
+          return profile && `claude-ui-${profile.id}/${profile.defaultModel}`;
+        },
+        approval: () => secrets.cliConfig().opencode.runtime.approval,
         adaptersFile: opts.opencodeAdaptersFile,
         // The local OpenCode server always reaches the daemon on 127.0.0.1 (it listens there or on 0.0.0.0).
         mcp: {
@@ -1614,7 +1672,7 @@ export function createDaemon(opts: {
     stamps.delete(id);
     transcriptCwds.delete(id);
     // The folder of a session whose CLI a /clear heir still uses stays with the heir.
-    if (!folderInUse(id)) await uploads.remove(id).catch((e) => console.error(`session ${id}: removing its uploads failed:`, e));
+    if (!folderInUse(id)) await uploads.remove(uploadStorageId(id)).catch((e) => console.error(`session ${id}: removing its uploads failed:`, e));
     if (settings.get(id)) saveSettings(() => settings.delete([id]));
     briefs.delete(id);
     if (appSettings.get().back.marks[id]) {
@@ -1715,12 +1773,12 @@ export function createDaemon(opts: {
       .some((p) => p.startsWith(TOKEN_PROTOCOL_PREFIX) && isToken(p.slice(TOKEN_PROTOCOL_PREFIX.length)));
 
   const media = new Map<string, MediaEntry>();
-  const mediaHead = (type: string, name: string, size: number, start: number, end: number, ranged: boolean) => ({
+  const mediaHead = (type: string, name: string, size: number, start: number, end: number, ranged: boolean, download = false) => ({
     ...MEDIA_HEADERS,
     "content-type": type,
     "content-length": size === 0 ? 0 : end - start + 1,
     ...(ranged && { "content-range": `bytes ${start}-${end}/${size}` }),
-    "content-disposition": `${type === "image/svg+xml" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+    "content-disposition": `${download || type === "image/svg+xml" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
   });
   /** Writes bytes `start..end` of a file of `size` and `mtime` to a response whose headers are sent, in MEDIA_CHUNK pieces, one at a time, waiting for drain. A piece that fails, is short, or sees another size or mtime (the file changed) destroys the response. */
   const streamPieces = async (res: ServerResponse, read: MediaRead, size: number, mtime: number, start: number, end: number) => {
@@ -1738,7 +1796,7 @@ export function createDaemon(opts: {
     res.end();
   };
   /** A bytes entry: size from a first empty read, then the range in MEDIA_CHUNK pieces, one at a time, waiting for drain. A piece that fails, is short, or sees another size or mtime (the file changed) cuts the response. */
-  const serveBytes = async (req: IncomingMessage, res: ServerResponse, src: { read: MediaRead; mime: string; name: string }) => {
+  const serveBytes = async (req: IncomingMessage, res: ServerResponse, src: { read: MediaRead; mime: string; name: string; download?: boolean }) => {
     const head = await src.read(0, 0);
     if (!head) return void res.writeHead(404).end();
     const { size, mtime } = head;
@@ -1746,7 +1804,7 @@ export function createDaemon(opts: {
     if (r === "unsatisfiable") return void res.writeHead(416, { ...MEDIA_HEADERS, "content-range": `bytes */${size}` }).end();
     const start = r?.start ?? 0;
     const end = r?.end ?? size - 1;
-    res.writeHead(r ? 206 : 200, mediaHead(src.mime, src.name, size, start, end, !!r));
+    res.writeHead(r ? 206 : 200, mediaHead(src.mime, src.name, size, start, end, !!r, src.download));
     if (req.method === "HEAD" || size === 0) return void res.end();
     await streamPieces(res, src.read, size, mtime, start, end);
   };
@@ -2085,7 +2143,7 @@ export function createDaemon(opts: {
   // Ping each socket every interval; one that did not pong since the previous tick is half-open (phone asleep, wifi gone, no FIN):
   // terminate it so its close handler runs (focused tab, subscriptions, watches), else its stale "focused" entry mutes push.
   // A pong is not the only sign of life: the ping queues behind what the daemon already wrote (a resync burst on a slow link), so a socket
-  // that takes data (buffer shrinks) or sends messages is alive; only silence on all three drops it, and a hard cap bounds a slow drip.
+  // that takes data or sends bytes is alive. A hard cap still bounds a slow drip, even when a frame is incomplete.
   // A socket that cannot be pinged or terminated must not take the process down (an uncaught exception in this timer): drop it instead.
   const drop = (ws: Conn) => {
     try {
@@ -2104,22 +2162,25 @@ export function createDaemon(opts: {
       const st = connStats.get(ws);
       if (st) {
         const buffered = ws.bufferedAmount;
+        const receivedBytes = st.socket?.bytesRead ?? 0;
         if (!st.ponged) {
           st.silent++;
           const received = st.recvMsgs - st.recvAtTick;
           const draining = buffered < st.bufAtTick;
+          const receiving = receivedBytes > st.bytesAtTick;
           const cap = st.silent >= PING_MAX_SILENT_TICKS;
-          if (cap || (!received && !draining)) {
+          if (cap || (!received && !draining && !receiving)) {
             const why = cap ? `no pong for ${st.silent} ticks (${st.silent * secs}s)` : `no pong in ${secs}s`;
             console.warn(`${new Date().toISOString()} ws: ${why}, dropped (${connections.size - 1} left); open ${Math.round((Date.now() - st.openedAt) / 1000)}s, ${statText(st, `buffered ${mbText(buffered)} (prev tick ${mbText(st.bufAtTick)})`)}`);
             drop(ws);
             continue;
           }
-          console.warn(`${new Date().toISOString()} ws: no pong in ${secs}s, kept: ${received ? `${received} msgs received` : `draining ${mbText(st.bufAtTick)} -> ${mbText(buffered)}`}`);
+          console.warn(`${new Date().toISOString()} ws: no pong in ${secs}s, kept: ${received ? `${received} msgs received` : receiving ? `${receivedBytes - st.bytesAtTick} bytes received` : `draining ${mbText(st.bufAtTick)} -> ${mbText(buffered)}`}`);
         } else st.silent = 0;
         st.ponged = false;
         st.recvAtTick = st.recvMsgs;
         st.bufAtTick = buffered;
+        st.bytesAtTick = receivedBytes;
       }
       try {
         ws.ping();
@@ -2208,6 +2269,7 @@ export function createDaemon(opts: {
     workerHold: (p) => orchestration.holdIn(p, inDir),
     appSettings,
     secrets,
+    allowCliBypass: !!opts.allowBypass,
     jira,
     settingsReply,
     broadcastSettings,
@@ -2229,6 +2291,7 @@ export function createDaemon(opts: {
     covered,
     media,
     fsOps,
+    workspaceUploads,
     replaceUndo,
     uploads,
     terminals,
@@ -2236,7 +2299,7 @@ export function createDaemon(opts: {
     plugins,
     commandCache,
     engineRequests,
-    opts,
+    opts: { ...opts, query: queryWithProfile },
   };
 
   wss.on("connection", (ws: Conn, req?: IncomingMessage) => {
@@ -2247,7 +2310,7 @@ export function createDaemon(opts: {
     sleepWatch?.check();
     connections.add(ws);
     const openedAt = Date.now();
-    const stat: ConnStat = { openedAt, sentMsgs: 0, sentBytes: 0, recvMsgs: 0, lastRecvAt: undefined, ua: String(req?.headers["user-agent"] ?? "-").slice(0, 160), ponged: true, silent: 0, recvAtTick: 0, bufAtTick: 0 };
+    const stat: ConnStat = { openedAt, sentMsgs: 0, sentBytes: 0, recvMsgs: 0, lastRecvAt: undefined, ua: String(req?.headers["user-agent"] ?? "-").slice(0, 160), ponged: true, silent: 0, recvAtTick: 0, bufAtTick: 0, socket: req?.socket, bytesAtTick: req?.socket.bytesRead ?? 0 };
     connStats.set(ws, stat);
     ws.on("pong", () => (stat.ponged = true));
     ws.on("message", () => (stat.recvMsgs++, (stat.lastRecvAt = Date.now())));
@@ -2334,6 +2397,25 @@ export function createDaemon(opts: {
       media.set(nonce, { src: { kind: "bytes", read, mime, name }, ws, used: Date.now() });
       return { type: "reply", reqId: msg.reqId, result: { url: `/media/${nonce}/${encodeURIComponent(name)}?v=${msg.hash ?? r.mtime}`, mime, size: r.size, mtime: r.mtime } };
     };
+    /** Authorizes the file on its side and issues a native download URL on the browser's origin. */
+    const sideAttachment = async (id: string, msg: Extract<ClientMessage, { type: "attachments.download" }>, call: (m: ClientMessage) => Promise<ServerMessage>): Promise<ServerMessage> => {
+      const ask = (offset: number, length: number) => call({ ...msg, type: "attachments.read", reqId: "", offset, length });
+      const head = await ask(0, 0);
+      if (head.type !== "reply") return { ...head, reqId: msg.reqId } as ServerMessage;
+      const file = head.result as AttachmentReadResult | undefined;
+      if (!file || typeof file.name !== "string" || !file.name || file.name.length > 255 || /[\\/]/.test(file.name)
+        || !Number.isSafeInteger(file.size) || file.size < 0 || !Number.isFinite(file.mtime)) {
+        return { type: "error", reqId: msg.reqId, code: "bad_side_reply", message: "The side sent invalid attachment details." };
+      }
+      const name = Buffer.from(file.name, "utf8").toString("utf8");
+      const nonce = nonceFor(`attachment\0${id}\0${msg.sessionId ?? msg.draft}\0${msg.shared === true}\0${msg.id}\0${msg.version}`);
+      const read: MediaRead = async (offset, length) => {
+        const piece = await ask(offset, length);
+        return piece.type === "reply" ? piece.result as AttachmentReadResult : undefined;
+      };
+      media.set(nonce, { src: { kind: "bytes", read, mime: "application/octet-stream", name, download: true }, ws, used: Date.now() });
+      return { type: "reply", reqId: msg.reqId, result: { url: `/media/${nonce}/${encodeURIComponent(name)}`, name } };
+    };
     /** artifact.preview of a side's session: the side builds the preview and checks every file; the hub validates its reply (untrusted), issues its own URL and reads the bytes from the side per GET (preview.read). */
     const sidePage = async (id: string, msg: ClientMessage, call: (m: ClientMessage) => Promise<ServerMessage>): Promise<ServerMessage> => {
       const r = await call({ ...msg, reqId: "" } as ClientMessage);
@@ -2369,6 +2451,7 @@ export function createDaemon(opts: {
         isLocalSession,
         localSessionIds: async () => new Set([...(await sessionIds()), ...sessions.keys()]),
         media: sideMedia,
+        attachment: sideAttachment,
         page: sidePage,
         mediaTimeoutMs: opts.sideCallTimeoutMs,
         onCreated: (side, msg, engine) => typeof msg.cwd === "string" && rememberLastUsed(side, msg.cwd, engine, msg.model, msg.effort),
@@ -2417,14 +2500,30 @@ export function createDaemon(opts: {
   // Links of daemons that stopped: every minute, whether idle close is on or not.
   const asideSweeper = setInterval(() => void cleanupAsides({ foreignOnly: true }), opts.asideSweepMs ?? IDLE_CHECK_MS).unref();
   const sweepMs = opts.uploadSweepMs ?? UPLOAD_SWEEP_MS;
-  const sweepUploads = () =>
-    uploads
-      .sweep(async (id) => sessions.has(id) || restoring.has(id) || uploads.hasDraftId(id) || folderInUse(id) || (await history.getSessionInfo(id).catch(() => true)) !== undefined)
+  const sweepUploads = () => {
+    let opencode: Promise<Set<string> | null> | undefined;
+    return uploads
+      .sweep(async (id) => {
+        if (sessions.has(id) || restoring.has(id) || uploads.hasDraftId(id) || folderInUse(id) || (await history.getSessionInfo(id).catch(() => true)) !== undefined) return true;
+        opencode ??= Promise.resolve(catalogues.byName("opencode")?.knownIds()).then((ids) => new Set(Array.from(ids ?? [], uploadStorageId)), () => null);
+        const known = await opencode;
+        return known === null || known.has(id);
+      })
       .then((gone) => gone.length && console.log(`uploads: removed ${gone.length} orphaned folder(s)`))
       .catch((e) => console.error("uploads: sweep failed:", e));
+  };
   const firstSweep = sweepMs > 0 ? setTimeout(() => void sweepUploads(), opts.uploadSweepFirstMs ?? 60_000).unref() : undefined;
   const sweeper = sweepMs > 0 ? setInterval(() => void sweepUploads(), sweepMs).unref() : undefined;
-  http.on("close", () => (clearInterval(sleepTimer), addons?.close(), backReminders?.stop(), opts.keepAwake?.close(), orchestration.shutdown(), [...mcpRoutes.keys()].forEach(dropMcp), void Promise.all(catalogues.all.map((c) => c.close())), clearInterval(reaper), clearInterval(asideSweeper), clearTimeout(firstSweep), clearInterval(sweeper), perfMon.close(), warmCommit.stop()));
+  const sweepWorkspaceUploads = () => void Promise.all([workspaceUploads.sweep(), uploads.sweepChunks()]).catch((err) => console.warn("upload cleanup:", (err as Error).message));
+  const workspaceSweeper = sweepMs > 0 ? setInterval(sweepWorkspaceUploads, Math.min(sweepMs, 60 * 60_000)).unref() : undefined;
+  http.once("close", () => {
+    for (const dir of profileFlags) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
+    profileFlags.clear();
+  });
+  if (sweepMs > 0) http.once("listening", sweepWorkspaceUploads);
+  http.on("close", () => (clearInterval(sleepTimer), addons?.close(), backReminders?.stop(), opts.keepAwake?.close(), orchestration.shutdown(), [...mcpRoutes.keys()].forEach(dropMcp), void Promise.all(catalogues.all.map((c) => c.close())), clearInterval(reaper), clearInterval(asideSweeper), clearTimeout(firstSweep), clearInterval(sweeper), clearInterval(workspaceSweeper), perfMon.close(), warmCommit.stop()));
   // transcriptCaches: sessions whose parsed transcript the daemon holds (tests). orchestration: its tools (tests).
   return Object.assign(http, {
     accept,
@@ -2478,6 +2577,8 @@ interface ConnStat {
   /** `recvMsgs` and `bufferedAmount` at the previous tick. */
   recvAtTick: number;
   bufAtTick: number;
+  socket?: IncomingMessage["socket"];
+  bytesAtTick: number;
 }
 const connStats = new WeakMap<Conn, ConnStat>();
 const mbText = (n: number) => `${(n / 2 ** 20).toFixed(1)}MB`;

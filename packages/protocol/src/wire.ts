@@ -4,6 +4,8 @@ import type { HistSummary } from "./histogram.ts";
 
 /** A model an Engine offers (models.list). `value` goes to session.setModel; "default" = the Engine's default. */
 export type ModelInfo = {
+  /** A selected CLI profile supplies the default for a new session ahead of the project's last-used model. */
+  profileDefault?: true;
   value: string;
   /** The model id an alias `value` resolves to. */
   resolvedModel?: string;
@@ -142,7 +144,7 @@ export type ClientMessage = { reqId: string; side?: string } & (
   /** Removes the saved login of a provider; reply OpenCodeProvidersResult. */
   | { type: "opencode.logout"; provider: string }
   /** The mode a new session in `cwd` starts in: Claude settings `permissions.defaultMode` (local > project > user), when offered; else "default". */
-  | { type: "session.defaultMode"; cwd: string }
+  | { type: "session.defaultMode"; cwd: string; engine?: Engine }
   /** Commands and skills of a project, for the new-session tab's `/` menu (no session yet); the daemon caches the list per cwd for a minute. */
   | { type: "session.commands"; cwd: string; engine?: Engine }
   /** The primary agents of `cwd` for the new-session draft; none for Claude. */
@@ -159,12 +161,12 @@ export type ClientMessage = { reqId: string; side?: string } & (
   /** Done Artifact publishes (and their results) older than the cursor `before`, for the Artifacts pane (GH-176). Reply `ArtifactsResult`. */
   | { type: "session.artifacts"; sessionId: string; logEpoch: string; before: string }
   /** A base64 payload a snapshot or page left out (images.ts omitMedia): `index` into the tool_result output or the user_text images. Reply `MediaResult`; error `unknown_media`. */
-  | { type: "session.media"; sessionId: string; partId: string; index: number }
+  | { type: "session.media"; sessionId: string; partId: string; index: number; offset?: number; length?: number }
   /** URL of the local page an Artifact publish part of the session names (GH-175, GH-335); reply ArtifactPreviewResult. */
   | { type: "artifact.preview"; sessionId: string; partId: string }
   /** URL of the preview of an HTML file of the Files panel (GH-1020); `cwd` is the project folder: supporting files are served by their path below it. Reply HtmlPreviewResult; errors `bad_request`, `path_not_allowed`, `not_found`, `not_a_file`, `unsupported_type`, `too_large`. */
   | { type: "fs.htmlPreview"; path: string; cwd: string }
-  // images: data URLs (`data:image/png;base64,...`); png, jpeg, gif, webp. Reply `{}`; `{ local: true }` (PromptResult) when the Engine ran the text as its own command (OpenCode `/compact`, `/undo`, `/redo`, `/clear`): no `user_text` echo follows, the client drops its pending bubble. `/undo` also sets `draft`: the undone prompt, which the client puts back into the prompt box.
+  // images: data URLs or private uploaded image references (images.ts); png, jpeg, gif, webp. Reply `{}`; `{ local: true }` (PromptResult) when the Engine ran the text as its own command (OpenCode `/compact`, `/undo`, `/redo`, `/clear`): no `user_text` echo follows, the client drops its pending bubble. `/undo` also sets `draft`: the undone prompt, which the client puts back into the prompt box.
   // once: a repeat with the same key on the same session is not sent again; it gets the first one's reply or error (a retry after a lost reply). Ignored by an older daemon.
   | { type: "session.prompt"; sessionId: string; text: string; images?: string[]; once?: string }
   /** Bash mode: runs `command` with the user's shell in the session cwd; output streams as a `bash` part; Claude sees it with the next prompt. `session.interrupt` kills it. Idle: runs, reply `{}`. Busy (turn, pending input, rewind, shell command, terminal CLI turn): queued as a bash item (`prompt_queue`), reply `{ itemId }`; error `queue_full`. */
@@ -183,6 +185,13 @@ export type ClientMessage = { reqId: string; side?: string } & (
    * session exists; one of them is required.
    */
   | { type: "fs.upload"; name: string; data: string; cwd?: string; sessionId?: string; draft?: string }
+  /** Resumable attachment stored in the authenticated session or draft's private upload folder. */
+  | ({ type: "fs.attachmentUpload"; id: string; cwd?: string; sessionId?: string; draft?: string } & ChunkedUploadAction)
+  | ({ type: "attachments.list" } & AttachmentOwner)
+  | ({ type: "attachments.download" } & AttachmentOwner & AttachmentKey)
+  | ({ type: "attachments.delete" } & AttachmentOwner & AttachmentKey)
+  /** The Hub reads download pieces from the side that owns this attachment. */
+  | ({ type: "attachments.read"; offset: number; length: number } & AttachmentOwner & AttachmentKey)
   /** Stops the running turn; a no-op while idle. */
   | { type: "session.interrupt"; sessionId: string }
   /** Drops the session's scheduled continue (auto_continue); reply `{}`, also when none was scheduled. */
@@ -233,6 +242,9 @@ export type ClientMessage = { reqId: string; side?: string } & (
   | { type: "project.remove"; cwd: string }
   /** Reply `{settings}` (docs/spec.md "Settings"). */
   | { type: "settings.get" }
+  /** CLI profiles of the selected daemon, with write-only credentials. */
+  | { type: "cli.get" }
+  | { type: "cli.configure"; engine: Engine; change: CliChange }
   /** Sets only the fields in `patch`; reply `{settings}`, error `bad_settings` for an invalid value. Broadcasts `settings_changed`. */
   | { type: "settings.set"; patch: SettingsPatch }
   /** Sets one Project's entry of `projects.overrides` (`side`: its Side id, `cwd`: its own folder) and keeps every other entry, so two browsers saving different Projects both persist. `overrides` replaces that Project's entry; `null` or an empty object removes it. Same checks as the whole-map patch. Reply SettingsResult, error `bad_settings`; broadcasts `settings_changed`. A daemon that replies `projectPatch` has it; an older one answers `unknown_type`. */
@@ -356,6 +368,8 @@ export type ClientMessage = { reqId: string; side?: string } & (
   | { type: "fs.readChunk"; path: string; offset: number; length: number }
   /** GH-555: `data` (base64) at `offset`. Offset 0 creates the file exclusively (`exists`); later pieces need the file to have exactly `offset` bytes (`conflict`). `mode`: permission bits. Reply `{ size }`. */
   | { type: "fs.writeChunk"; path: string; offset: number; data: string; mode?: number }
+  /** Resumable browser upload. `path` is the destination directory and stays fixed throughout the job. */
+  | ({ type: "fs.workspaceUpload"; path: string; id: string } & ChunkedUploadAction)
   /** Deletes for good (no trash): a file, a link (never its target) or a folder with everything in it. `dryRun`: only counts. Fails `not_found`, `root_protected`, `in_use`. Reply FsDeleteResult. */
   | { type: "fs.delete"; path: string; dryRun?: boolean }
   /** Copy of a file next to it, named "<name> copy<.ext>", "<name> copy 2<.ext>", ... Files only (`not_a_file`), at most 512 MiB (`too_large`). Reply FsPathResult. */
@@ -606,7 +620,8 @@ export const KNOWN_MAX = 5000;
 export const KNOWN_ID_MAX = 200;
 export const KNOWN_HASH_MAX = 16;
 export type PageResult = { page: TimelinePage };
-export type MediaResult = { dataUrl: string };
+/** A whole data URL, or one string slice plus the full length when the request specified a range. */
+export type MediaResult = { dataUrl: string; total?: number };
 export type EditsResult = { parts: PosPart[] };
 export type ArtifactsResult = { parts: PosPart[] };
 
@@ -699,10 +714,17 @@ export type CommandsResult = { commands: SlashCommand[] };
 /** session.agents. */
 export type AgentsResult = { agents: AgentInfo[]; /** OpenCode subagents for the `@` picker; absent for Claude. */ subagents?: AgentInfo[] };
 export type UploadResult = { path: string };
+export type AttachmentOwner = { sessionId?: string; draft?: string; cwd?: string };
+export type AttachmentKey = { id: string; version: string; shared?: boolean };
+export type AttachmentEntry = AttachmentKey & { name: string; path: string; size: number; mtime: number };
+export type AttachmentListResult = { entries: AttachmentEntry[] };
+export type AttachmentReadResult = MediaReadResult & { name: string };
+export type AttachmentDownloadResult = { url: string; name: string };
 /** fs.upload / session.create `draft`: a secret token, 32 random bytes as lowercase hex. */
 export const DRAFT_TOKEN = /^[0-9a-f]{64}$/;
 /** fs.upload size cap; the client checks it before reading the file. */
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_PROMPT_IMAGE_BYTES = 47 * 1024 * 1024;
 /** permission.respond and question.respond. `settled`: false when the request was already settled (or unknown) and this answer was ignored. */
 export type RespondResult = { settled: boolean };
 export type ModelsResult = { models: ModelInfo[] };
@@ -912,6 +934,15 @@ export const TRANSFER_MAX_BYTES = 512 * 1024 * 1024;
 export const TRANSFER_MAX_ENTRIES = 10_000;
 /** Largest piece of fs.readChunk / fs.writeChunk. */
 export const CHUNK_BYTES = 1024 * 1024;
+export const MIN_WORKSPACE_UPLOAD_CHUNK_BYTES = 64 * 1024;
+export const CHUNKED_UPLOAD_ID = /^[a-f0-9]{32}$/;
+export type ChunkedUploadAction =
+  | { action: "begin"; name: string; size: number; chunkBytes?: number }
+  | { action: "chunk"; offset: number; data: string; digest: string }
+  | { action: "finish"; name?: string; replace?: boolean }
+  | { action: "cancel" };
+/** The digest chains SHA-256(previous digest as hex text + chunk bytes), starting with the empty string. */
+export type WorkspaceUploadResult = { offset: number; digest: string; path?: string };
 /** Entries below the folder (none for a file or link); `more`: the count stopped at 10 000 entries or 2 s. */
 export type FsDeleteResult = { files: number; folders: number; more?: boolean };
 /** `title`: "Terminal N", the smallest N free in its cwd. */
@@ -1240,7 +1271,38 @@ export type SettingsPatch = { [S in keyof Settings]?: Partial<Settings[S]> };
 export type ClaudeAccountInfo = { id: string; name: string };
 /** An editor the hub can open a path in. */
 export type EditorId = "code" | "cursor" | "idea";
-export type SettingsResult = { settings: Settings; daemon?: { host: string; version?: string; desktopForcedOff?: true; /** The daemon's own environment has CLAUDE_CODE_OAUTH_TOKEN: the Default Claude account is that token. */ claudeEnvToken?: true; /** This daemon can hold a sleep inhibitor (`supported`) and the last failure (`error`, kept until the setting is turned off); absent from a side or an older daemon. */ keepAwake?: { supported: boolean; error?: string }; /** The OS launcher shortcut exists; absent: this daemon cannot make one (side, older daemon, other OS). */ shortcut?: { installed: boolean }; /** Editors found on the hub (fs.openExternal `with`); absent from a side or an older daemon. */ editors?: { id: EditorId | "custom"; label: string }[] }; /** A Jira token is saved for the global Jira URL (the token itself is write-only). */ jiraToken?: boolean; /** The daemon takes `settings.project` (a per-Project overrides patch); absent from an older daemon, which only takes the whole map. */ projectPatch?: true; /** The Jira origins (scheme + host + port; not secret) that have a saved token: the global URL's and the Project overrides'. Absent from an older daemon, which has no Jira per Project. */ jiraTokens?: string[]; /** The saved Claude token accounts, without tokens. */ claudeAccounts?: ClaudeAccountInfo[]; /** An old-format token was cleared by a security update and none is saved since (GH-487). */ jiraTokenReset?: true };
+export type SettingsResult = { settings: Settings; cliProfiles?: true; daemon?: { host: string; version?: string; desktopForcedOff?: true; /** The daemon's own environment has CLAUDE_CODE_OAUTH_TOKEN: the Default Claude account is that token. */ claudeEnvToken?: true; /** This daemon can hold a sleep inhibitor (`supported`) and the last failure (`error`, kept until the setting is turned off); absent from a side or an older daemon. */ keepAwake?: { supported: boolean; error?: string }; /** The OS launcher shortcut exists; absent: this daemon cannot make one (side, older daemon, other OS). */ shortcut?: { installed: boolean }; /** Editors found on the hub (fs.openExternal `with`); absent from a side or an older daemon. */ editors?: { id: EditorId | "custom"; label: string }[] }; /** A Jira token is saved for the global Jira URL (the token itself is write-only). */ jiraToken?: boolean; /** The daemon takes `settings.project` (a per-Project overrides patch); absent from an older daemon, which only takes the whole map. */ projectPatch?: true; /** The Jira origins (scheme + host + port; not secret) that have a saved token: the global URL's and the Project overrides'. Absent from an older daemon, which has no Jira per Project. */ jiraTokens?: string[]; /** The saved Claude token accounts, without tokens. */ claudeAccounts?: ClaudeAccountInfo[]; /** An old-format token was cleared by a security update and none is saved since (GH-487). */ jiraTokenReset?: true };
+
+export type CliModel = { id: string; name?: string; context?: number; output?: number };
+export type CliProfile = {
+  id: string;
+  name: string;
+  endpoint: string;
+  auth: "bearer" | "apiKey";
+  format: "anthropic" | "openai";
+  models: CliModel[];
+  defaultModel: string;
+  aliases?: { sonnet?: string; opus?: string; haiku?: string };
+};
+export type CliRuntime = {
+  approval?: "dontAsk" | "bypassPermissions";
+  autoCompact?: boolean;
+  compactWindow?: number;
+  compactPercent?: number;
+  compactReserve?: number;
+  maxOutput?: number;
+  timeoutMs?: number;
+};
+export type CliChange =
+  | { action: "save"; profile: Omit<CliProfile, "id"> & { id?: string }; key?: string | null }
+  | { action: "select"; id: string | null }
+  | { action: "remove"; id: string }
+  | { action: "runtime"; runtime: CliRuntime };
+export type CliProfilesResult = {
+  engines: Record<Engine, { active: string | null; profiles: (CliProfile & { hasKey: boolean })[]; runtime: CliRuntime }>;
+  allowBypass: boolean;
+  appliesWhenIdle?: boolean;
+};
 /** Spans of the daemon the monitor times (code constants; never a user value). */
 /** First-send marks a browser reports (`perf.client`), ms since send pressed; a closed list. */
 export const PERF_CLIENT_MARKS = ["firstSend.sent", "firstSend.info", "firstSend.taken", "firstSend.tab"] as const;

@@ -1,10 +1,19 @@
 import type { Part } from "./parts.ts";
+import { CHUNKED_UPLOAD_ID } from "./wire.ts";
 // Prompt images travel as data URLs (wire, user_text.images) and reach the SDK as base64 image content blocks.
 const MEDIA_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 type MediaType = (typeof MEDIA_TYPES)[number];
 
 /** True for a MIME type the API takes as an image block; other images (svg, bmp, heic) go as files. */
 export const isPromptImage = (type: string): type is MediaType => MEDIA_TYPES.includes(type as MediaType);
+
+export const promptImageUpload = (id: string, mime: string) => `upload:${id};${mime}`;
+
+export function parsePromptImageUpload(value: unknown) {
+  if (typeof value !== "string" || !value.startsWith("upload:")) return;
+  const [id, mime, extra] = value.slice(7).split(";");
+  if (id && CHUNKED_UPLOAD_ID.test(id) && mime && isPromptImage(mime) && extra === undefined) return { id, mime };
+}
 
 export type ImageBlock = { type: "image"; source: { type: "base64"; media_type: MediaType; data: string } };
 

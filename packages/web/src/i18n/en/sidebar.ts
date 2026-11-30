@@ -153,6 +153,10 @@ export default {
   "sidebar.state.closed": "closed",
   // open-project.tsx
   "sidebar.op.title": "Open project",
+  "sidebar.op.newFolder": "New folder",
+  "sidebar.op.folderName": "Folder name",
+  "sidebar.op.createFolder": "Create",
+  "sidebar.op.cancelCreate": "Cancel",
   "sidebar.op.windowsFolder": "This is a Windows folder. Its sessions belong to Windows, where the Windows CLI and VS Code see them.",
   "sidebar.op.openOnWindows": "Open {path} on Windows",
   "sidebar.op.settingUp": "Setting up…",

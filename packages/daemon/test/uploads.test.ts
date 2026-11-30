@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { describe, expect, it } from "vitest";
 import { configDir } from "../src/token.ts";
 import { createUploads, defaultUploadsDir } from "../src/uploads.ts";
+import { MIN_WORKSPACE_UPLOAD_CHUNK_BYTES as PIECE } from "@claude-ui/protocol";
 
 const posix = process.platform !== "win32";
 const tmp = () => mkdtempSync(join(tmpdir(), "uploads-test-"));
@@ -84,6 +86,34 @@ describe("uploads", () => {
       expect(up.claim(bad)).toBeUndefined();
     }
     expect(up.claim("b".repeat(64))).toBeUndefined();
+  });
+
+  it("resumes a private draft attachment after restart and preserves its owner through the first session claim", async () => {
+    const dir = tmp();
+    const up = createUploads({ dir });
+    const owner = up.ownerOfDraft(T)!;
+    const id = "2".repeat(32);
+    const first = Buffer.alloc(PIECE, 4);
+    const last = Buffer.from("tail");
+    const begin = { action: "begin" as const, name: "image", size: first.length + last.length, chunkBytes: PIECE };
+    const digest = createHash("sha256").update(first).digest("hex");
+    const chunk = { action: "chunk" as const, offset: 0, data: first.toString("base64"), digest };
+    expect(await up.transfer(owner, id, begin)).toMatchObject({ offset: 0 });
+    await up.transfer(owner, id, chunk);
+    const restarted = createUploads({ dir });
+    expect(restarted.ownerOfDraft(T)).toBe(owner);
+    expect(await restarted.transfer(owner, id, begin)).toMatchObject({ offset: PIECE, digest });
+    expect(await restarted.transfer(owner, id, chunk)).toMatchObject({ offset: PIECE, digest });
+    const next = createHash("sha256").update(digest).update(last).digest("hex");
+    await restarted.transfer(owner, id, { action: "chunk", offset: PIECE, data: last.toString("base64"), digest: next });
+    const receipt = await restarted.transfer(owner, id, { action: "finish" });
+    expect(receipt).toMatchObject({ offset: begin.size, digest: next });
+    const reopened = createUploads({ dir });
+    expect(await reopened.transfer(owner, id, { action: "finish" })).toEqual(receipt);
+    expect(reopened.readImage(ID_B, id, begin.size)).toBeUndefined();
+    expect(reopened.readImage(owner, id, begin.size)).toEqual(Buffer.concat([first, last]));
+    expect(reopened.claim(T)).toBe(owner);
+    expect(createUploads({ dir }).ownerOfDraft(T)).toBeUndefined();
   });
 
   it("a draft token expires after 24 h", () => {

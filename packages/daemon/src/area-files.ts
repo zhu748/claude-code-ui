@@ -21,13 +21,14 @@ import { replaceInFiles, ReplaceError, undoReplace } from "./replace.ts";
 import { clearSearchCache, searchFiles } from "./search.ts";
 import { MAX_FILE_BYTES, decodeText } from "./text-file.ts";
 import { visualizeReadable } from "./visualize-write.ts";
+import { WORKSPACE_UPLOAD_PART } from "./workspace-uploads.ts";
 
 // ponytail: stat polling, robust to atomic rename-writes and WSL; fs.watch per directory if many tabs make polling costly.
 export const WATCH_INTERVAL_MS = 1000;
 /** fs.watch: one StatWatcher per path (a 1 s stat poll each); a request naming more is refused, like the worktree scan's paths cap. */
 export const MAX_WATCHED_PATHS = 500;
 
-export type FilesAreaContext = Pick<DaemonContext, "git" | "allowed" | "inside" | "roots" | "missingInRoots" | "localHistory" | "replaceUndo" | "reposOf" | "lastOpen" | "appSettings" | "media" | "fsOps" | "uploads" | "checkArtifact" | "within"> & { opts: Pick<DaemonContext["opts"], "openExternal"> };
+export type FilesAreaContext = Pick<DaemonContext, "git" | "allowed" | "inside" | "roots" | "missingInRoots" | "localHistory" | "replaceUndo" | "reposOf" | "lastOpen" | "appSettings" | "media" | "fsOps" | "uploads" | "workspaceUploads" | "checkArtifact" | "within"> & { opts: Pick<DaemonContext["opts"], "openExternal"> };
 
 export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<FilesTypes> {
   const { git, allowed, inside, roots, missingInRoots, localHistory, replaceUndo, reposOf, lastOpen, appSettings, media, fsOps, uploads, checkArtifact, within, opts } = ctx;
@@ -141,7 +142,7 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
     const dir = allowed(msg.path);
     if (!dir) return res.fail("cwd_not_allowed", `outside the allowlisted roots: ${msg.path}`);
     try {
-      const entries = readdirChecked(dir).map(
+      const entries = readdirChecked(dir).filter((entry) => !WORKSPACE_UPLOAD_PART.test(entry.name)).map(
         (e): FsEntry => ({ name: e.name, path: join(dir, e.name), isDir: e.isDirectory() }),
       );
       return res.reply({ entries: entries.sort((a, b) => a.name.localeCompare(b.name)) });
@@ -475,6 +476,12 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
     "fs.copy": copy,
     "fs.readChunk": readChunk,
     "fs.writeChunk": writeChunk,
+    "fs.workspaceUpload": async (msg, res) => {
+      const result = await ctx.workspaceUploads.request(msg);
+      if ("code" in result) return res.fail(result.code, result.message);
+      if (result.path) clearSearchCache();
+      res.reply(result);
+    },
     "fs.duplicate": duplicate,
     "fs.watch": watch,
   };

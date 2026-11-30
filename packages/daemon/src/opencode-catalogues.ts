@@ -13,9 +13,15 @@ const LIST_WAIT_MS = 3000;
 const SHARED_REQUESTS = new Set(["opencode.status", "opencode.restart"]);
 
 export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatalogueOpts & { /** opencode-adapters.json (default: in memory). */ adaptersFile?: string }): EngineCatalogue {
-  const srv = createOpenCodeServer({ path: () => ctx.appSettings.get().opencode.path, ...o.server });
+  const srv = createOpenCodeServer({ path: () => ctx.appSettings.get().opencode.path, ...o.server, runtime: o.runtime });
   const adapters = createOpenCodeAdapters(o.adaptersFile);
-  const v1 = createOpenCodeCatalogue(ctx, { ...o, server: { ...o.server, instance: srv } });
+  let creating = 0;
+  const v1 = createOpenCodeCatalogue(ctx, {
+    ...o,
+    server: { ...o.server, instance: srv },
+    runtimeHeld: () => creating > 0 || v2.loginBusy(),
+    onRuntimeReload: () => void v2.runtimeChanged?.(),
+  });
   const v2 = createOpenCode2Catalogue(ctx, {
     server: srv,
     mcp: o.mcp,
@@ -29,6 +35,7 @@ export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatal
       }
     },
   });
+  srv.onUp(() => v1.settled?.());
   /** Version 2 only when the binary said so; unknown = version 1, so a Claude-only user never starts a check. */
   const pick = () => (srv.major() === 2 ? v2 : v1);
   /** One `--version` run at a time, shared by every caller. A failure (missing, old, hung binary) is remembered for NEGATIVE_MS: it is not run again on every list.
@@ -121,9 +128,20 @@ export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatal
     entry: () => pick().entry(),
     isLocal: (id) => pick().isLocal(id),
     knownIds: () => pick().knownIds(),
-    startMode: (cwd, model) => pick().startMode(cwd, model),
+    startMode: (cwd, model) => {
+      const mode = o.approval?.();
+      return mode && (mode !== "bypassPermissions" || ctx.allowBypass) ? Promise.resolve(mode) : pick().startMode(cwd, model);
+    },
     // Creating starts the server anyway: always read the version first.
-    create: async (cwd, initial, opts) => (await known()).create(cwd, initial, opts),
+    create: async (cwd, initial, opts) => {
+      creating++;
+      try {
+        return await (await known()).create(cwd, initial, opts);
+      } finally {
+        creating--;
+        v1.settled?.();
+      }
+    },
     list: async (lctx) => {
       const r = await listOf(lctx);
       // A session recorded as version 2 is no entry to prune when the binary is version 1: its settings come back with the version 2 binary.
@@ -159,12 +177,18 @@ export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatal
     quickCompact: async (source) => (await forId(source.id)).quickCompact(source),
     commands: async (cwd) => (await known()).commands(cwd),
     agents: async (cwd) => (await known()).agents(cwd),
-    models: async (cwd) => (await known()).models(cwd),
+    models: async (cwd) => {
+      const models = await (await known()).models(cwd);
+      const selected = o.profileModel?.();
+      if (!selected || !models.some((m) => m.value === selected)) return models;
+      return models.map((m) => m.value === "default" ? { ...m, profileDefault: true } : m);
+    },
     oneShot: async (r) => (await known()).oneShot!(r),
     // A leftover Aside is looked up in OpenCode: while the server is down that waits for its start (GH-945).
     deferCleanup: (id) => OPENCODE_ID.test(id) && !srv.running(),
     onServerUp: (cb) => void srv.onUp(cb),
     settled: () => (v1.settled?.(), v2.settled?.()),
+    runtimeChanged: () => v1.runtimeChanged!(),
     forget: (id) => (v1.forget?.(id), v2.forget?.(id)),
     settingsChanged: (before, after) => {
       if (after.opencode.path === before.opencode.path) return v1.settingsChanged?.(before, after);

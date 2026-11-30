@@ -200,6 +200,8 @@ export function FileTree({
   onMoved,
   onDeleted,
   onChanged,
+  onChooseUpload,
+  onUploadFiles,
   dirtyUnder,
   handleRef,
   onFilter,
@@ -244,6 +246,8 @@ export function FileTree({
   onDeleted?: (path: string) => void;
   /** Any create, rename, delete or duplicate succeeded (the git marks are read again). */
   onChanged?: () => void;
+  onChooseUpload?: (dir: string) => void;
+  onUploadFiles?: (files: File[], dir: string) => void;
   /** Open files with unsaved edits at or below `path` (the Delete dialog says so). */
   dirtyUnder?: (path: string) => number;
   handleRef?: RefObject<FileTreeHandle | undefined>;
@@ -303,9 +307,12 @@ export function FileTree({
   useEffect(
     () =>
       treeClipboard.onChanged((s, dir) => {
-        if (s === side && Array.isArray(modelRef.current.dirs[dir])) void list(dir);
+        if (s === side && Array.isArray(modelRef.current.dirs[dir])) {
+          void list(dir);
+          onChanged?.();
+        }
       }),
-    [side],
+    [side, onChanged],
   );
 
   // One sequence number per directory: a slow reply of an older read (a reload and a clipboard paste raced)
@@ -624,9 +631,10 @@ export function FileTree({
     const timer = setTimeout(() => setProgress((s) => s && { ...s, cancel: true }), 300);
     let r: TransferResult;
     try {
-      const names = (await client.request<FsListResult>({ type: "fs.list", path: dir, side } as never)).entries.map((e) => e.name);
+      const browserFiles = plan.items.some((item) => item.kind === "browser");
+      const names = (await client.request<FsListResult>({ type: "fs.list", path: dir, side } as never, browserFiles ? { timeoutMs: 20_000, signal: ac.signal } : undefined)).entries.map((e) => e.name);
       r = await runTransfer({
-        send: (m) => client.request(m as never),
+        send: (m) => client.request(m as never, browserFiles ? { timeoutMs: m.type === "fs.writeChunk" ? 155_000 : 20_000, signal: m.type === "fs.delete" ? undefined : ac.signal } : undefined),
         items: plan.items,
         target: { side, dir, names },
         op,
@@ -638,7 +646,7 @@ export function FileTree({
           ),
       });
     } catch (e) {
-      r = { done: [], moved: [], skipped: [], linksSkipped: 0, kept: [], failed: [], error: { code: (e as RequestError).code ?? "", message: (e as Error).message, name: "" } };
+      r = { done: [], moved: [], skipped: [], linksSkipped: 0, kept: [], failed: [], ...(ac.signal.aborted ? { cancelled: true } : { error: { code: (e as RequestError).code ?? "", message: (e as Error).message, name: "" } }) };
     }
     clearTimeout(timer);
     abort.current = undefined;
@@ -680,7 +688,10 @@ export function FileTree({
   async function transferOs(raw: ReturnType<typeof rawItems>, folders: boolean, dir: string) {
     const { items, osFolders } = await browserItems(raw, folders);
     const warn = osFolders ? tr("files.paste.osFolder") : undefined;
-    if (items.length) await transfer(items, "copy", dir, warn);
+    const files = onUploadFiles ? items.flatMap((item) => item.kind === "browser" && !item.isDir && item.items[0]?.file ? [item.items[0].file] : []) : [];
+    if (files.length) onUploadFiles?.(files, dir);
+    const remaining = files.length ? items.filter((item) => item.isDir) : items;
+    if (remaining.length) await transfer(remaining, "copy", dir, warn);
     else if (warn) setOpError(warn);
   }
   const clipItem = (c: NonNullable<typeof clip>): Item => ({ kind: "daemon", name: c.name, isDir: c.isDir, side: c.side, path: c.path });
@@ -776,6 +787,8 @@ export function FileTree({
         return void startNew(path, false);
       case "newFolder":
         return void startNew(path, true);
+      case "upload":
+        return onChooseUpload?.(path);
       case "open":
         return onOpen(path, { pinned: true, focusEditor: true });
       case "openTab":
@@ -921,7 +934,7 @@ export function FileTree({
       )}
       {progress && (
         <div role="status" className="flex items-center gap-2 px-2 py-1 text-muted-foreground" data-testid="tree-paste-progress">
-          <span className="min-w-0 flex-1 truncate">{tr("files.paste.progress", { files: progress.p.files, totalFiles: progress.p.totalFiles, bytes: mb(progress.p.bytes), totalBytes: mb(progress.p.totalBytes) })}</span>
+          <span className="min-w-0 flex-1 truncate">{progress.p.waiting ? tr("files.upload.waiting") : tr("files.paste.progress", { files: progress.p.files, totalFiles: progress.p.totalFiles, bytes: mb(progress.p.bytes), totalBytes: mb(progress.p.totalBytes) })}</span>
           {progress.cancel && (
             <button type="button" className="shrink-0 cursor-pointer rounded-sm px-2 py-0.5 text-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring max-md:h-11" onClick={() => abort.current?.abort()} data-testid="tree-paste-cancel">
               {tr("files.paste.cancel")}
@@ -1086,7 +1099,7 @@ export function FileTree({
             data-testid="tree-menu"
             finalFocus={() => (movedFocus.current ? false : (rowEl(root.current, menuTarget.kind === "root" ? tabPath : menuTarget.entry.path) ?? true))}
           >
-            {treeMenuSections(menuTarget, MAC, !!onViewer, !!onShowGraph, !!onOpenTab, !!clip, external ? externalEntries({ isDir: menuTarget.kind !== "file", editors: external.editors, local: side === LOCAL_SIDE }) : []).map((section, i) => (
+            {treeMenuSections(menuTarget, MAC, !!onViewer, !!onShowGraph, !!onOpenTab, !!clip, external ? externalEntries({ isDir: menuTarget.kind !== "file", editors: external.editors, local: side === LOCAL_SIDE }) : [], !!onChooseUpload).map((section, i) => (
                 <div key={i} role="none">
                   {i > 0 && <ContextMenu.Separator className="-mx-1 my-1 h-px bg-border" />}
                   {section.map((x) => (

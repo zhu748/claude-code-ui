@@ -233,6 +233,23 @@ describe("OS files (GH-555)", () => {
     expect(Buffer.from((w.fs.b!.get("/b/h.txt") as { data: string }).data, "base64").toString()).toBe("hello");
     expect(w.fs.b!.get("/b/dir/e.txt")).toEqual(file(""));
   });
+
+  it("verifies a dropped folder's written chunk after its acknowledgement is lost", async () => {
+    const w = world({ b: { "/b": { kind: "dir" } } });
+    const items: Item[] = [{ kind: "browser", name: "folder", isDir: true, items: [
+      { rel: "", kind: "dir", size: 0 }, { rel: "x", kind: "file", size: 3, file: new File(["abc"], "x") },
+    ] }];
+    const send: Send = async (message) => {
+      const result = await w.send(message);
+      if (message.type === "fs.writeChunk") throw new Error("disconnected");
+      return result as never;
+    };
+    const result = await runTransfer({ send, items, target: { side: "b", dir: "/b", names: [] }, op: "copy", resolve: keep });
+    expect(result.done).toEqual(["/b/folder"]);
+    expect(w.fs.b!.get("/b/folder/x")).toEqual(file("abc"));
+    expect(w.types("fs.writeChunk")).toHaveLength(1);
+    expect(w.types("fs.readChunk")).toHaveLength(1);
+  });
 });
 
 describe("runTransfer per-item failure (GH-757)", () => {

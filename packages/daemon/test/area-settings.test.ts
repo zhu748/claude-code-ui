@@ -13,9 +13,11 @@ const setup = (sameHost: boolean) => {
   const claudeLoginChanged = vi.fn();
   const ctx: SettingsAreaContext = {
     appSettings,
+    allowCliBypass: false,
     secrets,
     jira: {} as never,
     settingsReply: (settings = appSettings.get()) => ({ settings, claudeAccounts: secrets.claudeAccounts() }),
+    broadcast: (message) => void sent.push(message),
     broadcastSettings: (settings = appSettings.get()) => void sent.push({ type: "settings_changed", settings, claudeAccounts: secrets.claudeAccounts() } as ServerMessage),
     testAccount: vi.fn(),
     applyAccountToken: vi.fn(),

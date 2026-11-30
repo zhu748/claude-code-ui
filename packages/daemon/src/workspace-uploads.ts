@@ -1,0 +1,279 @@
+import { createHash } from "node:crypto";
+import { constants, linkSync, lstatSync, renameSync, statSync, type BigIntStats } from "node:fs";
+import { mkdir, open, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { CHUNK_BYTES, CHUNKED_UPLOAD_ID, fileNameError, MIN_WORKSPACE_UPLOAD_CHUNK_BYTES, type ChunkedUploadAction, type WorkspaceUploadResult } from "@claude-ui/protocol";
+import { OPEN_READ, OPEN_WRITE, real, sameFile } from "./fd-check.ts";
+import type { FsOpResult, FsOpsContext } from "./fs-ops.ts";
+
+export const WORKSPACE_UPLOAD_PART = /^\.claude-ui-upload-[a-f0-9]{32}\.part$/i;
+const TTL_MS = 24 * 60 * 60_000;
+const codeOf = (err: unknown) => (err as NodeJS.ErrnoException).code;
+const identity = (st: BigIntStats) => `${st.dev}:${st.ino}`;
+
+type Job = {
+  dir: string;
+  dirIdentity: string;
+  name: string;
+  size: number;
+  chunkBytes: number;
+  offset: number;
+  digest: string;
+  updated: number;
+  stageIdentity?: string;
+  publishing?: string;
+  result?: string;
+};
+
+class UploadError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+const safeName = (name: unknown) => {
+  if (typeof name !== "string") throw new UploadError("bad_name", "A name is required.");
+  const problem = fileNameError(name, process.platform === "win32");
+  if (problem || WORKSPACE_UPLOAD_PART.test(name)) throw new UploadError("bad_name", problem ?? "This name is reserved for uploads.");
+  return name;
+};
+
+function statEntry(path: string) {
+  try {
+    return lstatSync(path, { bigint: true });
+  } catch (err) {
+    if (codeOf(err) !== "ENOENT") throw err;
+  }
+}
+
+type UploadRequest = { path: string; id: string } & ChunkedUploadAction;
+
+export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, "allowed" | "busy">, beforeReplace: (path: string) => void, now = Date.now, removeEmptyDir?: (dir: string) => Promise<void>) {
+  const operations = new Map<string, Promise<unknown>>();
+  const record = (id: string) => join(stateDir, `${id}.json`);
+  const staging = (job: Job, id: string) => join(job.dir, `.claude-ui-upload-${id}.part`);
+
+  function serial<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const next = (operations.get(id) ?? Promise.resolve()).catch(() => {}).then(run);
+    operations.set(id, next);
+    return next.finally(() => {
+      if (operations.get(id) === next) operations.delete(id);
+    });
+  }
+
+  async function load(id: string): Promise<Job | undefined> {
+    try {
+      return JSON.parse(await readFile(record(id), "utf8")) as Job;
+    } catch (err) {
+      if (codeOf(err) !== "ENOENT") throw err;
+    }
+  }
+
+  async function save(id: string, job: Job) {
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    const next = record(id) + ".next";
+    await writeFile(next, JSON.stringify({ ...job, updated: now() }), { mode: 0o600, flush: true });
+    await rename(next, record(id));
+  }
+
+  function checkDir(job: Job) {
+    if (fs.allowed(job.dir) !== job.dir || real(job.dir) !== job.dir || identity(statSync(job.dir, { bigint: true })) !== job.dirIdentity) {
+      throw new UploadError("path_not_allowed", "The upload directory moved or is no longer allowed.");
+    }
+  }
+
+  async function removeStage(job: Job, id: string) {
+    if (!job.stageIdentity) return;
+    try {
+      checkDir(job);
+    } catch (err) {
+      if (err instanceof UploadError || codeOf(err) === "ENOENT") return;
+      throw err;
+    }
+    const part = staging(job, id);
+    const found = statEntry(part);
+    if (found?.isFile() && identity(found) === job.stageIdentity) await unlink(part);
+  }
+
+  async function forget(job: Job, id: string) {
+    await removeStage(job, id);
+    if (!job.result && real(job.dir) === job.dir) await removeEmptyDir?.(job.dir);
+    for (const path of [record(id) + ".next", record(id)]) {
+      await unlink(path).catch((err) => {
+        if (codeOf(err) !== "ENOENT") throw err;
+      });
+    }
+  }
+
+  async function stage(job: Job, id: string) {
+    const part = staging(job, id);
+    checkDir(job);
+    if (!job.stageIdentity) {
+      // After a restart between file creation and saving its identity, the exclusive file is still empty.
+      const old = statEntry(part);
+      if (old && (!old.isFile() || old.size !== 0n || old.nlink !== 1n || old.uid !== BigInt(process.getuid?.() ?? Number(old.uid)))) {
+        throw new UploadError("upload_changed", "The upload's temporary file changed.");
+      }
+      const fh = await open(part, old ? OPEN_WRITE : OPEN_WRITE | constants.O_CREAT | constants.O_EXCL, 0o600);
+      try {
+        if (!sameFile(fh.fd, part)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
+        job.stageIdentity = identity(await fh.stat({ bigint: true }));
+        await save(id, job);
+      } finally {
+        await fh.close();
+      }
+    }
+    return part;
+  }
+
+  const result = (job: Job): WorkspaceUploadResult => ({ offset: job.offset, digest: job.digest, ...(job.result && { path: job.result }) });
+
+  function publishedPath(job: Job) {
+    if (!job.publishing || !job.stageIdentity) return;
+    const path = join(job.dir, safeName(job.publishing));
+    const entry = statEntry(path);
+    if (entry?.isFile() && identity(entry) === job.stageIdentity) return path;
+  }
+
+  async function finish(job: Job, id: string, msg: Extract<UploadRequest, { action: "finish" }>) {
+    if (job.offset !== job.size) throw new UploadError("upload_offset", "The upload is incomplete.");
+    // A lost reply or daemon restart after publishing still returns the original receipt.
+    const published = publishedPath(job);
+    if (published) {
+      job.result = published;
+    } else {
+      const name = safeName(msg.name ?? job.name);
+      const target = join(job.dir, name);
+      const part = await stage(job, id);
+      const fh = await open(part, OPEN_READ);
+      try {
+        const st = await fh.stat({ bigint: true });
+        if (!sameFile(fh.fd, part) || !st.isFile() || identity(st) !== job.stageIdentity || st.size !== BigInt(job.size)) {
+          throw new UploadError("upload_changed", "The upload's temporary file changed.");
+        }
+        job.publishing = name;
+        await save(id, job);
+        checkDir(job);
+        if (!sameFile(fh.fd, part)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
+        const existing = statEntry(target);
+        if (msg.replace === true && existing?.isFile()) {
+          if (fs.busy(target)) throw new UploadError("in_use", "The upload destination is in use.");
+          beforeReplace(target);
+          renameSync(part, target);
+        } else {
+          // Exclusive and atomic. A concurrently created name (including a symlink) is preserved.
+          linkSync(part, target);
+        }
+        job.result = target;
+      } finally {
+        await fh.close();
+      }
+    }
+    await save(id, job);
+    await removeStage(job, id);
+    return result(job);
+  }
+
+  async function request(msg: UploadRequest): Promise<FsOpResult<WorkspaceUploadResult>> {
+    if (typeof msg.id !== "string" || !CHUNKED_UPLOAD_ID.test(msg.id) || typeof msg.path !== "string") return { code: "bad_request", message: "A valid upload ID and directory are required." };
+    const { id } = msg;
+    return serial(id, async () => {
+      try {
+        const dir = fs.allowed(msg.path);
+        if (!dir) throw new UploadError("path_not_allowed", "The upload directory is no longer allowed.");
+        let job = await load(id);
+        if (job && job.dir !== dir) throw new UploadError("path_not_allowed", "The upload belongs to another directory.");
+        if (msg.action === "cancel") {
+          if (job) {
+            checkDir(job);
+            if (job.result) return result(job);
+            const published = publishedPath(job);
+            if (published) {
+              job.result = published;
+              await save(id, job);
+              await removeStage(job, id);
+              return result(job);
+            }
+            await forget(job, id);
+          }
+          return { offset: 0, digest: "" };
+        }
+        if (msg.action === "begin") {
+          const name = safeName(msg.name);
+          if (!Number.isSafeInteger(msg.size) || msg.size < 0) throw new UploadError("bad_request", "The upload size is invalid.");
+          const chunkBytes = msg.chunkBytes ?? CHUNK_BYTES;
+          if (!Number.isSafeInteger(chunkBytes) || chunkBytes < MIN_WORKSPACE_UPLOAD_CHUNK_BYTES || chunkBytes > CHUNK_BYTES) throw new UploadError("bad_request", "The upload chunk size is invalid.");
+          if (!job) {
+            const st = statSync(dir, { bigint: true });
+            if (!st.isDirectory()) throw new UploadError("not_a_dir", "The upload destination is not a directory.");
+            job = { dir, dirIdentity: identity(st), name, size: msg.size, chunkBytes, offset: 0, digest: "", updated: now() };
+            await save(id, job);
+          }
+          if (job.name !== name || job.size !== msg.size || (job.chunkBytes ?? CHUNK_BYTES) !== chunkBytes) throw new UploadError("upload_mismatch", "This upload ID belongs to another file.");
+          checkDir(job);
+          return result(job);
+        }
+        if (!job) throw new UploadError("upload_missing", "The upload has expired or was cancelled.");
+        checkDir(job);
+        if (job.result) return result(job);
+        if (msg.action === "finish") return await finish(job, id, msg);
+        if (msg.action !== "chunk") throw new UploadError("bad_request", "Unknown upload action.");
+        if (!Number.isSafeInteger(msg.offset) || msg.offset < 0) throw new UploadError("bad_request", "The upload offset is invalid.");
+        if (msg.offset !== job.offset) return result(job);
+        const length = Math.min(job.chunkBytes ?? CHUNK_BYTES, job.size - job.offset);
+        if (length === 0 || typeof msg.data !== "string" || msg.data.length !== Math.ceil(length / 3) * 4) {
+          throw new UploadError("bad_request", "The upload chunk has an invalid length.");
+        }
+        const data = Buffer.from(msg.data, "base64");
+        const digest = createHash("sha256").update(job.digest).update(data).digest("hex");
+        if (data.length !== length || digest !== msg.digest) throw new UploadError("upload_checksum", "The upload chunk failed its integrity check.");
+        const part = await stage(job, id);
+        const fh = await open(part, OPEN_WRITE);
+        try {
+          const st = await fh.stat({ bigint: true });
+          if (!sameFile(fh.fd, part) || !st.isFile() || identity(st) !== job.stageIdentity || st.size < BigInt(job.offset)) {
+            throw new UploadError("upload_changed", "The upload's temporary file changed.");
+          }
+          // A partial write or a lost checkpoint is rolled back to the last acknowledged position.
+          if (st.size !== BigInt(job.offset)) await fh.truncate(job.offset);
+          for (let at = 0; at < length;) {
+            const { bytesWritten } = await fh.write(data, at, length - at, job.offset + at);
+            if (!bytesWritten) throw new UploadError("fs_error", "The upload could not be written.");
+            at += bytesWritten;
+          }
+          await fh.datasync();
+          job.offset += length;
+          job.digest = digest;
+          await save(id, job);
+        } finally {
+          await fh.close();
+        }
+        return result(job);
+      } catch (err) {
+        if (err instanceof UploadError) return { code: err.code, message: err.message };
+        const code = codeOf(err);
+        if (code === "EEXIST") return { code: "exists", message: "A file or folder with this name already exists." };
+        if (code === "ENOSPC" || code === "EDQUOT") return { code: "disk_full", message: "The destination has no space left for this upload." };
+        if (code === "EACCES" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") return { code: "no_access", message: "The destination does not allow this upload or does not support publishing it." };
+        return { code: code === "ENOENT" ? "not_found" : "fs_error", message: (err as Error).message };
+      }
+    });
+  }
+
+  async function sweep() {
+    const entries = await readdir(stateDir).catch((err) => {
+      if (codeOf(err) === "ENOENT") return [];
+      throw err;
+    });
+    for (const entry of entries) {
+      const id = entry.endsWith(".json") ? entry.slice(0, -5) : "";
+      if (!CHUNKED_UPLOAD_ID.test(id) || operations.has(id)) continue;
+      await serial(id, async () => {
+        const job = await load(id);
+        if (job && now() - job.updated > TTL_MS) await forget(job, id);
+      }).catch((err) => console.warn("workspace upload cleanup:", (err as Error).message));
+    }
+  }
+
+  return { request, sweep };
+}

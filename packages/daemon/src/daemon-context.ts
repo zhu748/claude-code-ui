@@ -21,6 +21,7 @@ import type { ServerResponse } from "node:http";
 import type { createReplaceUndo } from "./replace.ts";
 import type { FsOpsContext } from "./fs-ops.ts";
 import type { createUploads } from "./uploads.ts";
+import type { createWorkspaceUploads } from "./workspace-uploads.ts";
 import type { FirstSend } from "./first-send.ts";
 import type { createTerminals } from "./terminals.ts";
 import type { createConfig } from "./config.ts";
@@ -36,7 +37,7 @@ import type { listSessions } from "@anthropic-ai/claude-agent-sdk";
 /** Piece of a media file: undefined when it can no longer be read (gone, outside the roots, side stopped). */
 export type MediaRead = (offset: number, length: number) => Promise<MediaReadResult | undefined>;
 /** fs.media capabilities: nonce -> a hub file (canonical path, streamed from disk) or bytes read in pieces (a file at a commit, a side's file), issuing connection, last use. */
-export type MediaEntry = { src: { kind: "file"; path: string } | { kind: "artifact"; named: string; path: string; page: string; confine: string[]; assets: Map<string, { named: string; path: string; type: string }> } | { kind: "page"; named: string; path: string; key: string; root?: string } | { kind: "bytes"; read: MediaRead; mime: string; name: string } | { kind: "sidePage"; page: string; assets: boolean; read: (key: string, offset: number, length: number) => Promise<MediaReadResult | undefined> }; ws: Conn; used: number; live?: Set<ServerResponse> };
+export type MediaEntry = { src: { kind: "file"; path: string } | { kind: "artifact"; named: string; path: string; page: string; confine: string[]; assets: Map<string, { named: string; path: string; type: string }> } | { kind: "page"; named: string; path: string; key: string; root?: string } | { kind: "bytes"; read: MediaRead; mime: string; name: string; download?: boolean } | { kind: "sidePage"; page: string; assets: boolean; read: (key: string, offset: number, length: number) => Promise<MediaReadResult | undefined> }; ws: Conn; used: number; live?: Set<ServerResponse> };
 
 export type DaemonContext = {
   // Roots and paths
@@ -79,6 +80,7 @@ export type DaemonContext = {
   replaceUndo: ReturnType<typeof createReplaceUndo>;
   /** The upload folders; `fs.read` also reads a visualize file there. */
   uploads: ReturnType<typeof createUploads>;
+  workspaceUploads: ReturnType<typeof createWorkspaceUploads>;
   /** Draft and `once` keys of a first send, for an idempotent retry (first-send.ts). */
   firstSend: FirstSend;
   terminals: ReturnType<typeof createTerminals>;
@@ -92,6 +94,7 @@ export type DaemonContext = {
   jira: ReturnType<typeof createJira>;
   /** The `settings.get` reply: the settings, the daemon, which Jira origins have a saved token (never a token). */
   settingsReply(settings?: Settings): object;
+  allowCliBypass: boolean;
   broadcastSettings(settings?: Settings): void;
   /** `claude.account.test`: one CLI run per account at a time. */
   testAccount(id: string, token: string, env: NodeJS.ProcessEnv): Promise<ReturnType<typeof testOutcome>>;

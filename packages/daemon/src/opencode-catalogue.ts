@@ -11,7 +11,7 @@ import { createOpenCodeMcpConfig } from "./opencode-config-mcp.ts";
 import { createOpenCodeSkillsConfig } from "./opencode-config-skills.ts";
 import { createOpenCodePluginsConfig } from "./opencode-config-plugins.ts";
 import { checkLogin, listProviders, loginError } from "./opencode-providers.ts";
-import { createOpenCodeServer, OpenCodeError, OpenCodeHttpError, type OpenCodeServer } from "./opencode-server.ts";
+import { createOpenCodeServer, OpenCodeError, OpenCodeHttpError, type OpenCodeServer, type OpenCodeServerOpts } from "./opencode-server.ts";
 import { capOf, fitCap, writeDigestFiles } from "./quick-compact.ts";
 import { oc1DigestEvents, openCode1Summarise, openCodeDigestDir } from "./quick-compact-opencode.ts";
 import { configDir } from "./token.ts";
@@ -31,6 +31,11 @@ const OPENCODE_RESTART_BUSY = "OpenCode is busy: a turn runs, a login waits or a
 const PROVIDERS_BROKEN_BUSY = "OpenCode's provider list is broken. It is reloaded when no OpenCode turn runs: press Retry then.";
 
 export type OpenCodeCatalogueOpts = {
+  runtime?: OpenCodeServerOpts["runtime"];
+  profileModel?: () => string | undefined;
+  approval?: () => "dontAsk" | "bypassPermissions" | undefined;
+  runtimeHeld?: () => boolean;
+  onRuntimeReload?: () => void;
   /** Test seam: `command` replaces the PATH lookup of `opencode` (argv prefix), `env` is added to the OpenCode child's environment. */
   server?: { command?: string[]; env?: () => NodeJS.ProcessEnv; startTimeoutMs?: number; /** The server to use instead of a new one (opencode-catalogues.ts shares one between both adapters). */ instance?: OpenCodeServer; /** How long `session.list` waits for OpenCode (default 3 s). */ listWaitMs?: number; /** How long the MCP servers dialog waits for OpenCode before it shows the servers as pending (default 3 s). */ mcpWaitMs?: number };
   /** How OpenCode reaches the daemon's MCP route (the route itself stays in server.ts). */
@@ -87,7 +92,7 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
   let openCodeRestarts = 0;
   let openCodeRestart: Promise<void> | undefined;
   /** A restart of OpenCode's server now would lose a turn, an OAuth login or a session creation. */
-  const openCodeHeld = () => openCodeBusy() || oauthWaits.size > 0 || openCodeCreating > 0 || mcpAuth.size > 0;
+  const openCodeHeld = () => openCodeBusy() || oauthWaits.size > 0 || openCodeCreating > 0 || mcpAuth.size > 0 || o.runtimeHeld?.() === true;
   /** Stops OpenCode's server (the next request starts it again; open sessions resync on the new event stream) and drops its cached limits. One at a time. */
   const restartOpenCode = () =>
     (openCodeRestart ??= (async () => {
@@ -101,6 +106,17 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
    * the other reloads: the change stays pending and is retried when a turn ends and every 30 s (folder-reload.ts). A stopped server reads the files when it starts.
    */
   const globalReloads = createFolderReloads({ all: true, reload: async () => !openCode.running() || (!openCodeHeld() && (await restartOpenCode(), true)), changed: (kind, cwd) => ctx.broadcast({ type: "config.changed", kind, cwd }) });
+  const runtimeReloads = createFolderReloads({
+    reload: async () => {
+      if (openCodeHeld() || (openCode.starting() && !openCode.running())) return false;
+      if (openCode.running()) await restartOpenCode();
+      else openCodeEngine.dropLimits();
+      o.onRuntimeReload?.();
+      ctx.broadcast({ type: "opencode.providersChanged" });
+      return true;
+    },
+    changed: () => {},
+  });
   /**
    * OpenCode's model list. Only a read that still answers 499 after the folder's instance was disposed means the provider state is broken server-wide
    * (nothing else clears it): then OpenCode's server restarts, unless a turn, an OAuth login or a session creation would be lost. A refused or failed
@@ -441,7 +457,8 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
       }
     },
     // A model refresh held back by a running OpenCode session no longer waits for it.
-    settled: () => (void flushProviders(), reloads.settled(), globalReloads.settled()),
+    settled: () => (void flushProviders(), reloads.settled(), globalReloads.settled(), runtimeReloads.settled()),
+    runtimeChanged: () => runtimeReloads.request("", ["models"]),
     // The session's data was deleted outside the daemon (dropGone): without this the entry answers isLocal/knownIds forever.
     forget: (id) => void openCodeMeta.delete(id),
     settingsChanged: (before: Settings, next: Settings) => {
@@ -449,6 +466,6 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
       void restartOpenCode().then(() => ctx.broadcast({ type: "opencode.providersChanged" }));
     },
     requests,
-    close: () => (reloads.close(), globalReloads.close(), openCode.close()),
+    close: () => (reloads.close(), globalReloads.close(), runtimeReloads.close(), openCode.close()),
   };
 }

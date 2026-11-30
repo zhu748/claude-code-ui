@@ -42,6 +42,26 @@ describe("connect", () => {
     expect(backoffMs(20)).toBe(10_000);
   });
 
+  it("drops a cancelled request before a pending connection can send it", async () => {
+    const messages: string[] = [];
+    const onConnection = (s: ServerSocket) => s.on("message", (data) => messages.push(String(data)));
+    wss.on("connection", onConnection);
+    let opened = false;
+    const c = connect({ url, token: "t0k", onEvent: () => {}, onOpen: () => (opened = true) });
+    const abort = new AbortController();
+    try {
+      const request = c.request({ type: "ping", note: "cancelled-upload-request" }, { signal: abort.signal, timeoutMs: 5000 });
+      abort.abort();
+      await expect(request).rejects.toMatchObject({ name: "AbortError" });
+      await until(() => opened, 2000);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(messages.some((message) => message.includes("cancelled-upload-request"))).toBe(false);
+    } finally {
+      c.close();
+      wss.off("connection", onConnection);
+    }
+  });
+
   it("reconnects after the socket drops, reports status, runs onOpen again, rejects in-flight requests", async () => {
     const statuses: ConnectionStatus[] = [];
     let opens = 0;

@@ -273,6 +273,7 @@ export function createOpenCode2Catalogue(ctx: CatalogueContext, o: OpenCode2Cata
     requests: login.requests,
     loginBusy: login.busy,
     settled: () => reloads.settled(),
+    runtimeChanged: async () => (engine.dropLimits(), true),
     close: async () => reloads.close(),
     // Listed, created or opened here: not a UUID (the transcript scan's shape), so it is not found by one.
     isLocal: async (id) => meta.has(id),

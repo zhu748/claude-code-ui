@@ -3,6 +3,7 @@ import { Activity, lazy, memo, Suspense, use, useCallback, useEffect, useEffectE
 import { BrainIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, FolderPlusIcon, GitBranchIcon, GitBranchPlusIcon, LoaderCircleIcon, MenuIcon, MonitorIcon, MoonIcon, PanelLeftIcon, PanelRightIcon, RotateCcwIcon, SearchIcon, SettingsIcon, SquareIcon, SquareTerminalIcon, SunIcon, TriangleAlertIcon, UsersIcon, XIcon } from "lucide-react";
 import type {
   ContextUsage,
+  AttachmentOwner,
   CreateResult,
   AgentInfo,
   AgentsResult,
@@ -11,6 +12,7 @@ import type {
   Effort,
   Event,
   FsListResult,
+  FsPathResult,
   FsGrepResult,
   FsReplaceResult,
   FsSearchResult,
@@ -22,7 +24,6 @@ import type {
   Engine,
   EngineCapabilities,
   FsMediaResult,
-  MediaResult,
   ModelInfo,
   ModelsResult,
   Part,
@@ -43,7 +44,6 @@ import type {
   EditsResult,
   ArtifactsResult,
   TodoItem,
-  UploadResult,
   GitRepo,
   GitStatus,
   GitStatusResult,
@@ -54,7 +54,7 @@ import type {
   WorktreeStatusResult,
 } from "@claude-ui/protocol";
 import { rawItems } from "./transfer.ts";
-import { ALL_CAPABILITIES, capabilitiesOf, DEFAULT_ENGINE, engineCapabilities, engineOf, ENGINES, LOCAL_SIDE, isAttention, isPromptImage, MAX_UPLOAD_BYTES, ORCHESTRATION_KEEPWARM, ORCHESTRATION_NOTICE, PERMISSION_MODES, permissionModesFor, quickCompactOf, SESSION_MODES, type AsideOpenResult, type QuickCompactResult, type FsReadResult, type SearchHit, type SettingsResult, type ShellOutputResult, type UpdateCheckResult } from "@claude-ui/protocol";
+import { ALL_CAPABILITIES, capabilitiesOf, DEFAULT_ENGINE, engineCapabilities, engineOf, ENGINES, LOCAL_SIDE, isAttention, isPromptImage, MAX_PROMPT_IMAGE_BYTES, MAX_UPLOAD_BYTES, MEDIA_INLINE_MAX, ORCHESTRATION_KEEPWARM, ORCHESTRATION_NOTICE, PERMISSION_MODES, permissionModesFor, quickCompactOf, SESSION_MODES, type AsideOpenResult, type QuickCompactResult, type FsReadResult, type SearchHit, type SettingsResult, type ShellOutputResult, type UpdateCheckResult } from "@claude-ui/protocol";
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -73,7 +73,7 @@ import { followed } from "./follow.ts";
 import { storedToken } from "./pairing.ts";
 import { createSaveScheduler, createViewCache, idbFactory, tokenHash, type CacheMeta, type CachedView, type Hydrated } from "./view-cache.ts";
 import { connect, type ConnectionStatus, type DaemonHello, type Request, type RequestError } from "./client.ts";
-import { ImageStrip, readDataUrl, readImages } from "./images.tsx";
+import { ImageStrip, readImages } from "./images.tsx";
 import { PastedBlock, pastedBlockId, PasteChips } from "./pasted-text.tsx";
 import { backspaceToken, cleanTitle, collapsePasted, dedupePasteTokens, deleteToken, expandPastes, healDeletion, isLargePaste, nextPasteId, normalizePaste, type Pastes, pasteRefs, pasteTagId, pasteToken, prunePastes, splitPasted, stripPasted, summarizePasted } from "./pasted-text.ts";
 import { OverflowTabs } from "./overflow-tabs.tsx";
@@ -160,7 +160,7 @@ import { showTodoDock, TodoDock } from "./todo-dock.tsx";
 import { baseName, inDir, joinPath, relPath } from "./paths.ts";
 import { EditorSync } from "./editor-sync.ts";
 import { createEditorStore, useEditorStore } from "./editor-store.ts";
-import { entryMention, fileMention, isDirty } from "./files.ts";
+import { entryMention, fileMention, fileSize, isDirty } from "./files.ts";
 import { isEntriesDrag, readEntriesDrag } from "./tree-drag.ts";
 import { defaultRepo, useRepos } from "./repos.ts";
 import { repoProjectKey, setRepoChoice, type RepoList } from "./repo-choice.ts";
@@ -183,7 +183,7 @@ import { KeyTips } from "./key-tip.tsx";
 import { markKeyUsed, resetAllKeyTips } from "./key-tips.ts";
 import { ShortcutsDialog } from "./shortcuts-dialog.tsx";
 import { isImeKey } from "./ime.ts";
-import { OpenProjectDialog } from "./open-project.tsx";
+import { WorkspaceUploads } from "./workspace-uploads.tsx";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger } from "@/components/ui/select";
 import { LabelDialog } from "./label-dialog.tsx";
 import { accountScopeOf, draftStart, lastUsedOf, overridesOf, overridesRequest, sideOfCwd } from "./project-settings.ts";
@@ -201,6 +201,7 @@ import { AgentLinksContext, AgentsButton, inRun, isRunning, NotPromptable, OpenR
 import { loadTabCompact, loadTabGrouping, saveTabCompact, saveTabGrouping, tabGroup, type TabGrouping } from "./tab-grouping.ts";
 import { type Area, type DockArea, type DockSide, PANE_IDS, canMain, type PaneId, activePane, areaOf, flipSide, isAddonPane, loadLayout, loadPaneTabs, movePane, paneLabel, paneTabText, rememberPane, resetLayout, saveLayout, saveTerminalDock, setAddonPaneTitles, useLayout, useMinWidth, withPane, withPanes } from "./layout.ts";
 import { DialogFallback, OnFirstOpen, PaneFallback } from "./lazy-dialog.tsx";
+import type { AttachmentManagerActions } from "./attachment-manager.tsx";
 import { PlanPane } from "./plan-pane.tsx";
 import { PER_CWD, artifactRef, identityOf, isItem, isPaneRef, kindOf, ownerOf, paneTabFor, paneTabTitle, parseRef, partIdOf, pathOf, refOf } from "./pane-ref.ts";
 import { type DockedCommand, type DockedSession, DOCKED_DRAG_TYPE, DockHeader, DropStrip, useAreaDrop, type DropAt, droppedPane, isPaneDrag, PANE_DRAG_TYPE, PaneSlot, usePaneHosts } from "./dock-area.tsx";
@@ -218,6 +219,7 @@ import { askPanel } from "./panel-ask.ts";
 import { useChangesFocus } from "./changes-focus.ts";
 import { applyAddonCss, applyAddonThemes, applyTheme, loadPref, nextPref, type ThemePref } from "./theme.ts";
 import { FIRST_SEND_TIMEOUT_MS, firstSendMarks, maybeTaken, type FirstSendMarks } from "./first-send.ts";
+import type { AttachmentOptions, AttachmentProgress } from "./attachment-upload.ts";
 import { draftToken, rotateDraftToken, uploadOwnerFor, uploadWithRetry, type UploadOwner } from "./upload-owner.ts";
 
 type Client = ReturnType<typeof connect>;
@@ -242,6 +244,8 @@ const AddonPreview = lazy(() => import("./addon-preview.tsx").then((x) => ({ def
 const AddonsDialog = lazy(() => import("./addons-dialog.tsx").then((x) => ({ default: x.AddonsDialog })));
 const CleanupDialog = lazy(() => import("./cleanup-dialog.tsx").then((x) => ({ default: x.CleanupDialog })));
 const CreateWorktreeDialog = lazy(() => import("./create-worktree-dialog.tsx").then((x) => ({ default: x.CreateWorktreeDialog })));
+const OpenProjectDialog = lazy(() => import("./open-project.tsx").then((x) => ({ default: x.OpenProjectDialog })));
+const AttachmentManagerDialog = lazy(() => import("./attachment-manager.tsx").then((x) => ({ default: x.AttachmentManagerDialog })));
 const PairingForm = lazy(() => import("./pairing-form.tsx").then((x) => ({ default: x.PairingForm })));
 const ViewerDialog = lazy(() => import("./viewer-dialog.tsx").then((x) => ({ default: x.ViewerDialog })));
 const FileDialog = lazy(() => import("./file-dialog.tsx").then((x) => ({ default: x.FileDialog })));
@@ -356,7 +360,7 @@ export function App() {
   // The new-session tab's model, mode and effort: here, not in the tab, so the palette can change them too.
   // `mode` is unset until picked: the project's `permissions.defaultMode` (daemon, `defaultMode`) applies.
   const [pick, setDraft] = useState<DraftPick>(NEW_DRAFT);
-  const [defaultMode, setDefaultMode] = useState<PermissionMode>("default");
+  const [cliMode, setCliMode] = useState<{ cwd: string; engine: Engine; mode: PermissionMode }>();
   // GH-722: the daemon setting New sessions > Default permission mode (the Turn on of its recommendation sets it).
   // Modes a new session may start in (session.list): bypassPermissions only when the daemon enables it.
   const [newModes, setNewModes] = useState<PermissionMode[]>(NEW_SESSION_MODES);
@@ -368,6 +372,7 @@ export function App() {
   const lastEngine = settingsView?.lastEngine ?? DEFAULT_ENGINE;
   const sessionsMode = settingsView?.sessionsMode;
   const [openingProject, setOpeningProject] = useState(false);
+  const [attachmentManager, setAttachmentManager] = useState<{ open: boolean; owner: AttachmentOwner & { side?: string }; actions: AttachmentManagerActions }>();
   // MCP servers dialog, on the project (and session) shown when it opened; `server`: opened on that server's detail (palette row).
   // Kept after closing, so the dialog stays mounted for its close and focus return.
   const [mcp, setMcp] = useState<{ open: boolean; cwd: string; sessionId?: string; server?: string }>();
@@ -514,6 +519,8 @@ export function App() {
   const [stale, setStale] = useState<string>();
   const staleDismissed = useRef<string | undefined>(undefined);
   const [status, setStatus] = useState<ConnectionStatus>("reconnecting");
+  const [uploadScope, setUploadScope] = useState<string>();
+  const [uploadReady, setUploadReady] = useState(false);
   // Unpaired: the drafts of this browser go with its token (drafts.ts).
   useEffect(() => {
     if (status !== "unauthorized") return;
@@ -543,7 +550,7 @@ export function App() {
     }
   }, [sidebarWidth]);
   // Model lists per Engine (ADR 0012): see model-catalogue.ts. A list of a folder on a side is per side (that side's OpenCode has its own providers).
-  const catalogue = useMemo(() => createModelCatalogue({ fetch: (engine, cwd) => client.current!.request<ModelsResult>({ type: "models.list", engine, ...(cwd && { cwd }) }).then((r) => r.models) }), []);
+  const catalogue = useMemo(() => createModelCatalogue({ fetch: (engine, cwd) => client.current!.request<ModelsResult>({ type: "models.list", engine, ...(cwd && { cwd, ...sideArg(cwd) }) }).then((r) => r.models) }), [sideArg]);
   // A state tick, not useSyncExternalStore: its sync-lane render would run effects (auto-close) ahead of the subscribe replies of the same connection.
   const [, setCatalogueTick] = useState(0);
   useEffect(() => catalogue.subscribe(() => setCatalogueTick((n) => n + 1)), [catalogue]);
@@ -1055,6 +1062,13 @@ export function App() {
     }
   }
 
+  async function prepareImages(id: string, images: string[], cwd?: string) {
+    if (!images.some((image) => image.length > MEDIA_INLINE_MAX)) return images;
+    const request = client.current!.request;
+    const { stagePromptImages } = await import("./attachment-upload.ts");
+    return stagePromptImages(request, { sessionId: id, ...(cwd && sideArg(cwd)) }, images);
+  }
+
   /** A prompt of the user to session `id`: the bubble shows at once (GH-133); the daemon's user_text replaces it. */
   function sendPrompt(id: string, text: string, images: string[]): Promise<unknown> {
     // Offline, a request would wait for the reconnect with no feedback; the prompt box keeps the text instead.
@@ -1062,7 +1076,8 @@ export function App() {
     const key = pendingKey();
     follows.sent(id);
     setOptimistic((o) => ({ ...o, [id]: addPending(o[id], follows.views()[id], { key, text, images }) }));
-    return client.current!.request<PromptResult | undefined>({ type: "session.prompt", sessionId: id, text, images }).then(
+    const send = (wire: string[]) => client.current!.request<PromptResult | undefined>({ type: "session.prompt", sessionId: id, text, images: wire });
+    return (images.some((image) => image.length > MEDIA_INLINE_MAX) ? prepareImages(id, images, sessionOf(id)?.cwd).then(send) : send(images)).then(
       (r) => {
         // The Engine ran the text as its own command (OpenCode /undo): nothing echoes it, the bubble goes.
         if (r?.local) setOptimistic((o) => dropPending(o, id, key));
@@ -1078,6 +1093,9 @@ export function App() {
   /** Queued messages (GH-77): the daemon holds them; like sendPrompt, nothing waits for a reconnect. */
   function queueRequest<T = unknown>(msg: Request): Promise<T> {
     if (statusRef.current !== "connected") return Promise.reject(new Error(`the daemon is ${statusRef.current}`));
+    if (msg.type === "session.enqueue" && msg.images?.some((image) => image.length > MEDIA_INLINE_MAX)) {
+      return prepareImages(msg.sessionId, msg.images, sessionOf(msg.sessionId)?.cwd).then((images) => client.current!.request<T>({ ...msg, images }, { timeoutMs: 30_000 }));
+    }
     return client.current!.request<T>(msg);
   }
 
@@ -1524,11 +1542,17 @@ export function App() {
       onConfigChanged: (m) => {
         if (m.kind === "addons") return setAddonsRev((n) => n + 1);
         // The Claude login or account changed: the daemon dropped its model list.
-        if (m.kind === "models") return void c.request<ModelsResult>({ type: "models.list" }).then((r) => catalogue.setDaemonList(r.models), () => {});
+        if (m.kind === "models") {
+          setSettingsChanged((n) => n + 1);
+          catalogue.providersChanged(DEFAULT_ENGINE);
+          return void c.request<ModelsResult>({ type: "models.list" }).then((r) => catalogue.setDaemonList(r.models), () => {});
+        }
         setConfigChanged((c) => ({ ...c, [m.cwd]: (c[m.cwd] ?? 0) + 1 }));
         setReloadFailed((f) => nextReloadFailed(f, m.reloadFailed));
       },
       onOpen: (hello) => {
+        setUploadScope(`${hello?.daemonId ?? "legacy"}.${tokenHash(storedToken() ?? "")}`);
+        setUploadReady(true);
         // Clean up tabs (GH-378): every session tab is "loading" until this connection's first list reply. Per-connection resets and the cache-independent
         // requests run now, before the daemon's burst after the hello is handled.
         const gen = follows.opened(hello);
@@ -1576,7 +1600,10 @@ export function App() {
         });
         }
       },
-      onStatus: setStatus,
+      onStatus: (next) => {
+        if (next !== "connected") setUploadReady(false);
+        setStatus(next);
+      },
     });
     client.current = c;
     // Picks up sessions started in the terminal CLI meanwhile.
@@ -1771,7 +1798,13 @@ export function App() {
     let done = false;
     try {
       // The new-session tab (and its draft) stays until the first prompt is taken.
-      const session = await startSession(client.current!.request, unprompted.current, cwd, { ...opts, draft: draftUpload.current }, first, (s) => {
+      const request: Client["request"] = async (msg, options) => {
+        if (msg.type === "session.prompt" && msg.images?.some((image) => image.length > MEDIA_INLINE_MAX)) {
+          return client.current!.request({ ...msg, images: await prepareImages(msg.sessionId, msg.images, cwd) }, options);
+        }
+        return client.current!.request(msg, options);
+      };
+      const session = await startSession(request, unprompted.current, cwd, { ...opts, draft: draftUpload.current }, first, (s) => {
         follows.sent(s.id);
         setInfos((i) => ({ ...i, [s.id]: s }));
         setOptimistic((o) => (o[NEW_TAB] ? { ...o, [NEW_TAB]: o[NEW_TAB].map((p) => ({ ...p, sessionId: s.id })) } : o));
@@ -2271,6 +2304,7 @@ export function App() {
                         onRetryAgents={() => void client.current!.request({ type: "session.agents", cwd: s.cwd, engine: engineOf(s), sessionId: s.id }).catch(() => {})}
                         onEffort={(effort) => configure({ type: "session.setEffort", sessionId: s.id, effort })}
                         onUpload={upload(() => ({ sessionId: s.id }), s.cwd)}
+                        onManageAttachments={(actions) => openAttachmentManager({ sessionId: s.id }, s.cwd, actions)}
                         onPrompt={(text, images) => {
                           // While the /clear runs the message waits: its bubble shows now, it is sent once the tab follows (or the /clear ends without).
                           if (!v.externalTurn && clearing(v, pend)) {
@@ -2300,7 +2334,7 @@ export function App() {
                         onRewind={(userMessageId, mode) =>
                           client.current!.request({ type: "session.rewind", sessionId: s.id, userMessageId, mode })
                         }
-                        onMedia={(partId, index) => client.current!.request<MediaResult>({ type: "session.media", sessionId: s.id, partId, index }).then((r) => r.dataUrl)}
+                        onMedia={(partId, index) => import("./attachment-upload.ts").then(({ readPromptMedia }) => readPromptMedia(client.current!.request, s.id, partId, index))}
                         onFileImage={fileImage}
                         onArtifactPreview={(partId) => client.current!.request<ArtifactPreviewResult>({ type: "artifact.preview", sessionId: s.id, partId })}
                         onArtifactTab={(partId) => (openArtifactTab(s.id, partId), offer("artifactsPane", { artifacts: sessionArtifacts(follows.views()[s.id] ?? v).length, paneSeen: recSeen("artifactsPane") > 0 }, () => showArtifacts(s.id)))}
@@ -2327,9 +2361,10 @@ export function App() {
   // A worktree row's New session starts in that worktree (inside the roots), not only in an added project.
   const startable = [...projects, ...Object.values(worktrees).flatMap((l) => l.filter((w) => !w.outsideRoots).map((w) => w.path))];
   const draftProject = draftCwd && startable.includes(draftCwd) ? draftCwd : projects[0];
-  // GH-430: the side and bottom panel hang off a panel target: the shown session, or on wide screens the new-session tab's project
+  // GH-430: the panels hang off a panel target: the shown session or the new-session tab's project
   // (cwd, DOM position and keys stay the same when its first prompt creates the session, so nothing remounts).
-  const draftHost = lg && draftShown && !!draftProject;
+  const draftHost = draftShown && !!draftProject;
+  const draftFiles = !lg && draftHost && !hosted;
   const target: PanelTarget | undefined = hosted ? { key: hosted.id, cwd: hosted.cwd, sessionId: hosted.id } : draftHost ? { key: NEW_TAB, cwd: draftProject! } : undefined;
   // The panels stay mounted while no tab shows (Focus), so their open files survive.
   const lastTarget = useRef<PanelTarget>(undefined);
@@ -2443,7 +2478,8 @@ export function App() {
   // The Plan pane lists only while the current session has a plan and its home is a dock.
   const available = (p: PaneId) => (isAddonPane(p) ? addonPanes.includes(p) : p === "plan" ? planListed : p === "artifacts" ? artifactsListed : p !== "graph" || isGit);
   /** Narrow: the side column holds every pane. */
-  const areaPanes = (a: DockArea): PaneId[] => (lg ? layout.areas[a] : a === "side" ? [...PANE_IDS, ...addonPanes].filter((p) => areaOf(layout, p) !== "main") : []).filter(available);
+  const narrowPanes: PaneId[] = draftFiles ? ["files"] : [...PANE_IDS, ...addonPanes].filter((p) => areaOf(layout, p) !== "main");
+  const areaPanes = (a: DockArea): PaneId[] => (lg ? layout.areas[a] : a === "side" ? narrowPanes : []).filter(available);
   /** The panes of the area that can be selected: the Terminal tab stays listed, but selects only once the terminal is available. */
   const selectable = (a: DockArea) => areaPanes(a).filter((p) => p !== "terminal" || termAvail);
   const activeOf = (a: DockArea) => activePane(selectable(a), hist, paneTabs[a]);
@@ -2464,7 +2500,7 @@ export function App() {
   // Bottom panel only, this page only: it takes the whole work area.
   const [bottomMax, setBottomMax] = useState(false);
   /** Shown and in sight: a maximized bottom panel hides the side panel, so its panes are not seen. */
-  const inSight = (p: PaneId) => (areaOf(layout, p) === "main" ? kindOf(activeId ?? "") === p && (lg || pane === "session") : shows(p) && !(bottomMax && lg && areaOf(layout, p) === "side"));
+  const inSight = (p: PaneId) => (draftFiles && p === "files" ? pane === "files" : areaOf(layout, p) === "main" ? kindOf(activeId ?? "") === p && (lg || pane === "session") : shows(p) && !(bottomMax && lg && areaOf(layout, p) === "side"));
   const sideEmpty = lg && areaPanes("side").length === 0 && dockedHere("side").length === 0;
   // The terminal stays mounted (hidden) while another pane of its open area is selected, so switching tabs keeps it as it was.
   const termHome = areaOf(layout, "terminal");
@@ -2521,7 +2557,7 @@ export function App() {
   /** Selects the pane and, on wide screens, opens its area. */
   const reveal = (p: Pane) => {
     setPane(p);
-    if (p === "session") return;
+    if (p === "session" || (p === "files" && draftFiles)) return;
     const a = areaOf(layout, p);
     // Main home: the tab of the current session. Plan opens on wide screens only (narrow: the switcher), Files and Git graph everywhere.
     if (a === "main") return void (p === "plan" || p === "artifacts" ? lg && currentId && isSession(currentId) && openPaneTab(refOf({ kind: p, owner: currentId })) : (p === "files" || p === "graph") && showKind(p));
@@ -2806,6 +2842,7 @@ export function App() {
   };
   /** The narrow pane switcher: Plan with its home in the main area shows the plan tab; a plan tab is left by picking another pane. */
   const switchPane = (p: Pane) => {
+    if (draftFiles && p === "files") return selectPane(p);
     if (p !== "session" && areaOf(layout, p) === "main") return paneRef?.kind === p ? setPane("session") : isAddonPane(p) ? (mainTab(p) ? openPaneTab(mainTab(p)!) : undefined) : p === "plan" ? showPlan() : p === "artifacts" ? showArtifacts() : p === "terminal" ? showTerminal() : showKind(p as "files" | "graph");
     if (p === "session" && paneRef) return open(paneRef.owner);
     selectPane(p);
@@ -2816,10 +2853,18 @@ export function App() {
   }, [shows("graph"), panelCwd]);
   const colors = useMemo(() => avatarColors(projects), [projects]);
   const ThemeIcon = { system: MonitorIcon, light: SunIcon, dark: MoonIcon }[theme];
-  const upload = (owner: () => UploadOwner, uploadCwd?: string, rotate: () => void = () => {}) => async (file: File) => {
-    const data = (await readDataUrl(file)).replace(/^data:[^,]*,/, "");
-    // The session's side keeps the file: its Claude reads it there.
-    return uploadWithRetry(async (o) => (await client.current!.request<UploadResult>({ type: "fs.upload", name: file.name, data, ...o, ...(uploadCwd && { cwd: uploadCwd }) })).path, owner, rotate);
+  const openAttachmentManager = (owner: UploadOwner, cwd: string | undefined, actions: AttachmentManagerActions) =>
+    setAttachmentManager({ open: true, owner: { ...owner, ...(cwd && { cwd, ...sideArg(cwd) }) }, actions });
+  const upload = (owner: () => UploadOwner, uploadCwd?: string, rotate: () => void = () => {}) => async (file: File, options?: AttachmentOptions) => {
+    let selected = owner();
+    const request = client.current!.request;
+    const destination = uploadCwd ? { cwd: uploadCwd, ...sideArg(uploadCwd) } : {};
+    const { uploadAttachment } = await import("./attachment-upload.ts");
+    return uploadWithRetry((target) => uploadAttachment(request, { ...destination, ...target }, file, { ...options, resumeScope: uploadScope }), () => selected, () => {
+      const current = owner();
+      if ("draft" in current && "draft" in selected && current.draft === selected.draft) rotate();
+      selected = owner();
+    });
   };
   // Stable: a chat image reloads when its loader changes.
   const fileImage = useCallback((path: string, cwd: string) => client.current!.request<FsMediaResult>({ type: "fs.media", path, ...sideArg(cwd) }).then((m) => m.url), [sideArg]);
@@ -3161,15 +3206,17 @@ export function App() {
   // Project settings (GH-894): the draft's project may set Engine, model and effort of a new session.
   const draftOverrides = overridesOf(settingsView?.projectOverrides, cwdSides, draftProject, worktrees);
   // Under the overrides, the Project's last choice (daemon Settings projects.lastUsed), then the global last Engine.
-  const start = draftStart(draftOverrides, lastEngine, pick, lastUsedOf(settingsView?.projectLastUsed, cwdSides, draftProject, worktrees));
-  const draftEngine = start.engine;
+  const lastChoice = lastUsedOf(settingsView?.projectLastUsed, cwdSides, draftProject, worktrees);
+  const draftEngine = draftStart(draftOverrides, lastEngine, pick, lastChoice).engine;
+  const profileDefault = modelsOf(draftEngine, draftProject).some((m) => m.value === "default" && m.profileDefault);
+  const start = draftStart(draftOverrides, lastEngine, pick, lastChoice && profileDefault ? { ...lastChoice, model: undefined } : lastChoice);
   const engineEntry = enginesOf(draftProject).find((e) => e.engine === draftEngine);
   // An Engine whose modes include auto (it depends on the model): the start modes follow the model and the daemon config; another: the modes it lists.
   const modesFor = (engine: Engine, model: string) => {
     const row = enginesOf(draftProject).find((e) => e.engine === engine);
     const modes = row && engineCapabilities(row).permissionModes;
     if (row && !modes!.includes("auto")) return row.permissionModes;
-    return permissionModesFor({ modes, allowBypass: newModes.includes("bypassPermissions"), supportsAuto: modelsOf(engine, draftProject).some((m) => m.value === model && m.supportsAutoMode) });
+    return permissionModesFor({ modes, allowBypass: (row?.permissionModes ?? newModes).includes("bypassPermissions"), supportsAuto: modelsOf(engine, draftProject).some((m) => m.value === model && m.supportsAutoMode) });
   };
   const draftModes = modesFor(draftEngine, start.model);
   // The model list of an Engine is fetched the first time a session or the draft of it shows (Claude's came with the connection).
@@ -3194,7 +3241,9 @@ export function App() {
     if (shownEngine && status === "connected") catalogue.load(sourceOf(shownEngine, shownCwd));
   }, [shownEngine, shownCwd, status, shownList]); // a provider change drops the list: fetched again
   // The settings default applies only where the draft's model offers it (auto needs support); else Ask.
-  const draft: StartOptions = { ...pick, engine: draftEngine, model: start.model, effort: start.effort, mode: pick.mode ?? draftStartMode(draftModes, defaultMode) };
+  const defaultMode = cliMode?.cwd === draftProject && cliMode?.engine === draftEngine ? cliMode.mode : "default";
+  const openCodeMode = draftEngine === "opencode" && (defaultMode === "dontAsk" || defaultMode === "bypassPermissions") && draftModes.includes(defaultMode) ? defaultMode : undefined;
+  const draft: StartOptions = { ...pick, engine: draftEngine, model: start.model, effort: start.effort, mode: pick.mode ?? openCodeMode ?? draftStartMode(draftModes, defaultMode), useDefaultMode: pick.mode === undefined };
   // A model without auto support takes the draft out of auto mode, like the daemon does for a session.
   const changeDraft = (d: StartOptions) => {
     if (d.engine !== draft.engine) {
@@ -3218,12 +3267,12 @@ export function App() {
   useEffect(() => {
     if (!draftShown || !draftProject || status !== "connected") return;
     let stale = false;
-    client.current!.request<DefaultModeResult>({ type: "session.defaultMode", cwd: draftProject }).then(
-      (r) => !stale && setDefaultMode(r.mode ?? "default"),
+    client.current!.request<DefaultModeResult>({ type: "session.defaultMode", cwd: draftProject, ...(draftEngine !== DEFAULT_ENGINE && { engine: draftEngine }), ...sideArg(draftProject) }).then(
+      (r) => !stale && setCliMode({ cwd: draftProject, engine: draftEngine, mode: r.mode ?? "default" }),
       () => {},
     );
     return () => void (stale = true);
-  }, [draftShown, draftProject, status, draftOverrides.mode]);
+  }, [draftShown, draftProject, draftEngine, status, draftOverrides.mode, settingsChanged, sideArg]);
   const project = draftShown ? draftProject : shown?.cwd;
   const projectSession = draftShown ? undefined : shown?.id;
   const openMcp = (server?: string) => project && setMcp({ open: true, cwd: project, sessionId: projectSession, server });
@@ -3603,7 +3652,7 @@ export function App() {
   useEffect(() => {
     if (status === "unauthorized") return;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.defaultPrevented || isImeKey(e) || document.querySelector('[aria-modal="true"]')) return;
+      if (e.defaultPrevented || isImeKey(e) || openingProject || document.querySelector('[aria-modal="true"]')) return;
       const isPalette = [specOf("palette.open"), specOf("palette.alt")].some((k) => k && matchesKey(k, e));
       const c = isPalette ? undefined : shortcutFor(latestCommands.current, e);
       if (!isPalette && !c) return;
@@ -3616,7 +3665,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [status]);
+  }, [status, openingProject]);
 
   // Prefix key (tmux): runs in the capture phase, so the key after the prefix reaches no prompt box, terminal or other handler.
   useEffect(() => {
@@ -3625,7 +3674,7 @@ export function App() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const disarm = () => ((armed = undefined), setPrefixOn(false));
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (document.querySelector('[aria-modal="true"]') || isImeKey(e)) return armed !== undefined ? disarm() : undefined;
+      if (openingProject || document.querySelector('[aria-modal="true"]') || isImeKey(e)) return armed !== undefined ? disarm() : undefined;
       const spec = specOf("leader");
       const r = leaderStep(armed, e, Date.now(), !!spec && matchesKey(spec, e));
       if (r.armedAt !== armed) {
@@ -3649,7 +3698,7 @@ export function App() {
       window.removeEventListener("keydown", onKey, true);
       clearTimeout(timer);
     };
-  }, [status]);
+  }, [status, openingProject]);
 
   const prompted = useMemo(() => promptedIds(optimistic, views), [optimistic, views]);
 
@@ -3853,6 +3902,7 @@ export function App() {
     <AvatarColors value={colors}>
     <SideLabel value={sideOf.badge}>
     <SideState value={sideState}>
+    <WorkspaceUploads scope={uploadScope} client={uploadReady && status === "connected" ? client.current : undefined}>
     {previewHash && status !== "unauthorized" ? (
       <Suspense fallback={null}>
         <AddonPreview onBack={() => (history.replaceState(null, "", location.pathname + location.search), setPreviewHash(false))} />
@@ -3943,12 +3993,12 @@ export function App() {
           <IconButton className="max-sm:hidden" label={tr("app.main.themeLabel", { theme: tr(`app.main.theme.${theme}`) })} onClick={() => setTheme(nextPref)} testId="theme-toggle">
             <ThemeIcon />
           </IconButton>
-          {panelHost && (
+          {panelHost && !draftFiles && (
             <IconButton className="max-lg:hidden aria-expanded:bg-transparent aria-expanded:text-faint aria-expanded:shadow-none aria-expanded:hover:bg-accent aria-expanded:hover:text-foreground" label={sideEmpty ? tr("app.main.noSidePanes") : withKey(tr("app.main.toggleSidePanel"), specOf("panel.toggle"))} disabled={sideEmpty} expanded={panel && !sideEmpty} controls="side-panel" onClick={() => (setBottomMax(false), setPanel((v) => !v))} testId="panel-toggle" command="panel.toggle">
               {layout.side === "left" ? <PanelLeftIcon /> : <PanelRightIcon />}
             </IconButton>
           )}
-          {panelHost && (
+          {panelHost && !draftFiles && (
             <IconButton className={`max-lg:hidden ${QUIET_PRESSED}`} label={withKey(tr("app.main.toggleTerminal"), specOf("terminal.toggle"))} pressed={inSight("terminal")} onClick={toggleTerminal} testId="terminal-toggle-titlebar" command="terminal.toggle">
               <SquareTerminalIcon />
             </IconButton>
@@ -4212,9 +4262,9 @@ export function App() {
             </div>
           ) : (
             <>
-              {hosted ? (
+              {hosted || draftFiles ? (
                 <div className="flex min-w-0 items-center gap-1 lg:hidden">
-                  <PaneTabs panes={["session", "changes", "files", ...(isGit ? (["graph"] as const) : []), "terminal", ...(panelPlan ? (["plan"] as const) : []), ...(panelHasArtifacts ? (["artifacts"] as const) : []), ...addonPanes]} value={paneRef && pane === "session" ? (paneRef.kind === "file" || paneRef.kind === "artifact" ? "session" : paneRef.kind) : pane === "graph" && !isGit ? "files" : pane} onChange={switchPane} changes={changeCount} />
+                  <PaneTabs panes={draftFiles ? ["session", "files"] : ["session", "changes", "files", ...(isGit ? (["graph"] as const) : []), "terminal", ...(panelPlan ? (["plan"] as const) : []), ...(panelHasArtifacts ? (["artifacts"] as const) : []), ...addonPanes]} value={paneRef && pane === "session" ? (paneRef.kind === "file" || paneRef.kind === "artifact" ? "session" : paneRef.kind) : pane === "graph" && !isGit ? "files" : pane} onChange={switchPane} changes={changeCount} />
                 </div>
               ) : (
                 loadingMain && <div className="h-7 shrink-0 lg:hidden" aria-hidden />
@@ -4343,7 +4393,9 @@ export function App() {
                   caps={engineEntry?.capabilities}
                   onOpenOpenCodeSettings={openSettingsGroup}
                   onOpenProject={() => setOpeningProject(true)}
+                  onOpenWorkspaceFiles={lg && draftHost && areaOf(layout, "files") === "main" ? () => popFile() : undefined}
                   onUpload={upload(() => uploadOwnerFor(unprompted.current.current, draftProject, draftUpload.current), draftProject, () => void (draftUpload.current = rotateDraftToken()))}
+                  onManageAttachments={draftProject ? (actions) => openAttachmentManager(uploadOwnerFor(unprompted.current.current, draftProject, draftUpload.current), draftProject, actions) : undefined}
                   onSearch={search}
                   commandsRev={Object.values(configChanged).reduce((a, b) => a + b, 0)}
                   onCommands={(cwd, engine) => client.current!.request<CommandsResult>({ type: "session.commands", cwd, engine }).then((r) => r.commands)}
@@ -4400,7 +4452,7 @@ export function App() {
                   <EditorSync store={editors} client={client.current!} status={status} watch={changedPaths} />
                   {/* The pane contents render here once; each host sits in the slot of the area that holds the pane. */}
                   {createPortal(
-                    areaOf(layout, "files") !== "main" && (
+                    (draftFiles || areaOf(layout, "files") !== "main") && (
                     <div className={shows("files") ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
                       <Suspense fallback={<PaneFallback />}><FilesPanel
                         client={client.current!}
@@ -4665,10 +4717,11 @@ export function App() {
           }}
         />
       )}
-      <OpenProjectDialog
+      <OnFirstOpen open={openingProject}><OpenProjectDialog
         open={openingProject}
         onOpenChange={setOpeningProject}
         list={async (path, side) => (await client.current!.request<FsListResult>({ type: "fs.list", ...(path && { path }), ...(side && { side }) })).entries}
+        onCreateFolder={async (dir, name, side) => (await client.current!.request<FsPathResult>({ type: "fs.create", path: joinPath(dir, name), dir: true, ...(side && { side }) }, { timeoutMs: 15_000 })).path}
         onPick={openProject}
         recent={recentProjects}
         sides={sides}
@@ -4685,7 +4738,19 @@ export function App() {
         sideOf={sideOf.sideOf}
         // Focus goes to the new-session prompt, not back to the button that opened the dialog.
         finalFocus={newPrompt}
-      />
+      /></OnFirstOpen>
+      {attachmentManager && (
+        <OnFirstOpen open={attachmentManager.open}><AttachmentManagerDialog
+          key={JSON.stringify(attachmentManager.owner)}
+          open={attachmentManager.open}
+          owner={attachmentManager.owner}
+          actions={attachmentManager.actions}
+          connected={status === "connected"}
+          request={client.current?.request}
+          onCopy={(path) => copyText(path, "path")}
+          onClose={() => setAttachmentManager((m) => m && { ...m, open: false })}
+        /></OnFirstOpen>
+      )}
       {mcp && (
         <OnFirstOpen open={mcp.open}><McpDialog
           open={mcp.open}
@@ -4844,6 +4909,7 @@ export function App() {
       </ToastRegion>
     </div>
     )}
+    </WorkspaceUploads>
     </SideState>
     </SideLabel>
     </AvatarColors>
@@ -5031,7 +5097,7 @@ export async function startSession(
   request: Client["request"],
   created: FirstSendState,
   cwd: string,
-  { model, mode, effort, draft, engine, agent }: StartOptions,
+  { model, mode, effort, draft, engine, agent, useDefaultMode }: StartOptions,
   first: FirstMessage,
   onInfo: (s: SessionInfo) => void = () => {},
   /** The draft token is spent by session.create: the caller makes a new one at once (later attachments go by session id). */
@@ -5052,7 +5118,7 @@ export async function startSession(
   for (const msg of [
     model !== undefined && model !== session.model && { type: "session.setModel" as const, sessionId: session.id, model },
     agent && agent !== session.agent && { type: "session.setAgent" as const, sessionId: session.id, agent },
-    mode !== session.permissionMode && { type: "session.setPermissionMode" as const, sessionId: session.id, mode },
+    !useDefaultMode && mode !== session.permissionMode && { type: "session.setPermissionMode" as const, sessionId: session.id, mode },
     effort !== session.effort && { type: "session.setEffort" as const, sessionId: session.id, effort },
   ])
     if (msg) {
@@ -5144,7 +5210,9 @@ export function NewSession({
   onOpenOpenCodeSettings,
   modelFooter,
   onOpenProject,
+  onOpenWorkspaceFiles,
   onUpload,
+  onManageAttachments,
   onSearch,
   onCommands,
   onAgents,
@@ -5176,7 +5244,9 @@ export function NewSession({
   /** The model picker's footer (OpenCode): link to its providers, and a failed list with Retry. */
   modelFooter?: ModelFooterProps;
   onOpenProject: () => void;
-  onUpload: (file: File) => Promise<string>;
+  onOpenWorkspaceFiles?: () => void;
+  onUpload: (file: File, options?: AttachmentOptions) => Promise<string>;
+  onManageAttachments?: (actions: AttachmentManagerActions) => void;
   onSearch: (cwd: string) => (query: string) => Promise<string[]>;
   /** Commands and skills of a project for the `/` menu (no session exists yet). */
   onCommands: (cwd: string, engine: Engine) => Promise<SlashCommand[]>;
@@ -5262,6 +5332,7 @@ export function NewSession({
           agentsFailed={agentsFailed}
           onRetryAgents={() => setAgentsTry((n) => n + 1)}
           onUpload={onUpload}
+          onManageAttachments={onManageAttachments}
           onSearch={cwd ? onSearch(cwd) : async () => []}
           onPrompt={(text, images) => (cwd ? start(cwd, { text, images }) : Promise.reject(new Error("no project")))}
           onBash={cwd && caps?.shell !== false ? (command) => start(cwd, { command }) : undefined}
@@ -5310,6 +5381,7 @@ export function NewSession({
             </>
           }
         />
+        {onOpenWorkspaceFiles && <Button size="sm" variant="ghost" onClick={onOpenWorkspaceFiles} data-testid="draft-workspace-files">{tr("files.title")}</Button>}
         {(runIn.length > 1 || (onNewWorktree && runIn.length > 0)) && (
           <span className="inline-flex min-w-0 max-w-full items-center gap-1">
             <span aria-hidden className="select-none text-faint">
@@ -5379,14 +5451,14 @@ const projectEngines = (list: { engine: Engine }[]): Engine[] => (list.length ? 
 const autoUnavailable = (models: ModelInfo[], model: string) => tt("app.main.autoUnavailable", { model: models.find((m) => m.value === model)?.displayName ?? model });
 
 /** `draft`: the new-session tab's upload token (upload-owner.ts), claimed by session.create. */
-export type StartOptions = { model: string; mode: PermissionMode; effort: Effort; draft?: string; engine?: Engine; /** OpenCode: the agent the session starts as. */ agent?: string };
+export type StartOptions = { model: string; mode: PermissionMode; effort: Effort; draft?: string; engine?: Engine; agent?: string; /** The composer displays the default; create uses the daemon's setting even if its preview reply has not arrived yet. */ useDefaultMode?: boolean };
 /** What starts a session: a first prompt, or a bash mode command (`!` in the first prompt box). */
 export type FirstMessage = { text: string; images: string[] } | { command: string };
 /** The mode a new-session draft starts in: config when the Engine offers it (OpenCode, GH-705), else the settings default when offered, else Ask. */
 export const draftStartMode = (modes: PermissionMode[], defaultMode: PermissionMode): PermissionMode => (modes.includes("config") ? "config" : modes.includes(defaultMode) ? defaultMode : modes.includes("default") ? "default" : modes[0]!);
 const NEW_SESSION_MODES = PERMISSION_MODES.filter((m) => m !== "bypassPermissions");
 /** `model` and `effort` absent: not picked in the tab, the Project's settings or Default apply (draftStart). */
-type DraftPick = Omit<StartOptions, "mode" | "model" | "effort"> & { mode?: PermissionMode; model?: string; effort?: Effort };
+type DraftPick = Omit<StartOptions, "mode" | "model" | "effort" | "useDefaultMode"> & { mode?: PermissionMode; model?: string; effort?: Effort };
 const NEW_DRAFT: DraftPick = {};
 
 const timelineKey = (item: SignalItem) => (item.kind === "part" ? item.part.id : item.id);
@@ -5444,6 +5516,7 @@ export function SessionPane({
   onRetryAgents,
   onEffort,
   onUpload,
+  onManageAttachments,
   onPrompt,
   onQueue,
   onDequeue,
@@ -5526,7 +5599,8 @@ export function SessionPane({
   onRetryAgents?: () => void;
   onEffort: (effort: Effort) => void;
   /** Stores a non-image attachment in the daemon; resolves to its absolute path. */
-  onUpload: (file: File) => Promise<string>;
+  onUpload: (file: File, options?: AttachmentOptions) => Promise<string>;
+  onManageAttachments?: (actions: AttachmentManagerActions) => void;
   /** Rejects when the prompt was not taken; the prompt box then gets the text back. */
   onPrompt: (text: string, images: string[]) => Promise<unknown>;
   /** Queues a message for when the session is idle (Alt+Enter, send menu); rejects when it was not queued. */
@@ -5999,6 +6073,7 @@ export function SessionPane({
               agentsFailed={view.agentsFailed}
               onRetryAgents={onRetryAgents}
               onUpload={onUpload}
+              onManageAttachments={onManageAttachments}
               // /undo (OpenCode): the reply carries the undone prompt; it goes back into the box as the rewind panel's does.
               onPrompt={(text, images) =>
                 onPrompt(text, images).then((r) => {
@@ -6081,6 +6156,7 @@ function PromptBox({
   agentsFailed,
   onRetryAgents,
   onUpload,
+  onManageAttachments,
   onPrompt,
   onQueue,
   takeBack,
@@ -6140,7 +6216,8 @@ function PromptBox({
   agentsFailed?: boolean;
   onRetryAgents?: () => void;
   /** Stores a non-image attachment in the daemon; resolves to its absolute path. */
-  onUpload: (file: File) => Promise<string>;
+  onUpload: (file: File, options?: AttachmentOptions) => Promise<string>;
+  onManageAttachments?: (actions: AttachmentManagerActions) => void;
   /** Rejects when the prompt was not taken; the prompt box then gets the text back. */
   onPrompt: (text: string, images: string[]) => Promise<unknown>;
   /** Given (session view): Alt+Enter and the send menu queue the message instead of steering; rejects when it was not queued. */
@@ -6191,8 +6268,9 @@ function PromptBox({
   const [initialPaste] = useState(() => collapsePasted(initialText));
   const [text, setText] = useState(initialPaste.text);
   const [pastes, setPastes] = useState<Pastes>(initialPaste.pastes);
-  const latest = useRef({ text, pastes });
-  latest.current = { text, pastes };
+  const [caret, setCaret] = useState(0);
+  const latest = useRef({ text, pastes, caret });
+  latest.current = { text, pastes, caret };
   const [images, setImages] = useState<string[]>(() => (draftKey ? loadDraftImages(draftKey) : []));
   // GH-503: kept in memory per draft key, so docking (a remount) keeps the attachments.
   // A new key (the /clear handover) moves the images: the old key is dropped, like useDraft does for the text.
@@ -6204,11 +6282,18 @@ function PromptBox({
   }, [draftKey, images]);
   const [selected, setSelected] = useState(0);
   const [dismissed, setDismissed] = useState(false);
-  const [caret, setCaret] = useState(0);
   const [found, setFound] = useState<{ query: string; paths: string[] }>();
   const [sendError, setSendError] = useState<string>();
   // The text of the last attach error: only that one is stale when the next attach starts.
   const attachError = useRef<string | undefined>(undefined);
+  const [attaching, setAttaching] = useState<(AttachmentProgress & { name: string; size: number; index: number; count: number })>();
+  const attachScope = useRef("");
+  attachScope.current = `${draftKey ?? ""}\0${cwd ?? ""}`;
+  const attachBatch = useRef<{ scope: string; controller: AbortController }>(undefined);
+  useEffect(() => {
+    const batch = attachBatch.current;
+    if (batch && batch.scope !== attachScope.current) batch.controller.abort();
+  }, [cwd, draftKey]);
   // Bash mode: the text is a shell command, the box looks like OpenCode's shell mode.
   const [bash, setBash] = useState(false);
   const stored = useMemo(() => expandPastes(text, prunePastes(text, pastes), "0000"), [text, pastes]);
@@ -6321,6 +6406,7 @@ function PromptBox({
     // A diff block from the Changes tab (GH-611) or terminal output (GH-710) is a paragraph too.
     const block = isBlockInsert(s);
     if (block) setBash(false);
+    const { text, caret } = latest.current;
     const r = block ? appendQuote(text, s) : s.startsWith("/") ? insertCommand(text, s) : insertAtCaret(text, caret, s);
     edit(r.text, r.caret);
     input.current?.focus();
@@ -6374,6 +6460,7 @@ function PromptBox({
   const enterHow: "send" | "queue" = running && onQueue && sendMode === "queue" ? "queue" : "send";
   const altHow: "send" | "queue" = running && onQueue && sendMode === "queue" && !noSteer ? "send" : "queue";
   const send = (given = text, how: "send" | "queue" = enterHow) => {
+    if (attachBatch.current) return;
     // Each pasted text goes as the CLI's pasted_content block at its token (GH-441); the bash and dialog paths never hold one.
     const t = bash ? given : expandPastes(given, pastes, pasteTag ?? pasteTagId());
     if (bash) {
@@ -6454,36 +6541,70 @@ function PromptBox({
     const r = choose(matches[i]!, text);
     "send" in r ? send(r.send) : edit(r.text);
   };
-  /** Images go with the prompt; other files are uploaded and become `@path` mentions. */
-  const attach = async (files: Iterable<File>) => {
+  /** Process one file at a time so one failure leaves the other attachments usable. */
+  const attach = async (files: Iterable<File>, skippedFolder = false) => {
     const all = [...files];
-    // Checked before reading: a big file would be held in memory as base64 and could exceed the daemon's frame limit.
-    const big = all.find((f) => f.size > MAX_UPLOAD_BYTES);
-    if (big) return setSendError((attachError.current = tr("app.prompt.attachTooBig", { name: big.name, mb: MAX_UPLOAD_BYTES / 1024 / 1024 })));
-    // Only an earlier attach error is stale now; a send error stays until the next send.
+    if (attachBatch.current || (!all.length && !skippedFolder)) return;
+    const batch = { scope: attachScope.current, controller: new AbortController() };
+    const { signal } = batch.controller;
+    attachBatch.current = batch;
     setSendError((e) => (e !== undefined && e === attachError.current ? undefined : e));
-    const others = all.filter((f) => !isPromptImage(f.type));
-    const added = await readImages(all);
-    setImages((i) => [...i, ...added]);
+    const failures: string[] = skippedFolder ? [tr("app.prompt.attachFolder")] : [];
+    const paths: string[] = [];
+    let imageBytes = images.reduce((total, image) => {
+      const encoded = image.length - image.indexOf(",") - 1;
+      return total + Math.floor(encoded * 3 / 4) - (image.endsWith("==") ? 2 : image.endsWith("=") ? 1 : 0);
+    }, 0);
+    const here = () => batch.scope === attachScope.current;
     try {
-      const paths = await Promise.all(others.map(onUpload));
-      if (!paths.length) return;
-      setText((t) => {
+      for (const [index, file] of all.entries()) {
+        if (!here() || signal.aborted) break;
+        if (file.size > MAX_UPLOAD_BYTES) {
+          failures.push(tr("app.prompt.attachTooBig", { name: file.name, mb: MAX_UPLOAD_BYTES / 1024 / 1024 }));
+          continue;
+        }
+        const progress = (p: AttachmentProgress) => {
+          if (here() && !signal.aborted) setAttaching({ ...p, name: file.name, size: file.size, index: index + 1, count: all.length });
+        };
+        progress({ offset: 0, waiting: false });
+        try {
+          if (isPromptImage(file.type)) {
+            if (imageBytes + file.size > MAX_PROMPT_IMAGE_BYTES) {
+              failures.push(tr("app.prompt.attachImagesTooBig", { name: file.name, mb: MAX_PROMPT_IMAGE_BYTES / 1024 / 1024 }));
+              continue;
+            }
+            const added = await readImages([file]);
+            if (!added.length) throw new Error(tr("app.prompt.attachUnreadable"));
+            imageBytes += file.size;
+            if (here() && !signal.aborted) setImages((current) => [...current, ...added]);
+          } else {
+            const path = await onUpload(file, { signal, onProgress: progress });
+            if (here() && !signal.aborted) paths.push(path);
+          }
+        } catch (error) {
+          if (!signal.aborted) failures.push(tr("app.prompt.attachFailed", { message: `${file.name} · ${(error as Error).message}` }));
+        }
+      }
+      if (!here()) return;
+      if (paths.length) setText((t) => {
         const r = insertAtCaret(t, Math.min(caret, t.length), paths.map(mentionPath).join(" "));
         placeCaret.current = r.caret;
         setCaret(r.caret);
         return r.text;
       });
-    } catch (e) {
-      setSendError((attachError.current = tr("app.prompt.attachFailed", { message: (e as Error).message })));
+      if (failures.length) setSendError((attachError.current = failures.join("\n")));
+    } finally {
+      if (attachBatch.current === batch) {
+        attachBatch.current = undefined;
+        setAttaching(undefined);
+      }
     }
   };
   /** Attaches the files of a paste or drop; a folder cannot be uploaded, so it is skipped with an error. */
   const attachFrom = (dt: DataTransfer) => {
     const raw = rawItems(dt);
     const files = raw.flatMap((r) => (r.entry?.isDirectory || !r.file ? [] : [r.file]));
-    void attach(files);
-    if (files.length < raw.length) setSendError((attachError.current = tr("app.prompt.attachFolder")));
+    void attach(files, files.length < raw.length);
   };
   const onPaste = (e: ClipboardEvent) => {
     if (!e.clipboardData.files.length) {
@@ -6600,11 +6721,24 @@ function PromptBox({
       </p>
     )}
     {sendError && (
-      <p className="text-destructive text-sm" role="alert" data-testid="prompt-error">
+      <p className="whitespace-pre-line text-destructive text-sm [overflow-wrap:anywhere]" role="alert" data-testid="prompt-error">
         {sendError}
       </p>
     )}
     <ImageStrip images={images} onRemove={(i) => setImages((all) => all.filter((_, j) => j !== i))} />
+    {attaching && (
+      <div className="flex items-center gap-2 px-3 py-1 text-xs" data-testid="attachment-progress">
+        <div className="min-w-0 flex-1">
+          <p className="truncate font-medium" title={attaching.name}>{attaching.name}</p>
+          <p className="text-muted-foreground">
+            <span role="status">{tr(attaching.waiting ? "app.prompt.attachWaiting" : "app.prompt.attaching", { index: attaching.index, count: attaching.count })}</span>
+            {" · "}{fileSize(attaching.offset)} / {fileSize(attaching.size)}
+          </p>
+          <progress className="w-full accent-primary" aria-label={attaching.name} value={attaching.offset} max={Math.max(1, attaching.size)} />
+        </div>
+        <Button size="xs" variant="ghost" className="max-md:h-11 pointer-coarse:h-11" onClick={() => attachBatch.current?.controller.abort()}>{tr("app.prompt.attachCancel")}</Button>
+      </div>
+    )}
     <PasteChips
       text={text}
       pastes={pastes}
@@ -6764,11 +6898,26 @@ function PromptBox({
         agentsFailed={agentsFailed}
         onRetryAgents={onRetryAgents}
         onAttach={(f) => void attach(f)}
+        onManageAttachments={onManageAttachments && ((opener) => {
+          const scope = attachScope.current;
+          onManageAttachments({
+            opener,
+            add: attaching ? undefined : (files) => {
+              if (scope === attachScope.current && input.current?.isConnected) void attach(files);
+            },
+            use: (path) => {
+              if (scope !== attachScope.current || !input.current?.isConnected) return null;
+              applyInsert(mentionPath(path));
+              return input.current;
+            },
+          });
+        })}
+        attaching={!!attaching}
         agents={agents}
         usage={usage}
         stats={stats}
         state={state}
-        hasInput={!disabled && !blocked && (!!text.trim() || images.length > 0)}
+        hasInput={!disabled && !blocked && !attaching && (!!text.trim() || images.length > 0)}
         onSend={() => send()}
         onQueue={onQueue && (() => send(text, "queue"))}
         sendMode={bash && running ? "queue" : sendMode}

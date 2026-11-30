@@ -1,6 +1,6 @@
 // Prompt box toolbar (OpenCode prompt input v2): attach, model, effort, permission mode; context meter, send / stop on the right.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowUpIcon, BotIcon, BrainIcon, CheckIcon, ChevronDownIcon, FilePenIcon, ListPlusIcon, ListTodoIcon, LoaderCircleIcon, MessageCircleQuestionIcon, PlugIcon, PlusIcon, SearchIcon, ShieldAlertIcon, ShieldBanIcon, ShieldCheckIcon, ShieldIcon, SlidersHorizontalIcon, SquareIcon, WifiOffIcon } from "lucide-react";
+import { ArrowUpIcon, BotIcon, BrainIcon, CheckIcon, ChevronDownIcon, FilePenIcon, ListPlusIcon, ListTodoIcon, LoaderCircleIcon, MessageCircleQuestionIcon, PaperclipIcon, PlugIcon, PlusIcon, SearchIcon, ShieldAlertIcon, ShieldBanIcon, ShieldCheckIcon, ShieldIcon, SlidersHorizontalIcon, SquareIcon, WifiOffIcon } from "lucide-react";
 import { Popover } from "@base-ui/react/popover";
 import { Combobox } from "@base-ui/react/combobox";
 import { t, useT, type Key } from "./i18n.ts";
@@ -321,6 +321,8 @@ export function PromptToolbar(props: {
   agentsFailed?: boolean;
   onRetryAgents?: () => void;
   onAttach: (files: File[]) => void;
+  onManageAttachments?: (opener: HTMLElement) => void;
+  attaching?: boolean;
   /** Agents button (session view), after the choosers. */
   agents?: ReactNode;
   /** Context window meter left of send; hidden until the session reports its usage. */
@@ -373,7 +375,8 @@ export function PromptToolbar(props: {
           aria-label={t("app.toolbar.attach")}
           title={t("app.toolbar.attach")}
           data-testid="attach"
-          className={`${GHOST} flex w-7 shrink-0 items-center justify-center px-0! pointer-coarse:w-11`}
+          disabled={props.attaching}
+          className={`${GHOST} flex w-7 shrink-0 items-center justify-center px-0! pointer-coarse:w-11 disabled:opacity-50`}
           onClick={() => (offer("filePaste", { n: count("attach") }), file.current?.click())}
         >
           <PlusIcon className="size-4" />
@@ -391,6 +394,19 @@ export function PromptToolbar(props: {
             if (files.length) props.onAttach(files);
           }}
         />
+        {props.onManageAttachments && (
+          <button
+            type="button"
+            aria-label={t("files.attachments.title")}
+            aria-haspopup="dialog"
+            title={t("files.attachments.title")}
+            data-testid="open-attachments"
+            className={`${GHOST} flex w-7 shrink-0 items-center justify-center px-0! pointer-coarse:w-11`}
+            onClick={(e) => props.onManageAttachments?.(e.currentTarget)}
+          >
+            <PaperclipIcon className="size-4" />
+          </button>
+        )}
         {phone ? (
           <SettingsChip {...props} models={models} efforts={efforts} effort={effort} modelFooter={props.modelFooter} modelItems={modelItems} showAgents={showAgents} />
         ) : (

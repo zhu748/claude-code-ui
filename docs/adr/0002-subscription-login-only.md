@@ -9,3 +9,7 @@ Token accounts (GH-615): the user creates a token with the official `claude setu
 ## Amendment: applies to the Claude Engine only
 
 This ADR covers the Claude Engine. For the OpenCode Engine the daemon relays provider login (API key and OAuth) and logout to the OpenCode server, which stores the credentials in its own auth store; the daemon never writes them to its own files. Reason: OpenCode's providers are the user's own accounts with their own terms, and without a login screen the OpenCode Engine would be unusable from the browser. The Anthropic terms judgement above is not extended to other providers.
+
+## Amendment: explicit gateway profiles
+
+Selecting a custom Claude Code or OpenCode profile explicitly opts that daemon's engine into the selected endpoint, model configuration and saved credential. When using a Claude Code gateway profile the daemon clears inherited OAuth and API authentication and sets the profile's own auth header. Switching back uses the CLI's configured account and the original policy for inherited API keys. The daemon keeps profile credentials in its private secrets store and injects them only into CLI processes. Profile changes leave the CLI users' configuration files in place.

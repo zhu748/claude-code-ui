@@ -7,7 +7,7 @@ A **project** is a folder you work in. New sessions start in a project.
 ## How to open a project
 
 1. Click **Open project** (the folder icon next to **Projects** in the sidebar).
-2. Pick a recent project, browse to a folder, or type a path.
+2. Pick a recent project, browse to a folder, or type a path. To create a project folder, browse to its parent and choose **New folder**. Enter a name, then open the new folder.
 3. The project shows in the sidebar. Start a session in it.
 
 ## How to remove a project

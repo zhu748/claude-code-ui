@@ -1382,6 +1382,7 @@ export function createRouter(opts: {
   /** Longest wait for a side's list in the lookup of an unlisted session ID (default LOOKUP_TIMEOUT_MS); no answer: the side lists nothing. */
   lookupTimeoutMs?: number;
   media?: (id: string, msg: Extract<ClientMessage, { type: "fs.media" }>, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
+  attachment?: (id: string, msg: Extract<ClientMessage, { type: "attachments.download" }>, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
   /** artifact.preview of a side's session: the hub forwards it, issues its own URL for the side's page and streams the bytes (server.ts sidePage); `call` asks that side. Absent: refused with side_unsupported. */
   page?: (id: string, msg: ClientMessage, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
   /** The browser's list reply: a delta against the `since` version when the daemon holds it (server.ts listVersions, GH-767). Absent: the whole list. Only for a request with `since` (a string, empty for the first one). The lists the router asks of the sides and of the local daemon carry no `since`. */
@@ -1774,6 +1775,14 @@ export function createRouter(opts: {
         return send(answer);
       }
       default: {
+        const chunked = msg.type === "fs.workspaceUpload" || msg.type === "fs.attachmentUpload";
+        const managesAttachments = msg.type === "attachments.list" || msg.type === "attachments.delete" || msg.type === "attachments.download";
+        if ((msg.type === "cli.get" || msg.type === "cli.configure") && typeof msg.side === "string" && msg.side !== LOCAL_SIDE && !sides.has(msg.side)) {
+          return send({ type: "error", reqId: msg.reqId, code: "unknown_side", message: "The selected daemon is no longer configured." });
+        }
+        if ((chunked || managesAttachments) && typeof msg.side === "string" && msg.side !== LOCAL_SIDE && !sides.has(msg.side)) {
+          return send({ type: "error", reqId: msg.reqId, code: "unknown_side", message: "The upload's destination is no longer configured." });
+        }
         const id = await target(msg, route.by);
         if (id === null) return send(sideConflict(msg.reqId));
         if (id === LOCAL_SIDE) {
@@ -1792,6 +1801,9 @@ export function createRouter(opts: {
           case "media":
             if (!opts.media) return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: `Preview is not available for files in ${kindName(id)}` });
             return send(await opts.media(id, rest as Extract<ClientMessage, { type: "fs.media" }>, (m) => sideCall(id, m, opts.mediaTimeoutMs ?? MEDIA_PIECE_TIMEOUT_MS)));
+          case "attachment":
+            if (!opts.attachment) return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: "Attachment downloads are unavailable on this connection." });
+            return send(await opts.attachment(id, rest as Extract<ClientMessage, { type: "attachments.download" }>, (m) => sideCall(id, m, opts.mediaTimeoutMs ?? MEDIA_PIECE_TIMEOUT_MS)));
           case "page":
             if (!opts.page) return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: `Preview is not available for sessions in ${kindName(id)}` });
             return send(await opts.page(id, rest as ClientMessage, (m) => sideCall(id, m, opts.mediaTimeoutMs ?? MEDIA_PIECE_TIMEOUT_MS)));
@@ -1802,6 +1814,9 @@ export function createRouter(opts: {
             }
             return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: `Opening in an app is not available for files in ${kindName(id)}` });
           case "forward":
+            if (chunked) return send(await sideCall(id, rest as ClientMessage, msg.action === "chunk" ? 150_000 : 18_000));
+            if (managesAttachments) return send(await sideCall(id, rest as ClientMessage, 18_000));
+            if (msg.type === "session.media" && msg.length !== undefined) return send(await sideCall(id, rest as ClientMessage, 28_000));
             return forward(id, rest as ClientMessage);
         }
       }

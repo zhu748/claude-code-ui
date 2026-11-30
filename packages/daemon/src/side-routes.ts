@@ -3,7 +3,7 @@
 import type { ClientMessage } from "@claude-ui/protocol";
 
 /** What the router does when the destination is a Side (the Hub's own daemon always runs the message as is). */
-export type OnSide = "forward" | "unsupported" | "media" | "page" | "wslApp";
+export type OnSide = "forward" | "unsupported" | "media" | "attachment" | "page" | "wslApp";
 
 /**
  * `by` = how the destination is found; each class reads only its own field(s):
@@ -63,6 +63,11 @@ export const ROUTES: { readonly [T in ClientMessage["type"]]: Route } = {
   "session.setEffort": SESSION,
   "session.setAgent": SESSION,
   "fs.upload": SESSION_OR_PATH,
+  "fs.attachmentUpload": SESSION_OR_PATH,
+  "attachments.list": SESSION_OR_PATH,
+  "attachments.delete": SESSION_OR_PATH,
+  "attachments.download": { by: "sessionOrPath", onSide: "attachment" },
+  "attachments.read": HUB,
   "session.interrupt": SESSION,
   "session.cancelContinue": SESSION,
   "session.enqueue": SESSION,
@@ -84,6 +89,8 @@ export const ROUTES: { readonly [T in ClientMessage["type"]]: Route } = {
   "project.remove": PATH,
   // Named, not Hub: a Side's settings are readable with `side` (the sync result of the Hub's settings, sides.test.ts).
   "settings.get": NAMED,
+  "cli.get": NAMED,
+  "cli.configure": NAMED,
   "settings.set": HUB,
   "settings.project": HUB,
   "back.set": SESSION,
@@ -144,6 +151,7 @@ export const ROUTES: { readonly [T in ClientMessage["type"]]: Route } = {
   "fs.copy": NAMED,
   "fs.readChunk": PATH,
   "fs.writeChunk": PATH,
+  "fs.workspaceUpload": PATH,
   "fs.delete": PATH,
   "fs.duplicate": PATH,
   "fs.watch": FAN_OUT,
