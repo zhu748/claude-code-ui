@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ServerMessage, UpdateCheckResult, UpdateState } from "@claude-ui/protocol";
+import { killProcessTree, trackProcessTree } from "./git-runner.ts";
 import { configDir } from "./token.ts";
 
 export const PACKAGE = "claude-code-ui";
@@ -104,27 +105,33 @@ export type Runner = (cmd: string, args: string[]) => Promise<{ code: number | n
 /** A Windows cmd.exe argument in double quotes; internal quotes and trailing backslashes are escaped so neither can break out. */
 export const winQuote = (arg: string) => `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 
-export const runCommand: Runner = (cmd, args) =>
+export const runCommand = (cmd: string, args: string[], opts: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): ReturnType<Runner> =>
   new Promise((resolve) => {
     // Windows: npm is npm.cmd, which Node starts only through a shell: every argument is quoted, so `&` or spaces in the config
     // path stay text (Windows paths have no `"`; versions and the registry URL are checked). ponytail: `%NAME%` in a path still expands.
     const win = process.platform === "win32";
-    const child = spawn(win ? `${cmd}.cmd` : cmd, win ? args.map(winQuote) : args, { shell: win, windowsHide: true });
-    // spawn's own `timeout` kills only the direct child — with a shell that is cmd.exe, and npm's node tree under it
-    // survives, keeps `.partial` busy and turns the cleanup's rm error into the failure message. A timer that kills
-    // the whole tree (`taskkill /T /F`, as bash.ts) on Windows and the child itself elsewhere.
+    const child = spawn(win ? `${cmd}.cmd` : cmd, win ? args.map(winQuote) : args, {
+      shell: win, detached: !win, windowsHide: true, cwd: opts.cwd, env: opts.env,
+    });
+    const pid = child.pid;
+    const untrack = pid === undefined ? undefined : trackProcessTree(pid);
+    // An npm lifecycle script can keep the pipes and staged files open after npm itself exits.
+    let timedOut = false;
     const timer = setTimeout(() => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      try {
-        if (win && child.pid) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }).on("error", () => {});
-        else child.kill();
-      } catch {}
-    }, INSTALL_TIMEOUT_MS);
+      timedOut = true;
+      if (pid !== undefined) killProcessTree(pid);
+    }, opts.timeoutMs ?? INSTALL_TIMEOUT_MS);
     let output = "";
-    child.stdout.on("data", (d) => (output += d));
-    child.stderr.on("data", (d) => (output += d));
-    child.on("error", (err) => (clearTimeout(timer), resolve({ code: null, output: `${output}\n${err.message}` })));
-    child.on("close", (code) => (clearTimeout(timer), resolve({ code, output })));
+    const append = (d: Buffer) => (output = (output + d).slice(-65_536));
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
+    const done = (code: number | null, reason?: string) => {
+      clearTimeout(timer);
+      untrack?.();
+      resolve({ code, output: reason ? `${output}\n${reason}` : output });
+    };
+    child.once("error", (err) => done(null, err.message));
+    child.once("close", (code) => timedOut ? done(null, "The command timed out.") : done(code));
   });
 
 /**

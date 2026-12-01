@@ -188,6 +188,12 @@ function noteTree(pid: number | undefined): void {
     });
 }
 
+/** Keep a separately spawned process group tied to the lifetime of the daemon. */
+export function trackProcessTree(pid: number): () => void {
+  noteTree(pid);
+  return () => void trees.delete(pid);
+}
+
 const abortedError = () => Object.assign(new Error("aborted"), { stderr: "", stdout: Buffer.alloc(0), killed: false, code: "ABORT_ERR" });
 
 const direct: GitRunner = (o) =>

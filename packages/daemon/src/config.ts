@@ -1,5 +1,5 @@
 // Config dialogs (docs/spec.md "Config dialogs", same as the VS Code extension): live operations as control requests on the
-// session's query or a config query held open per project cwd; config writes through the SDK-bundled Claude Code CLI.
+// session's query or a config query held open per project cwd; config writes through the daemon's selected Claude Code CLI.
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -57,12 +57,12 @@ export function claudeBin() {
 
 export const timeoutMessage = (ms: number) => `Claude CLI timed out after ${ms >= 60_000 ? `${ms / 60_000} min` : `${ms / 1000} s`}`;
 
-/** execFile of the bundled CLI without API keys (ADR 0002), 30 s timeout unless asked, 10 MB output. Arguments may hold secrets: never logged. */
-export const runCli: CliRunner = (args, cwd, stdin, timeoutMs = CLI_TIMEOUT_MS, envOverride) =>
+/** execFile of the CLI without API keys (ADR 0002), 30 s timeout unless asked, 10 MB output. Arguments may hold secrets: never logged. */
+export const createCliRunner = (binary = claudeBin): CliRunner => (args, cwd, stdin, timeoutMs = CLI_TIMEOUT_MS, envOverride) =>
   new Promise((resolve, reject) => {
     // Set when the daemon itself was started from a Claude Code session: `edit-skill-overrides` then refuses ("cannot be changed from an editor started inside a Claude Code session").
     const { CLAUDE_CODE_CHILD_SESSION: _child, ...env } = envOverride ?? claudeEnv();
-    const child = execFile(claudeBin(), args, { cwd, env, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(binary(), args, { cwd, env, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err?.killed) return reject(new ConfigError("cli_timeout", timeoutMessage(timeoutMs)));
       if (err && typeof err.code !== "number") return reject(new ConfigError("cli_failed", err.message));
       resolve({ code: err ? (err.code as number) : 0, stdout, stderr });
@@ -73,6 +73,8 @@ export const runCli: CliRunner = (args, cwd, stdin, timeoutMs = CLI_TIMEOUT_MS, 
       child.stdin?.end(stdin);
     }
   });
+
+export const runCli = createCliRunner();
 
 /**
  * Sets `skillOverrides[name]` in the local settings file Claude Code reads (the one `claude edit-skill-overrides` writes: repo root,

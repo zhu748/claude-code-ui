@@ -426,13 +426,16 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
   const rename = async (msg: Msg<"fs.rename">, res: Respond) => {
     if (msg.dir !== undefined && typeof msg.dir !== "string") return res.fail("bad_request", "dir must be a string");
     const r = await renameEntry(fsOps, msg.path, msg.name, msg.dir, msg.replace === true, (f) => localHistory.before(f, "paste"));
-    if (!("code" in r)) clearSearchCache(msg.path);
+    if (!("code" in r)) {
+      clearSearchCache(msg.path);
+      clearSearchCache(r.path);
+    }
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 
   const remove = async (msg: Msg<"fs.delete">, res: Respond) => {
     const r = await deleteEntry(fsOps, msg.path, msg.dryRun === true);
-    if (!("code" in r)) clearSearchCache(msg.path);
+    if (!("code" in r) && msg.dryRun !== true) clearSearchCache(msg.path);
     return "code" in r ? res.fail(r.code, r.message) : res.reply(r);
   };
 

@@ -1,4 +1,4 @@
-import { chmodSync, linkSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { open } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
@@ -92,6 +92,19 @@ describe("file operations (GH-360)", () => {
       expect(readFileSync(join(outside, "f.txt"), "utf8"), op).toBe("outside");
       expect(existsSync(join(outside, "g.txt")), op).toBe(false);
     }
+  });
+
+  it("leaves a replacement folder alone when the original moves during entry counting", async () => {
+    const original = dir();
+    writeFileSync(join(original, "old.txt"), "old");
+    const deleting = deleteEntry(ctx(), original, false);
+    const moved = `${original}-moved`;
+    renameSync(original, moved);
+    mkdirSync(original);
+    writeFileSync(join(original, "new.txt"), "new");
+    expect(await deleting).toMatchObject({ code: "path_not_allowed" });
+    expect(readFileSync(join(original, "new.txt"), "utf8")).toBe("new");
+    expect(readFileSync(join(moved, "old.txt"), "utf8")).toBe("old");
   });
 
   it("refuses a name with a separator, .. and a root", async () => {

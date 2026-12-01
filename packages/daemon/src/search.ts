@@ -1,9 +1,9 @@
 // Fuzzy file search for @-mention autocomplete and quick open (`fs.search`).
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import fuzzysort from "fuzzysort";
 import type { GitRepo } from "@claude-ui/protocol";
-import { gitEscapes, limiter, pinEnv } from "./git.ts";
+import { limiter, pinEnv, topIn } from "./git.ts";
 import { runGit } from "./git-runner.ts";
 
 const SKIP = new Set([".git", "node_modules"]);
@@ -14,8 +14,8 @@ const gitSlot = limiter(4);
 async function walk(dir: string, stop: Set<string>): Promise<string[]> {
   const out: string[] = [];
   const queue = [""];
-  while (queue.length && out.length < searchLimits.entries) {
-    const rel = queue.shift()!;
+  for (let next = 0; next < queue.length && out.length < searchLimits.entries; next++) {
+    const rel = queue[next]!;
     let entries;
     try {
       entries = await readdir(join(dir, rel), { withFileTypes: true });
@@ -23,6 +23,7 @@ async function walk(dir: string, stop: Set<string>): Promise<string[]> {
       continue;
     }
     for (const e of entries) {
+      if (out.length >= searchLimits.entries) break;
       if (SKIP.has(e.name)) continue;
       const p = rel + e.name;
       if (e.isDirectory()) {
@@ -34,43 +35,44 @@ async function walk(dir: string, stop: Set<string>): Promise<string[]> {
   return out;
 }
 
-/** `git ls-files` through the git runner (a UNC WSL project runs it in its distro), pinned to the repository (#317). */
-const git = async (dir: string, args: string[]) => {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", ...(await pinEnv(dir)) };
-  const r = await runGit({ cwd: dir, args: ["-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "ls-files", "-z", ...args], env, maxBuffer: 64 << 20, idempotent: true });
-  return r.stdout.toString("utf8").split("\0").filter(Boolean);
+const listings = new Map<string, { at?: number; files: Promise<string[] | undefined> }>();
+const contains = (dir: string, path: string) => {
+  const rel = relative(dir, path);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
-
-const listings = new Map<string, { at: number; files: Promise<string[]> }>();
-/** Drops the cached listings of the repositories that contain `path` (one save used to drop every repository's, and a
- *  big repo's `ls-files --others --exclude-standard` costs seconds); without a path, every listing (the daemon wrote a
- *  file somewhere unknown, or sessions/settings changed). */
+/** Drops listings containing `path` and listings inside it when a whole directory is moved or removed. */
 export const clearSearchCache = (path?: string) => {
   if (path === undefined) return void listings.clear();
-  for (const k of [...listings.keys()]) if (path === k || path.startsWith(k + "/") || path.startsWith(k + "\\")) listings.delete(k);
+  for (const dir of listings.keys()) if (contains(dir, path) || contains(path, dir)) listings.delete(dir);
 };
 
 /** Cached listing per repository: `ttl` ms, the in-flight load is shared, a failed load is not kept, at most `cached` repositories. */
-function gitFiles(dir: string, allowed: (p: string) => boolean): Promise<string[]> {
+function gitFiles(dir: string, allowed: (p: string) => boolean): Promise<string[] | undefined> {
   const hit = listings.get(dir);
-  if (hit && Date.now() - hit.at < searchLimits.ttl) return hit.files;
-  const files = loadGitFiles(dir, allowed).catch(() => {
+  if (hit && (hit.at === undefined || Date.now() - hit.at < searchLimits.ttl)) return hit.files;
+  const files = gitSlot(() => loadGitFiles(dir, allowed)).then((files) => {
+    entry.at = Date.now();
+    return files;
+  }, () => {
     if (listings.get(dir) === entry) listings.delete(dir);
-    return [];
+    return undefined;
   });
-  const entry = { at: Date.now(), files };
+  const entry: { at?: number; files: Promise<string[] | undefined> } = { files };
   listings.delete(dir);
   listings.set(dir, entry);
   for (const k of listings.keys()) if (listings.size > searchLimits.cached) listings.delete(k);
   return files;
 }
 
-/** In a git work tree: tracked and untracked files minus gitignored and deleted ones; empty outside one or in an ignored folder. An embedded repository or submodule shows as one entry. */
-async function loadGitFiles(dir: string, allowed: (p: string) => boolean): Promise<string[]> {
-  // A repository whose git dirs or config point outside the roots is not read by git (config files are opened, UNC ones too): the caller walks the folder instead.
-  if (await gitEscapes(dir, allowed)) return [];
-  // Two calls: `-t` (the only one-call way to see deleted files) is semi-deprecated in git.
-  const [files, del] = await Promise.all([git(dir, ["--cached", "--others", "--exclude-standard"]), git(dir, ["--deleted"])]);
+/** Undefined outside a readable worktree or in an explicitly opened ignored folder. A valid empty listing still respects ignore rules. */
+async function loadGitFiles(dir: string, allowed: (p: string) => boolean): Promise<string[] | undefined> {
+  const top = await topIn(dir, allowed);
+  if (!top) return undefined;
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", ...(await pinEnv(top)) };
+  const git = (args: string[]) => runGit({ cwd: dir, args: ["-c", "core.fsmonitor=false", "-c", "protocol.allow=never", ...args], env, maxBuffer: 64 << 20, idempotent: true });
+  const ls = (...args: string[]) => git(["ls-files", "-z", ...args]).then((r) => r.stdout.toString("utf8").split("\0").filter(Boolean));
+  const [files, del] = await Promise.all([ls("--cached", "--others", "--exclude-standard"), ls("--deleted")]);
+  if (!files.length && dir !== top) return git(["check-ignore", "--quiet", "--", "."]).then(() => undefined, () => files);
   const deleted = new Set(del);
   return files.filter((f) => !deleted.has(f) && !f.split("/").some((s) => SKIP.has(s))).slice(0, searchLimits.entries);
 }
@@ -82,24 +84,29 @@ const depth = (p: string) => p.replace(/\/$/, "").split("/").length;
  * cache with every path ever searched for the daemon's lifetime (~37 MB per 20 000 paths); preparing is what makes a repeat search fast.
  */
 const PREPARED_DIRS = 2;
-const prepared = new Map<string, Map<string, Fuzzysort.Prepared>>();
+const prepared = new Map<string, { paths: string[]; byPath: Map<string, Fuzzysort.Prepared>; targets: Fuzzysort.Prepared[] }>();
 
 /** Total prepared targets kept (tests). */
-export const preparedCount = () => [...prepared.values()].reduce((n, m) => n + m.size, 0);
+export const preparedCount = () => [...prepared.values()].reduce((n, m) => n + m.byPath.size, 0);
 
 function targets(dir: string, paths: string[]) {
   const old = prepared.get(dir);
-  const next = new Map(paths.map((p) => [p, old?.get(p) ?? fuzzysort.prepare(p)]));
+  const reuse = old && paths.length === old.paths.length && paths.every((p, i) => p === old.paths[i]);
+  const byPath = reuse ? old.byPath : new Map(paths.map((p) => [p, old?.byPath.get(p) ?? fuzzysort.prepare(p)]));
+  const next = reuse ? old : { paths: [...paths], byPath, targets: [...byPath.values()] };
   prepared.delete(dir);
   prepared.set(dir, next);
   for (const d of prepared.keys()) if (prepared.size > PREPARED_DIRS) prepared.delete(d);
-  return [...next.values()];
+  return next.targets;
 }
 
 /** fuzzysort, as OpenCode's file search: case-insensitive, contiguous and word-start matches first. An empty query lists shallow and short paths first. */
-export function fuzzyRank(paths: string[], query: string, dir?: string): string[] {
-  if (query) return fuzzysort.go(query, dir ? targets(dir, paths) : paths.map((p) => fuzzysort.prepare(p))).map((r) => r.target);
-  return [...paths].sort((a, b) => depth(a) - depth(b) || a.length - b.length || a.localeCompare(b));
+export function fuzzyRank(paths: string[], query: string, dir?: string, limit?: number): string[] {
+  if (limit === 0) return [];
+  if (query) return fuzzysort.go(query, dir ? targets(dir, paths) : paths.map((p) => fuzzysort.prepare(p)), { limit }).map((r) => r.target);
+  return paths.map((path) => ({ path, depth: depth(path) }))
+    .sort((a, b) => a.depth - b.depth || a.path.length - b.path.length || a.path.localeCompare(b.path))
+    .slice(0, limit).map(({ path }) => path);
 }
 
 /**
@@ -107,12 +114,17 @@ export function fuzzyRank(paths: string[], query: string, dir?: string): string[
  * `repos` (git.repos of `dir`): each repository strictly under `dir` is listed by its own git, a nested folder or gitlink is replaced by its files.
  */
 export async function searchFiles(dir: string, query: string, limit = 50, repos: GitRepo[] = [], allowed: (p: string) => boolean = () => true): Promise<string[]> {
-  const inner = repos.filter((r) => !r.outsideRoots && r.rel !== "" && !r.rel.startsWith("..")).sort((a, b) => b.rel.length - a.rel.length);
-  const ownerOf = (p: string) => inner.find((r) => p === r.rel || p.startsWith(`${r.rel}/`));
-  const top = await gitFiles(dir, allowed);
+  const inner = repos.filter((r) => !r.outsideRoots && r.rel !== "" && r.rel !== ".." && !r.rel.startsWith("../")).sort((a, b) => b.rel.length - a.rel.length);
+  const byPath = new Map(inner.map((r) => [r.rel, r]));
+  const ownerOf = (p: string) => {
+    for (let end = p.length; end > 0; end = p.lastIndexOf("/", end - 1)) {
+      const owner = byPath.get(p.slice(0, end));
+      if (owner) return owner;
+    }
+  };
   const [rootFiles, ...nested] = await Promise.all([
-    top.length ? Promise.resolve(top.filter((p) => !ownerOf(p))) : walk(dir, new Set(inner.map((r) => r.rel))),
-    ...inner.map(async (r) => (await gitSlot(() => gitFiles(r.path, allowed))).map((f) => `${r.rel}/${f}`).filter((p) => ownerOf(p) === r)),
+    gitFiles(dir, allowed).then((top) => top ? (inner.length ? top.filter((p) => !ownerOf(p)) : top) : walk(dir, new Set(byPath.keys()))),
+    ...inner.map(async (r) => (await gitFiles(r.path, allowed) ?? []).map((f) => `${r.rel}/${f}`).filter((p) => ownerOf(p) === r)),
   ]);
   // Fair share: a huge parent must not starve the nested repositories of the cap.
   const lists = [rootFiles!, ...nested];
@@ -130,5 +142,5 @@ export async function searchFiles(dir: string, query: string, limit = 50, repos:
     out.add(f);
   }
   for (const r of inner) for (let i = r.rel.indexOf("/"); i > 0; i = r.rel.indexOf("/", i + 1)) out.add(r.rel.slice(0, i + 1));
-  return fuzzyRank([...out].slice(0, searchLimits.entries), query, dir).slice(0, limit);
+  return fuzzyRank([...out].slice(0, searchLimits.entries), query, dir, limit);
 }

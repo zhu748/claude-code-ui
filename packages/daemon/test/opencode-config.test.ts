@@ -1,14 +1,15 @@
 // The MCP servers dialog on OpenCode 1 (GH-864 slice 1) and OpenCode 2 (GH-864, the fake OpenCode 2 reads the project's config files as 2.3.0 does): reads and actions through the fake `opencode`, saved changes in the project's opencode.json(c).
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type ServerMessage } from "@claude-ui/protocol";
 import { createProjects } from "../src/projects.ts";
 import { createSettings } from "../src/settings.ts";
 import { createDaemon } from "../src/server.ts";
+import { readProjectValue } from "../src/opencode-config-file.ts";
 import { fakeQuery } from "./fake-query.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -26,6 +27,20 @@ const TEST_MS = process.platform === "win32" ? 90_000 : 30_000;
 const cleanups: (() => void)[] = [];
 // Last in, first out: a test's own env restore runs after the one of `boot`.
 afterEach(() => cleanups.splice(0).reverse().forEach((c) => c()));
+
+it("reads a replacement config even when its modification time and size match the old file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-stat-"));
+  const file = join(dir, "opencode.json");
+  const replacement = join(dir, "next.json");
+  const date = new Date("2023-10-01T00:00:00Z");
+  writeFileSync(file, '{"default_agent":"old"}');
+  utimesSync(file, date, date);
+  expect(readProjectValue(dir, ["default_agent"])).toBe("old");
+  writeFileSync(replacement, '{"default_agent":"new"}');
+  utimesSync(replacement, date, date);
+  renameSync(replacement, file);
+  expect(readProjectValue(dir, ["default_agent"])).toBe("new");
+});
 
 const FILE = `{
   // keep this comment
@@ -232,13 +247,15 @@ describe("OpenCode MCP servers dialog", { timeout: TEST_MS }, () => {
   });
 
   it("a slow GET /mcp answers pending within the caller timer and is never aborted", async () => {
-    const d = await boot({ file: FILE, env: { FAKE_OPENCODE_MCP_LOAD_MS: "1500" }, mcpWaitMs: 200 });
-    const first = await d.mcp({ type: "mcp.list" });
+    const d = await boot({ file: FILE, env: { FAKE_OPENCODE_MCP_LOAD_MS: "1500", FAKE_OPENCODE_CONFIG_DELAY_MS: "1500" }, mcpWaitMs: 200 });
+    const [first, again] = await Promise.all([d.mcp({ type: "mcp.list" }), d.mcp({ type: "mcp.list" })]);
     expect(first.servers.map((s: any) => [s.name, s.status]).sort()).toEqual([["broken", "pending"], ["echo", "pending"], ["oauthy", "pending"], ["off", "disabled"]]);
+    expect(again).toEqual(first);
     // The read went on: the folder is not marked broken, a later list shows the real states.
-    await new Promise((r) => setTimeout(r, 1600));
-    const later = await d.mcp({ type: "mcp.list" });
-    expect(later.servers.find((s: any) => s.name === "echo").status).toBe("connected");
+    await vi.waitFor(async () => {
+      const later = await d.mcp({ type: "mcp.list" });
+      expect(later.servers.find((s: any) => s.name === "echo").status).toBe("connected");
+    }, { timeout: 6000, interval: 100 });
     expect(d.requests("POST", "/instance/dispose")).toHaveLength(0);
   });
 

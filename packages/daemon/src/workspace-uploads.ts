@@ -225,6 +225,18 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
     }
   }
 
+  /** Recompute the chained digest once, just before publishing. A matching inode and size alone do not prove the bytes are unchanged. */
+  async function verifyStage(job: Job, file: FileHandle) {
+    const chunkBytes = job.chunkBytes ?? CHUNK_BYTES;
+    const buf = Buffer.allocUnsafe(Math.min(job.size, chunkBytes));
+    let digest = "";
+    for (let offset = 0; offset < job.size; offset += chunkBytes) {
+      const bytes = await readPiece(file, buf, offset, Math.min(chunkBytes, job.size - offset));
+      digest = createHash("sha256").update(digest).update(bytes).digest("hex");
+    }
+    if (digest !== job.digest) throw new UploadError("upload_changed", "The upload's temporary file contents changed.");
+  }
+
   async function finish(job: Job, id: string, msg: Extract<UploadRequest, { action: "finish" }>) {
     if (job.offset !== job.size) throw new UploadError("upload_offset", "The upload is incomplete.");
     // A lost reply or daemon restart after publishing still returns the original receipt.
@@ -259,6 +271,11 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
         checkDir(job);
         if (!sameFile(fh.fd, part)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
         const existing = statEntry(target);
+        if (!copy && existing && !(msg.replace === true && existing.isFile())) throw new UploadError("exists", "A file or folder with this name already exists.");
+        await verifyStage(job, fh);
+        checkDir(job);
+        const verified = statEntry(part);
+        if (!verified || !unchanged(st, verified)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
         if (copy) {
           await publishCopy(job, id, fh, target, copy);
         } else if (msg.replace === true && existing?.isFile()) {
@@ -269,6 +286,9 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
           checkDir(job);
           const stageNow = statEntry(part);
           if (!stageNow || !unchanged(st, stageNow)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
+          if (fs.busy(target)) throw new UploadError("in_use", "The upload destination is in use.");
+          const targetNow = statEntry(target);
+          if (!targetNow || !unchanged(existing, targetNow)) throw new UploadError("exists", "The upload destination changed during publishing.");
           renameSync(part, target);
         } else {
           // Exclusive and atomic. A concurrently created name (including a symlink) is preserved.

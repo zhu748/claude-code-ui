@@ -44,6 +44,7 @@ import { ClaudeAccountSection } from "./claude-account-settings.tsx";
 import { JiraSection } from "./jira-settings.tsx";
 import { overridesOf } from "./project-settings.ts";
 import { OpenCodeSection } from "./opencode-settings.tsx";
+import { CliToolsSection } from "./cli-tools-settings.tsx";
 import { CliProfilesSettings } from "./cli-profiles-settings.tsx";
 import { OpenAppSection } from "./open-app-settings.tsx";
 import { onDaemonMachine } from "./open-external-menu.ts";
@@ -988,6 +989,7 @@ export function SettingsDialog({ open, changed = 0, request, onClose, tabGroupin
   const t = useT();
   const [settings, setSettings] = useState<Settings>();
   const [cliProfiles, setCliProfiles] = useState(false);
+  const [cliTools, setCliTools] = useState(false);
   const [error, setError] = useState<string>();
   const [daemon, setDaemon] = useState<SettingsResult["daemon"]>();
   const [saving, setSaving] = useState(false);
@@ -1009,7 +1011,7 @@ export function SettingsDialog({ open, changed = 0, request, onClose, tabGroupin
     if (!open) return void setDraft({});
     let live = true;
     ask.current<SettingsResult>({ type: "settings.get" }).then(
-      (r) => live && (setSettings(r.settings), setCliProfiles(!!r.cliProfiles), setDaemon(r.daemon), setJiraToken(!!r.jiraToken), setJiraTokenReset(!!r.jiraTokenReset), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined)),
+      (r) => live && (setSettings(r.settings), setCliProfiles(!!r.cliProfiles), setCliTools(!!r.cliTools), setDaemon(r.daemon), setJiraToken(!!r.jiraToken), setJiraTokenReset(!!r.jiraTokenReset), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined)),
       (e: Error) => live && setError(e.message),
     );
     return () => void (live = false);
@@ -1235,6 +1237,7 @@ export function SettingsDialog({ open, changed = 0, request, onClose, tabGroupin
     ...(localHistory ? [{ id: "history", title: sectionTitle(localHistory.id), category: "Sessions" as const, body: daemonSection(localHistory) }] : []),
     ...(settings ? [{ id: "account", title: t("settings.group.account"), category: "Integrations" as const, body: <>{project && overrides.account !== undefined && side === LOCAL_SIDE && <OverriddenMarker id="settings-account-overridden" onOpen={openProject} />}<ClaudeAccountSection active={settings.claude?.account ?? ""} accounts={claudeAccounts} envToken={!!daemon?.claudeEnvToken} request={request} onResult={(r) => (setSettings(r.settings), setClaudeAccounts(r.claudeAccounts ?? []), setError(undefined))} onError={setError} onLogin={onLogin ?? (() => {})} /></> }] : []),
     ...(cliProfiles ? [{ id: "cli-profiles", title: t("settings.cli.title"), category: "Integrations" as const, body: <CliProfilesSettings request={request} sides={sides} initialSide={cliProfile?.side ?? project?.side} initialEngine={cliProfile?.engine} /> }] : []),
+    ...(cliTools ? [{ id: "cli-tools", title: t("settings.cliTools.title"), category: "Integrations" as const, body: <CliToolsSection request={request} openCodePath={settings?.opencode?.path} /> }] : []),
     ...(git ? [{ id: "git", title: sectionTitle(git.id), category: "Integrations" as const, body: daemonSection(git) }] : []),
     // GH-646: a daemon that lists editors (older ones and Sides have no `editor`). GH-1021: read-only for a browser not on the daemon machine.
     ...(settings?.editor && daemon?.editors

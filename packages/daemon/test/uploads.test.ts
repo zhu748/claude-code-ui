@@ -311,6 +311,29 @@ it("keeps a concurrently created destination and can publish under another name"
   expect(readdirSync(path).some((name) => WORKSPACE_UPLOAD_PART.test(name))).toBe(false);
 });
 
+it("refuses to publish if the staged bytes change after the chunk was acknowledged", async () => {
+  const { path, create, message } = setup();
+  const bytes = Buffer.from("abc");
+  const upload = create();
+  const finish = message({ action: "finish" });
+  await upload.request(message({ action: "begin", name: "report.txt", size: bytes.length }));
+  await upload.request(message({ action: "chunk", offset: 0, data: bytes.toString("base64"), digest: digestOf(bytes) }));
+  writeFileSync(join(path, `.claude-ui-upload-${finish.id}.part`), "xyz");
+  expect(await create().request(finish)).toMatchObject({ code: "upload_changed" });
+  expect(existsSync(join(path, "report.txt"))).toBe(false);
+});
+
+it("preserves an edit to the destination made during upload replacement", async () => {
+  const { path, create, message, history } = setup();
+  const target = join(path, "report.txt");
+  writeFileSync(target, "original");
+  const upload = create();
+  await upload.request(message({ action: "begin", name: "report.txt", size: 0 }));
+  history.mockImplementationOnce(() => writeFileSync(target, "edited"));
+  expect(await upload.request(message({ action: "finish", replace: true }))).toMatchObject({ code: "exists" });
+  expect(readFileSync(target, "utf8")).toBe("edited");
+});
+
 it.each(["write", "receipt"])("resumes a copy fallback interrupted during %s without another file", async (phase) => {
   const { path, state, create, message } = setup();
   const target = join(path, "report.txt");

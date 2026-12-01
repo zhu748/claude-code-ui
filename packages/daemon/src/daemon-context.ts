@@ -90,6 +90,7 @@ export type DaemonContext = {
   commandCache: Map<string, { at: number; list: Promise<SlashCommand[]> }>;
   // Settings and accounts
   appSettings: ReturnType<typeof createSettings>;
+  cliTools?: ReturnType<typeof import("./cli-tools.ts").createCliTools>;
   secrets: ReturnType<typeof createSecrets>;
   jira: ReturnType<typeof createJira>;
   /** The `settings.get` reply: the settings, the daemon, which Jira origins have a saved token (never a token). */

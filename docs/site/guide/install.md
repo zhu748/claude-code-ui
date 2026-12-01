@@ -5,7 +5,7 @@ claude-code-ui runs a small local server (the **daemon**) on your computer. You 
 ## What you need
 
 - **Node.js 22** or newer.
-- **Claude Code, logged in.** Run `claude login` once. claude-code-ui uses your Claude subscription. It does not use an API key.
+- **A model for your chosen engine.** For Claude sessions, sign in with `claude login` or use the Claude account settings. OpenCode offers free models and lets you connect other providers in its settings.
 - **Linux and WSL only:** a C++ toolchain, so the terminal panel can build. On Debian or Ubuntu: `sudo apt install build-essential python3`. Windows and macOS need nothing extra.
 
 ## How to start
@@ -25,6 +25,12 @@ claude-code-ui runs a small local server (the **daemon**) on your computer. You 
 5. Type a prompt and press <kbd>Enter</kbd>.
 
 A short **guided tour** shows you around the first time. Skip it, or restart it later in **Settings › Help & about**.
+
+## Install or update an engine
+
+Open **Settings › CLI tools** to see the versions and paths of Claude Code and OpenCode on the daemon's host. **Check for updates** shows the latest stable release. **Install managed copy** or **Update** downloads the package into the daemon's configuration directory using npm. Claude sessions use the Agent SDK's bundled CLI until a managed copy is installed.
+
+A fresh OpenCode install uses 1.x. Updates follow the installed major version. If you have set a custom binary path in **Settings › OpenCode**, update that binary with its original installer or clear the path to use a managed copy.
 
 ## Good to know
 

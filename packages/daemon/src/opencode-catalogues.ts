@@ -213,7 +213,10 @@ export function createOpenCodeCatalogues(ctx: CatalogueContext, o: OpenCodeCatal
     deferCleanup: (id) => OPENCODE_ID.test(id) && !srv.running(),
     onServerUp: (cb) => void srv.onUp(cb),
     settled: () => (v1.settled?.(), v2.settled?.()),
-    runtimeChanged: () => v1.runtimeChanged!(),
+    runtimeChanged: (binaryChanged) => {
+      if (binaryChanged) forget();
+      return v1.runtimeChanged!(binaryChanged);
+    },
     forget: (id) => (v1.forget?.(id), v2.forget?.(id)),
     settingsChanged: (before, after) => {
       if (after.opencode.path === before.opencode.path) return v1.settingsChanged?.(before, after);

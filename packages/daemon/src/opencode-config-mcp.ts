@@ -2,7 +2,7 @@
 // into the project config file by the daemon (opencode-config-file.ts; `PATCH /config` writes a file OpenCode does not read).
 import type { McpAddConfig, McpAuthResult, McpListResult, McpServerInfo } from "@claude-ui/protocol";
 import { EngineError, type EngineConfig } from "./engine-catalogue.ts";
-import { ConfigFileError, displayPath, docsOf, editFiles, editProjectFile, globalFiles, globalWriteTarget, keysOf, projectKeys } from "./opencode-config-file.ts";
+import { ConfigFileError, displayPath, docsOf, editFiles, editProjectFile, globalFiles, globalWriteTarget, keysOf, projectDocs, projectKeys } from "./opencode-config-file.ts";
 import { brokenState } from "./opencode-engine.ts";
 import type { OpenCodeServer } from "./opencode-server.ts";
 
@@ -20,25 +20,18 @@ type Status = Record<string, { status: string; error?: string }>;
 const fail = (code: string, message: string) => new EngineError(code, message);
 const USER_OR_PROJECT = "OpenCode servers are saved in the project's opencode.json or in ~/.config/opencode/opencode.json: use the Project or User scope.";
 
-/** Names of the servers the user's global OpenCode config defines (scope `user`). */
-function globalNames(strict = false): Set<string> {
-  try {
-    return keysOf(globalFiles(), ["mcp"]);
-  } catch (e) {
-    // The list shows the servers of an unreadable global file as dynamic; a write refuses with the parse error.
-    if (strict) throw e;
-    return new Set();
+const globalNames = () => keysOf(globalFiles(), ["mcp"]);
+
+/** Read the declarations once per list, in file precedence order. Even a partial entry can override `enabled`. */
+function declaredServers(docs: ReturnType<typeof docsOf>): Map<string, McpConfig> {
+  const entries = new Map<string, McpConfig>();
+  for (const { data: { mcp } } of docs) {
+    if (!mcp || typeof mcp !== "object" || Array.isArray(mcp)) continue;
+    for (const [name, entry] of Object.entries(mcp)) {
+      entries.set(name, entry && typeof entry === "object" && !Array.isArray(entry) ? { ...entries.get(name), ...entry } : {});
+    }
   }
-}
-/** The entry of server `name` in the highest global file that defines it (OpenCode's `GET /config` keeps the old global config until it restarts). */
-function globalEntry(name: string, docs: { file: string; data: Record<string, unknown> }[] = docsOf(globalFiles())): McpConfig | undefined {
-  try {
-    const hit = docs.filter((d) => d.data.mcp && typeof d.data.mcp === "object" && name in (d.data.mcp as object)).at(-1);
-    const v = (hit?.data.mcp as Record<string, unknown> | undefined)?.[name];
-    return v && typeof v === "object" ? (v as McpConfig) : undefined;
-  } catch {
-    return undefined;
-  }
+  return entries;
 }
 
 export const mapStatus = (s: string) => (s === "needs_auth" || s === "needs_client_registration" ? "needs-auth" : s);
@@ -57,6 +50,7 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
   const waitMs = o.waitMs ?? MCP_WAIT_MS;
   /** `GET /mcp` of a folder in flight: concurrent reads share it (the request is never aborted, so they would pile up on a slow OpenCode). */
   const reads = new Map<string, Promise<Status>>();
+  const configReads = new Map<string, Promise<Record<string, McpConfig> | undefined>>();
   /** Servers removed from the file while a session of the folder was busy (no dispose yet): hidden until OpenCode stops listing them. */
   const removed = new Map<string, Set<string>>();
 
@@ -89,30 +83,30 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
   };
 
   async function list(cwd: string): Promise<McpListResult> {
-    // Never cut off (a cold MCP load may hold it too), never an unhandled rejection: a failed read gives no type or command.
-    const config = server.request<{ mcp?: Record<string, McpConfig> }>("/config", { directory: cwd, timeoutMs: 0 }).then((c) => c.mcp ?? {}, () => undefined);
-    const first = await raced(read(cwd));
-    let defined: Record<string, McpConfig> = {};
+    // Both reads share the caller's deadline. Let each in-flight request finish for later polls.
+    let config = configReads.get(cwd);
+    if (!config) {
+      config = server.request<{ mcp?: Record<string, McpConfig> }>("/config", { directory: cwd, timeoutMs: 0 })
+        .then((c) => c.mcp ?? {}, () => undefined)
+        .finally(() => configReads.delete(cwd));
+      configReads.set(cwd, config);
+    }
+    const [first, runtime] = await Promise.all([raced(read(cwd)), raced(config)]);
+    const defined = runtime === "late" ? undefined : runtime.value;
+    const project = declaredServers(projectDocs(cwd));
+    let user = new Map<string, McpConfig>();
+    try {
+      user = declaredServers(docsOf(globalFiles()));
+    } catch {
+      // An unreadable global file shows its runtime servers as dynamic.
+    }
+    const local = (name: string) => project.has(name) ? { ...user.get(name), ...project.get(name) } : user.get(name);
     let status: Status;
     if (first === "late") {
-      const c = await raced(config);
-      // Without OpenCode's own answer, the servers of the files shown as pending (the dialog polls).
-      defined = c === "late" || !c.value ? Object.fromEntries([...projectKeys(cwd, ["mcp"]), ...globalNames()].map((n) => [n, {}])) : c.value;
-      status = Object.fromEntries(Object.entries(defined).map(([name, m]) => [name, { status: m.enabled === false ? "disabled" : "pending" }]));
+      const available = defined ? Object.entries(defined) : Array.from(new Set([...project.keys(), ...user.keys()]), (name) => [name, local(name)] as const);
+      status = Object.fromEntries(available.map(([name, m]) => [name, { status: m?.enabled === false ? "disabled" : "pending" }]));
     } else {
       status = first.value;
-      const c = await raced(config);
-      defined = c === "late" ? {} : (c.value ?? {});
-    }
-    const project = projectKeys(cwd, ["mcp"]);
-    const user = globalNames();
-    // Read once for every user-scope server below: globalEntry used to re-read (and re-parse, before the parse cache) all
-    // global files per server, on every poll of the dialog.
-    let globalDocs: { file: string; data: Record<string, unknown> }[] = [];
-    try {
-      globalDocs = docsOf(globalFiles());
-    } catch {
-      // As globalNames: an unreadable global file shows its servers as dynamic.
     }
     const gone = removed.get(cwd);
     if (gone) {
@@ -122,7 +116,7 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
     const servers: McpServerInfo[] = Object.entries(status)
       .filter(([name]) => !o.hidden(name) && !gone?.has(name))
       .map(([name, s]) => {
-        const c = defined[name] ?? (user.has(name) && !project.has(name) ? globalEntry(name, globalDocs) : undefined);
+        const c = (defined && Object.hasOwn(defined, name) ? defined[name] : undefined) ?? (!project.has(name) ? user.get(name) : undefined);
         return {
           name,
           status: mapStatus(s.status),
@@ -143,7 +137,7 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
     if (!NAME.test(name)) throw fail("invalid_input", `Not a server name: ${name}`);
     if (config.transport === "sse") throw fail("unsupported", "OpenCode has no SSE transport. Use HTTP.");
     if (scope === "project" && ownProject(cwd, name)) throw fail("already_exists", `A server named ${name} already exists in this project's opencode.json.`);
-    if (scope === "user" && globalNames(true).has(name)) throw fail("already_exists", `A server named ${name} already exists in ${displayPath(globalWriteTarget())}.`);
+    if (scope === "user" && globalNames().has(name)) throw fail("already_exists", `A server named ${name} already exists in ${displayPath(globalWriteTarget())}.`);
     const entry =
       config.transport === "stdio"
         ? { type: "local", command: [config.command, ...config.args], ...(config.env.length && { environment: pairs(config.env, "=") }) }
@@ -188,7 +182,7 @@ export function createOpenCodeMcpConfig(o: { server: OpenCodeServer; repair(cwd:
           return await list(cwd);
         case "mcp.remove": {
           if (msg.scope === "user") {
-            if (!globalNames(true).has(msg.name)) throw fail("invalid_input", `${msg.name} is not defined in ${displayPath(globalWriteTarget())}.`);
+            if (!globalNames().has(msg.name)) throw fail("invalid_input", `${msg.name} is not defined in ${displayPath(globalWriteTarget())}.`);
             editFiles(globalFiles(), globalWriteTarget(), ["mcp", msg.name], undefined);
             removed.set(cwd, (removed.get(cwd) ?? new Set()).add(msg.name));
             await raced(call(cwd, mcpPath(msg.name, "/disconnect")).catch(() => {}));

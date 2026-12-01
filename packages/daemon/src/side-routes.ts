@@ -93,6 +93,8 @@ export const ROUTES: { readonly [T in ClientMessage["type"]]: Route } = {
   "settings.get": NAMED,
   "cli.get": NAMED,
   "cli.configure": NAMED,
+  "cli.status": HUB,
+  "cli.install": HUB,
   "settings.set": HUB,
   "settings.project": HUB,
   "back.set": SESSION,

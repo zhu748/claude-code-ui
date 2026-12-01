@@ -134,8 +134,10 @@ const RECONNECT_MAX_MS = 10_000;
 const STREAM_WAIT_MS = 5000;
 
 export type OpenCodeServerOpts = {
-  /** Settings `opencode.path`: "" = look `opencode` up on PATH. */
+  /** Settings `opencode.path`: "" = use the managed binary or look `opencode` up on PATH. */
   path: () => string;
+  /** The daemon's managed installation takes priority over PATH when no explicit path is set. */
+  defaultBinary?: () => string | undefined;
   /** Test seam: the argv prefix used while `path()` is "" (replaces the PATH lookup). */
   command?: string[];
   /** Test seam: platform, WSL, home and file checks of the PATH lookup. */
@@ -193,6 +195,8 @@ export function createOpenCodeServer(o: OpenCodeServerOpts) {
     const path = o.path();
     if (path) return existsSync(path) ? [path] : undefined;
     if (o.command) return o.command;
+    const managed = o.defaultBinary?.();
+    if (managed) return [managed];
     const found = lookup(env(), o.lookup);
     if (found.windows) throw windowsOnly(found.windows);
     return found.cmd;
@@ -494,9 +498,9 @@ export function createOpenCodeServer(o: OpenCodeServerOpts) {
     /** Binary and version only, never `serve`. */
     async status(): Promise<OpenCodeStatus> {
       const path = o.path() || undefined;
+      if (up && child) return { state: "running", version: up.version, major: up.major, ...(path && { path }) };
       try {
         const { version, major } = await check();
-        if (up && child) return { state: "running", version, major, ...(path && { path }) };
         return lastError ? { state: "failed", version, major, message: lastError, ...(path && { path }) } : { state: "stopped", version, major, ...(path && { path }) };
       } catch (err) {
         if (!(err instanceof OpenCodeError)) throw err;

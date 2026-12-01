@@ -78,6 +78,14 @@ describe("searchFiles in a git repository", () => {
   it("searched from a subfolder, paths stay relative to it", async () => {
     expect(await searchFiles(join(dir, "src"), "main")).toEqual(["main.ts"]);
   });
+
+  it("keeps ignore rules when a visible folder has no results, but searches an explicitly opened ignored folder", async () => {
+    const logs = join(dir, "logs");
+    mkdirSync(logs);
+    writeFileSync(join(logs, "build.log"), "");
+    expect(await searchFiles(logs, "build")).toEqual([]);
+    expect(await searchFiles(join(dir, "dist"), "main")).toEqual(["main.js"]);
+  });
 });
 
 describe("prepared search targets", () => {
@@ -269,6 +277,16 @@ describe("searchFiles in nested repositories and submodules", () => {
     repoWith(dir, { "src/main.ts": "" });
     const repos = await reposOf(join(dir, "src"));
     expect(await searchFiles(join(dir, "src"), "main", 50, repos)).toEqual(["main.ts"]);
+  });
+
+  it("refreshes a cached subfolder search when its ancestor is invalidated", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "search-sub-refresh-"));
+    repoWith(dir, { "src/main.ts": "" });
+    const subdir = join(dir, "src");
+    expect(await searchFiles(subdir, "main")).toEqual(["main.ts"]);
+    rmSync(join(subdir, "main.ts"));
+    clearSearchCache(dir);
+    expect(await searchFiles(subdir, "main")).toEqual([]);
   });
 });
 

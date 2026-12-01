@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -280,6 +280,22 @@ describe("createUpdater", () => {
       expect(exit).toHaveBeenCalledWith(0);
     });
   });
+});
+
+it.skipIf(process.platform === "win32")("an installer timeout ends descendants before they can finish writing the staged files", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "npm-timeout-"));
+  const marker = join(dir, "unexpected-output");
+  const script = `
+    const { spawn } = require("node:child_process");
+    spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'late'), 3000)", process.argv[1]], { stdio: "inherit" });
+    console.log("child started");
+    setInterval(() => {}, 1000);
+  `;
+  const result = await runCommand(process.execPath, ["-e", script, marker], { timeoutMs: 1500 });
+  expect(result.code).toBeNull();
+  expect(result.output).toContain("child started");
+  expect(result.output).toContain("timed out");
+  expect(existsSync(marker)).toBe(false);
 });
 
 describe("winQuote", () => {

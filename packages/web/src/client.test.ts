@@ -166,20 +166,33 @@ describe("connect", () => {
     const statuses: ConnectionStatus[] = [];
     const n = countDials();
     const c = connect({ url: `ws://127.0.0.1:${port}/ws`, token: "bad", onEvent: () => {}, onStatus: (s) => statuses.push(s) });
-    await until(() => statuses.includes("unauthorized"));
-    await new Promise((r) => setTimeout(r, 1500));
-    vi.unstubAllGlobals();
-    expect(statuses).toEqual(["unauthorized"]);
-    expect(n.dials).toBe(1);
-    c.close();
+    let failure: unknown;
+    void c.request({ type: "ping" }).catch((err: unknown) => (failure = err));
+    try {
+      await until(() => statuses.includes("unauthorized"), 2000);
+      await vi.waitFor(() => expect(failure).toMatchObject({ code: "unauthorized" }), { timeout: 350 });
+      await expect(c.request({ type: "ping" })).rejects.toMatchObject({ code: "unauthorized" });
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(statuses).toEqual(["unauthorized"]);
+      expect(n.dials).toBe(1);
+      c.close();
+      vi.unstubAllGlobals();
 
-    // Token accepted by the probe, upgrade still failing (e.g. daemon restarting): keep reconnecting.
-    const statuses2: ConnectionStatus[] = [];
-    const c2 = connect({ url: `ws://127.0.0.1:${port}/ws`, token: "good", onEvent: () => {}, onStatus: (s) => statuses2.push(s) });
-    await until(() => statuses2.length > 0);
-    expect(statuses2[0]).toBe("reconnecting");
-    c2.close();
-    http.close();
+      // Token accepted by the probe, upgrade still failing (e.g. daemon restarting): keep reconnecting.
+      const statuses2: ConnectionStatus[] = [];
+      const c2 = connect({ url: `ws://127.0.0.1:${port}/ws`, token: "good", onEvent: () => {}, onStatus: (s) => statuses2.push(s) });
+      try {
+        await until(() => statuses2.length > 0, 2000);
+        expect(statuses2[0]).toBe("reconnecting");
+      } finally {
+        c2.close();
+      }
+    } finally {
+      c.close();
+      vi.unstubAllGlobals();
+      http.close();
+    }
+
   });
 
   it("search streams sessions.search.result of its reqId to onResult and resolves on the reply; other reqIds are ignored", async () => {
@@ -448,6 +461,24 @@ describe("batched apply of received messages (GH-760)", () => {
     expect(log.slice(2).join(" ").replace(/events /g, "")).toBe("3,4");
     c.close();
     d.stop();
+  });
+
+  it("ignores malformed or unknown frames before a valid reply", async () => {
+    let socket!: ServerSocket;
+    const d = await daemon((s) => (socket = s));
+    const c = connect({ url: d.url, token: "t", wakeEvents: noWake });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const reply = c.request({ type: "ping" }, { timeoutMs: 3000 });
+      await until(() => d.received.some((m) => m.type === "ping"), 2000);
+      const reqId = d.received.find((m) => m.type === "ping")!.reqId;
+      for (const message of [null, { type: "future-message", reqId }, { type: "reply", reqId, result: 7 }]) socket.send(JSON.stringify(message));
+      expect(await reply).toBe(7);
+    } finally {
+      c.close();
+      d.stop();
+      consoleError.mockRestore();
+    }
   });
 
   it("a non-event message between events flushes the batch first: order kept", async () => {

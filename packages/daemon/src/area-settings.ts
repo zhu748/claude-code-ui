@@ -26,6 +26,7 @@ const projectRefProblem = (p: unknown): string | undefined => {
 export type SettingsAreaContext = Pick<
   DaemonContext,
   | "appSettings"
+  | "cliTools"
   | "allowCliBypass"
   | "secrets"
   | "jira"
@@ -51,6 +52,15 @@ export type SettingsAreaContext = Pick<
 export function createSettingsArea(ctx: SettingsAreaContext, conn: Pick<Connection, "ws" | "sameHost" | "fromHub">): Area<SettingsTypes> {
   const { appSettings, secrets, jira, opts } = ctx;
   const cliConfig = () => publicCliConfig(secrets.cliConfig(), ctx.allowCliBypass);
+  const cliTool = async (msg: Msg<"cli.status" | "cli.install">, { reply, fail }: Respond) => {
+    if (!ctx.cliTools || conn.fromHub) return fail("cli_unavailable", "CLI management is available on the Hub.");
+    if (msg.engine !== "claude" && msg.engine !== "opencode") return fail("bad_request", "Unknown CLI.");
+    try {
+      return reply(msg.type === "cli.install" ? await ctx.cliTools.install(msg.engine) : await ctx.cliTools.status(msg.engine, msg.latest === true));
+    } catch (err) {
+      return fail(err instanceof ConfigError ? err.code : "cli_failed", (err as Error).message);
+    }
+  };
   const configureCli = async (msg: Msg<"cli.configure">, { reply, fail }: Respond) => {
     const { engine } = msg;
     const processConfig = (configuration: ReturnType<typeof secrets.cliConfig>) => {
@@ -253,6 +263,8 @@ export function createSettingsArea(ctx: SettingsAreaContext, conn: Pick<Connecti
     "settings.get": (_msg, { reply }) => reply(ctx.settingsReply()),
     "cli.get": (_msg, { reply }) => reply(cliConfig()),
     "cli.configure": configureCli,
+    "cli.status": cliTool,
+    "cli.install": cliTool,
     "jira.token": jiraToken,
     "claude.account.add": accountAdd,
     "claude.account.remove": accountRemove,

@@ -35,7 +35,7 @@ export type OpenCodeCatalogueOpts = {
   runtimeHeld?: () => boolean;
   onRuntimeReload?: () => void;
   /** Test seam: `command` replaces the PATH lookup of `opencode` (argv prefix), `env` is added to the OpenCode child's environment. */
-  server?: { command?: string[]; env?: () => NodeJS.ProcessEnv; startTimeoutMs?: number; /** The server to use instead of a new one (opencode-catalogues.ts shares one between both adapters). */ instance?: OpenCodeServer; /** How long `session.list` waits for OpenCode (default 3 s). */ listWaitMs?: number; /** How long the MCP servers dialog waits for OpenCode before it shows the servers as pending (default 3 s). */ mcpWaitMs?: number };
+  server?: { command?: string[]; defaultBinary?: () => string | undefined; env?: () => NodeJS.ProcessEnv; startTimeoutMs?: number; /** The server to use instead of a new one (opencode-catalogues.ts shares one between both adapters). */ instance?: OpenCodeServer; /** How long `session.list` waits for OpenCode (default 3 s). */ listWaitMs?: number; /** How long the MCP servers dialog waits for OpenCode before it shows the servers as pending (default 3 s). */ mcpWaitMs?: number };
   /** How OpenCode reaches the daemon's MCP route (the route itself stays in server.ts). */
   mcp: OpenCodeMcpRoute;
 };
@@ -104,13 +104,19 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
    * the other reloads: the change stays pending and is retried when a turn ends and every 30 s (folder-reload.ts). A stopped server reads the files when it starts.
    */
   const globalReloads = createFolderReloads({ all: true, reload: async () => !openCode.running() || (!openCodeHeld() && (await restartOpenCode(), true)), changed: (kind, cwd) => ctx.broadcast({ type: "config.changed", kind, cwd }) });
+  let binaryReload = false;
   const runtimeReloads = createFolderReloads({
     reload: async () => {
       if (openCodeHeld() || (openCode.starting() && !openCode.running())) return false;
-      if (openCode.running()) await restartOpenCode();
+      const changedBinary = binaryReload;
+      if (openCode.running() || changedBinary) {
+        binaryReload = false;
+        await restartOpenCode();
+      }
       else openCodeEngine.dropLimits();
       o.onRuntimeReload?.();
       ctx.broadcast({ type: "opencode.providersChanged" });
+      if (changedBinary && openCodeWanted(appSettings.get().sessions.engine, new Map(settings.entries()))) ctx.broadcast({ type: "sessions.changed" });
       return true;
     },
     changed: () => {},
@@ -462,7 +468,10 @@ export function createOpenCodeCatalogue(ctx: CatalogueContext, o: OpenCodeCatalo
     },
     // A model refresh held back by a running OpenCode session no longer waits for it.
     settled: () => (void flushProviders(), reloads.settled(), globalReloads.settled(), runtimeReloads.settled()),
-    runtimeChanged: () => runtimeReloads.request("", ["models"]),
+    runtimeChanged: (binaryChanged) => {
+      if (binaryChanged) binaryReload = true;
+      return runtimeReloads.request("", ["models"]);
+    },
     // The session's data was deleted outside the daemon (dropGone): without this the entry answers isLocal/knownIds forever.
     forget: (id) => void openCodeMeta.delete(id),
     settingsChanged: (before: Settings, next: Settings) => {

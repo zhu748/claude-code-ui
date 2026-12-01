@@ -50,29 +50,30 @@ export function keysOf(files: string[], path: (string | number)[]): Set<string> 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /**
- * Parsed configs keyed by path, kept while the file's size and mtime stay (json-file.ts's stat-keyed pattern): the MCP and
+ * Parsed configs keyed by path and file metadata (json-file.ts's stat-keyed pattern): the MCP and
  * skills dialogs poll every few seconds, and every poll used to re-read and re-parse every config file several times over
- * (project and global sets, plus once per user-scope server), all synchronously on the daemon's loop. A write invalidates
- * itself (the temp-file rename gives a new stat); other processes' writes change the stat too.
+ * (project and global sets, plus once per user-scope server), all synchronously on the daemon's loop. The inode and change time
+ * invalidate a replacement even when its writer preserves the size and modification time.
  */
-const PARSE_CACHE = new Map<string, { size: number; mtimeMs: number; text: string; data: Record<string, unknown> }>();
+const PARSE_CACHE = new Map<string, { stamp: string; text: string; data: Record<string, unknown> }>();
 const PARSE_CACHE_MAX = 300;
 
 /** The parsed content of a file; a file that does not parse is refused with the parse error. */
 function read(file: string): { text: string; data: Record<string, unknown> } {
-  const st = statSync(file, { throwIfNoEntry: false });
-  if (st) {
-    const c = PARSE_CACHE.get(file);
-    if (c && c.size === st.size && c.mtimeMs === st.mtimeMs) return { text: c.text, data: c.data };
-  }
+  const st = statSync(file, { bigint: true, throwIfNoEntry: false });
+  const stamp = st && `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  const cached = PARSE_CACHE.get(file);
+  if (stamp && cached?.stamp === stamp) return cached;
   const text = st ? readFileSync(file, "utf8") : `{\n  "$schema": "${SCHEMA}"\n}\n`;
   const errors: ParseError[] = [];
   const data = parse(text, errors, { allowTrailingComma: true });
   if (errors.length) throw new ConfigFileError("config_invalid", `${file} does not parse (${printParseErrorCode(errors[0]!.error)} at offset ${errors[0]!.offset}). Fix it and try again.`);
   if (data === null || typeof data !== "object" || Array.isArray(data)) throw new ConfigFileError("config_invalid", `${file} is not a JSON object.`);
-  if (st) {
-    if (PARSE_CACHE.size >= PARSE_CACHE_MAX) PARSE_CACHE.clear();
-    PARSE_CACHE.set(file, { size: st.size, mtimeMs: st.mtimeMs, text, data: data as Record<string, unknown> });
+  if (stamp) {
+    PARSE_CACHE.set(file, { stamp, text, data: data as Record<string, unknown> });
+    if (PARSE_CACHE.size > PARSE_CACHE_MAX) PARSE_CACHE.delete(PARSE_CACHE.keys().next().value!);
+  } else {
+    PARSE_CACHE.delete(file);
   }
   return { text, data: data as Record<string, unknown> };
 }

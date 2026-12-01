@@ -144,6 +144,8 @@ export function connect(opts: {
     announce = undefined;
     if (isOpen) ready = new Promise<void>((r) => (markOpen = r));
     isOpen = false;
+    queue = [];
+    head = 0;
     for (const p of pending.values()) p.reject(new Error("disconnected"));
     pending.clear();
   }
@@ -187,6 +189,7 @@ export function connect(opts: {
     if (m.type === "daemon_stale") return opts.onStale?.(m.note), false;
     if (m.type === "daemon_slept") return opts.onSlept?.(m), false;
     if (m.type === "sessions.search.result") return streams.get(m.reqId)?.(m), false;
+    if (m.type !== "reply" && m.type !== "error") return false;
     const p = m.reqId ? pending.get(m.reqId) : undefined;
     // A reply that arrives after its socket went down: markDown already rejected the request.
     // A reply to a request stopped here (timed out / aborted): drop it silently.
@@ -216,8 +219,10 @@ export function connect(opts: {
       let parsed: ServerMessage;
       try {
         parsed = JSON.parse(data);
+        if (!parsed || typeof parsed !== "object" || typeof parsed.type !== "string") throw new Error("Expected a message object with a type");
       } catch (err) {
         console.error("claude-ui: bad message from the daemon:", err);
+        if (clock() - start >= DRAIN_BUDGET_MS) break;
         continue;
       }
       const m = parsed;
@@ -234,7 +239,14 @@ export function connect(opts: {
       if (settled || clock() - start >= DRAIN_BUDGET_MS) break;
     }
     flush();
-    if (head < queue.length) return scheduleDrain();
+    if (head < queue.length) {
+      // A sustained stream may never empty the queue. Release its consumed prefix periodically.
+      if (head >= 1024 && head * 2 >= queue.length) {
+        queue = queue.slice(head);
+        head = 0;
+      }
+      return scheduleDrain();
+    }
     queue = [];
     head = 0;
   }
@@ -276,7 +288,7 @@ export function connect(opts: {
       helloTimer = setTimeout(() => announce?.(undefined), HELLO_WAIT_MS);
     });
     sock.addEventListener("message", (ev) => {
-      if (!current()) return;
+      if (!current() || closed || sockDown) return;
       queue.push({ sock, data: ev.data });
       scheduleDrain();
     });
@@ -295,6 +307,7 @@ export function connect(opts: {
       if (closed || !current()) return;
       if (rejected) {
         unauthorized = true;
+        markOpen(); // Wake requests that were waiting for the first authenticated connection.
         return opts.onStatus?.("unauthorized");
       }
       if (wokeWhileDialing) {
@@ -344,15 +357,16 @@ export function connect(opts: {
   async function send<T>(msg: Request, reqId: string, interrupted?: Promise<never>, onSent?: () => void, stopped?: () => Error | undefined): Promise<T> {
     await (interrupted ? Promise.race([ready, interrupted]) : ready);
     if (closed) throw new Error("disconnected");
+    if (unauthorized) throw Object.assign(new Error("unauthorized"), { code: "unauthorized" });
     const error = stopped?.();
     if (error) throw error;
     const socket = ws;
-    if (socket?.readyState !== WebSocket.OPEN) throw new Error("disconnected");
+    if (!isOpen || sockDown || socket?.readyState !== WebSocket.OPEN) throw new Error("disconnected");
     return new Promise<T>((resolve, reject) => {
       pending.set(reqId, { resolve: resolve as (r: unknown) => void, reject });
       try {
         socket.send(JSON.stringify({ ...msg, reqId }));
-        onSent?.();
+        if (onSent) guard("request onSent", onSent);
       } catch (err) {
         pending.delete(reqId);
         reject(err);

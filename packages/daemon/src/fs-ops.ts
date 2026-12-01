@@ -211,7 +211,7 @@ export async function deleteEntry(ctx: FsOpsContext, path: string, dryRun: boole
   if (isFailure(r)) return r;
   let st;
   try {
-    st = lstatSync(r.target);
+    st = lstatSync(r.target, { bigint: true });
   } catch (err) {
     return fsFailure(err, r.target);
   }
@@ -220,6 +220,9 @@ export async function deleteEntry(ctx: FsOpsContext, path: string, dryRun: boole
   if (dryRun) return count;
   if (parentChanged(r.parent)) return changed(path);
   try {
+    if (st.isDirectory() && ctx.busy(r.target)) return fail("in_use", `a session works in ${r.target}`);
+    const current = lstatSync(r.target, { bigint: true });
+    if (current.dev !== st.dev || current.ino !== st.ino) return changed(path);
     if (st.isDirectory()) await rm(r.target, { recursive: true, force: false, maxRetries: 3 });
     else await unlink(r.target);
     return count;

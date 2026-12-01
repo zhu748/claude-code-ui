@@ -7,7 +7,7 @@ import type { Area, Connection, Handlers, Msg, Respond } from "./dispatch.ts";
 import { claudeBin } from "./claude-bin.ts";
 import { MAX_TERMINAL_INPUT_BYTES } from "@claude-ui/protocol";
 
-export type TerminalAreaContext = Pick<DaemonContext, "allowed" | "isRemoving" | "terminals" | "claudeLoginChanged"> & { opts: Pick<DaemonContext["opts"], "claudeBin"> };
+export type TerminalAreaContext = Pick<DaemonContext, "allowed" | "isRemoving" | "terminals" | "claudeLoginChanged" | "cliTools"> & { opts: Pick<DaemonContext["opts"], "claudeBin"> };
 
 const isSize = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= 1000;
 
@@ -26,7 +26,7 @@ export function createTerminalArea(ctx: TerminalAreaContext, conn: Connection): 
     const full = terminals.limit(conn.ws);
     if (full) return r.fail("too_many_terminals", full);
     try {
-      const login = msg.login && { file: opts.claudeBin ?? claudeBin(), args: ["auth", "login"], title: "Claude login", onExit: (code: number) => code === 0 && claudeLoginChanged() };
+      const login = msg.login && { file: opts.claudeBin ?? ctx.cliTools?.managed("claude") ?? claudeBin(), args: ["auth", "login"], title: "Claude login", onExit: (code: number) => code === 0 && claudeLoginChanged() };
       return r.reply({ terminal: terminals.create(cwd, msg.cols, msg.rows, conn.ws, login || undefined) });
     } catch (err) {
       return r.fail("spawn_failed", String(err));

@@ -387,6 +387,7 @@ const server = createServer(async (req, res) => {
   // The scripted config (default_agent, small_model) under the project files' keys (mcp).
   // FAKE_OPENCODE_CONFIG_CACHE=1: the project files are read once per directory and again after POST /instance/dispose, like the real server (a hand edit shows only then).
   if (url.pathname === "/config" && req.method === "GET") {
+    if (process.env.FAKE_OPENCODE_CONFIG_DELAY_MS) await sleep(Number(process.env.FAKE_OPENCODE_CONFIG_DELAY_MS));
     if (process.env.FAKE_OPENCODE_CONFIG_CACHE !== "1") return json(200, mergedConfig(dir));
     return json(200, mergedConfig(dir, configCache.get(dir ?? "") ?? (configCache.set(dir ?? "", projectConfig(dir)), configCache.get(dir ?? ""))));
   }

@@ -34,6 +34,8 @@ import type { Connection } from "./dispatch.ts";
 import { createJira, jiraOrigin } from "./jira.ts";
 import { createSecrets, type Secrets } from "./secrets.ts";
 import { activeProfile, claudeProfileEnv, claudeProfileSettings, openCodeProfileEnv, profileModelRows } from "./cli-profiles.ts";
+import { createCliTools } from "./cli-tools.ts";
+import { claudeBin } from "./claude-bin.ts";
 import { createWorktree, gitDirsOf, gitEscapes, gitStatus, gitTopOf, limiter, listRepos, listWorktrees, originKeyOf, removeWorktree, WorktreeError, markRepoStale, markWorktreeStale, type CreateWorktreeOptions } from "./git.ts";
 import { createWarmCommitMessage, warmWanted } from "./commit-message.ts";
 import { createNotifier, type Push } from "./push.ts";
@@ -52,7 +54,7 @@ import { createBackReminders, TICK_MS as BACK_TICK_MS, type Due } from "./back-r
 import { CONTINUE_GAP_MS, CONTINUE_PROMPT, createAutoContinue } from "./auto-continue.ts";
 import { listModels, queuedQuery, Session, type SessionSettings, type Transcript } from "./session.ts";
 import { createTerminals } from "./terminals.ts";
-import { ConfigError, createConfig, runCli, timed, type CliRunner} from "./config.ts";
+import { claudeBin as configClaudeBin, ConfigError, createCliRunner, createConfig, timed, type CliRunner } from "./config.ts";
 import { createPlugins } from "./plugins.ts";
 import { addonAssetHeaders, addonHeaders, createAddons } from "./addons.ts";
 import { MAX_THEME_CSS, scopeCss } from "./addon-css.ts";
@@ -234,13 +236,15 @@ async function withParallelCalls(file: string | undefined, messages: SessionMess
  * `listCache`: reuse the last transcript scan while no transcript file under `projectsDir` changed (default: on with the
  * SDK's own listSessions()).
  * `hostnames`: hostnames besides loopback that browsers may reach the daemon by, e.g. a `tailscale serve` name (ADR 0003).
- * `cli`: runs the Claude Code CLI for config writes (default: the SDK-bundled binary). `configHoldMs`: config query hold.
+ * `cli`: runs the selected Claude Code CLI for config writes. `configHoldMs`: config query hold.
  * `configPollMs`: pause between the reads that confirm a skill state change.
  * `modelListWaitMs`: how long session.list waits for the model list (default MODEL_LIST_WAIT_MS).
  */
 export function createDaemon(opts: {
   /** Hub only: addons and their checkouts (docs/spec.md "Addons"). Unset: addons.* fail addons_unavailable. */
   addonsDir?: string;
+  /** Where the Hub's managed Claude Code and OpenCode installations live. */
+  cliToolsDir?: string;
   /** Directory no Artifact preview (page or supporting file) may read: the daemon's config dir (token, settings). Default configDir(). */
   privateDir?: string;
   /** This daemon's persistent identity for `daemon_hello` (main.ts: `loadDaemonId()`); default a random id per run. */
@@ -354,7 +358,7 @@ export function createDaemon(opts: {
       broadcast({ type: "account_usage", key, usage });
       if (key === globalAccount()) broadcast({ type: "plan_usage", usage });
     },
-    read: (key, refresh) => queuedQuery(refresh, opts.query, { env: claudeEnvOf(key) }),
+    read: (key, refresh) => queuedQuery(refresh, queryWithCli, { env: claudeEnvOf(key) }),
     oauthToken: (key) => (key === globalAccount() ? opts.oauthToken : undefined) ?? usesOauthToken(claudeEnvOf(key)),
     name: (key) => accountNameOf(key),
   });
@@ -440,6 +444,17 @@ export function createDaemon(opts: {
   const projectsDir = opts.projectsDir ?? join(claudeDir, "projects");
   const projects = opts.projects ?? createProjects();
   const appSettings = opts.appSettings ?? createSettings();
+  const cliTools = opts.cliToolsDir ? createCliTools({
+    dir: opts.cliToolsDir,
+    bundledClaude: claudeBin,
+    openCodePath: () => appSettings.get().opencode.path,
+    onChanged: async (engine) => {
+      if (engine === "opencode") return (await catalogues.byName(engine)?.runtimeChanged?.(true)) !== false;
+      claudeLoginChanged("Claude CLI updated");
+      return true;
+    },
+  }) : undefined;
+  const runDaemonCli = opts.cli ?? createCliRunner(() => process.env.CLAUDE_UI_CLAUDE_BIN || cliTools?.managed("claude") || configClaudeBin());
   /** GH-668: the ready process of Generate (the global Claude model, GH-984); used only while `git.commitMessageWarm` is on and the global engine is Claude. */
   const warmCommit = createWarmCommitMessage((input) => queryWithProfile({
     ...input,
@@ -526,9 +541,14 @@ export function createDaemon(opts: {
   const localHistory = createLocalHistory({ dir: opts.historyDir ?? join(tmpdir(), `claude-ui-history-${randomUUID()}`), settings: (path) => historySettings(appSettings.get(), path), allowed: (p) => allowed(p) });
   const secrets = opts.secrets ?? createSecrets();
   const profileFlags = new Set<string>();
+  function queryWithCli(input: Parameters<typeof sdkQuery>[0]): ReturnType<typeof sdkQuery> {
+    const query = opts.query ?? sdkQuery;
+    const path = input.options?.pathToClaudeCodeExecutable ? undefined : cliTools?.managed("claude");
+    return query(path ? { ...input, options: { ...input.options, pathToClaudeCodeExecutable: path } } : input);
+  }
   /** Use a private flag settings file so project env overrides cannot redirect a profile's key. The argv contains only the filename. */
   function queryWithProfile(input: Parameters<typeof sdkQuery>[0]): ReturnType<typeof sdkQuery> {
-    const query = opts.query ?? sdkQuery;
+    const query = queryWithCli;
     const runtime = secrets.cliConfig().claude.runtime;
     if (runtime.disableWebSearch || runtime.disableWebFetch) {
       const denied = new Set(input.options?.disallowedTools);
@@ -581,7 +601,7 @@ export function createDaemon(opts: {
   }
   const jira = createJira({ config: (project) => jiraSettings(appSettings.get(), project), token: (o) => secrets.jiraToken(o), ...(opts.jiraFetch && { fetch: opts.jiraFetch }) });
   /** `settings.get` / `settings.set` / `jira.token` reply: the settings, the daemon, whether a Jira token is saved (never the token). */
-  const settingsReply = (settings = appSettings.get()) => ({ settings, daemon: daemonInfo(), cliProfiles: true as const, jiraToken: !!secrets.jiraToken(jiraOrigin(settings.jira.url)), jiraTokens: secrets.jiraOrigins(), projectPatch: true as const, claudeAccounts: secrets.claudeAccounts(), ...(secrets.jiraTokenReset() && { jiraTokenReset: true as const }) });
+  const settingsReply = (settings = appSettings.get()) => ({ settings, daemon: daemonInfo(), cliProfiles: true as const, ...(cliTools && { cliTools: true as const }), jiraToken: !!secrets.jiraToken(jiraOrigin(settings.jira.url)), jiraTokens: secrets.jiraOrigins(), projectPatch: true as const, claudeAccounts: secrets.claudeAccounts(), ...(secrets.jiraTokenReset() && { jiraTokenReset: true as const }) });
   /** The Claude account of the settings as the CLI env takes it: undefined = Default, null = CLI login, a token; an unknown id (removed, hand edit) is Default. */
   const accountToken = () => {
     const a = appSettings.get().claude.account;
@@ -633,7 +653,7 @@ export function createDaemon(opts: {
     if (!p) {
       // Throwaway CLI config: the test touches neither ~/.claude nor the keychain login (the env token wins).
       const dir = mkdtempSync(join(tmpdir(), "claude-ui-test-"));
-      p = (async () => testOutcome(await (opts.cli ?? runCli)(TEST_ARGS, dir, "", TEST_TIMEOUT_MS, { ...env, CLAUDE_CONFIG_DIR: dir }), token))().finally(() => {
+      p = (async () => testOutcome(await runDaemonCli(TEST_ARGS, dir, "", TEST_TIMEOUT_MS, { ...env, CLAUDE_CONFIG_DIR: dir }), token))().finally(() => {
         rmSync(dir, { recursive: true, force: true });
         accountTests.delete(id);
       });
@@ -684,9 +704,9 @@ export function createDaemon(opts: {
   const updater: Updater | undefined =
     opts.update && createUpdater({ ...opts.update, busy: () => ({ sessions: [...sessions.values()].filter((s) => s.working()).length, terminals: terminals.count() }), broadcast });
   updater?.start();
-  const config = createConfig({ envFor: claudeEnvFor, query: queryWithProfile, cli: opts.cli, holdMs: opts.configHoldMs, pollMs: opts.configPollMs, onChanged: (kind, cwd) => (commandCache.clear(), broadcast({ type: "config.changed", kind, cwd })) });
+  const config = createConfig({ envFor: claudeEnvFor, query: queryWithProfile, cli: runDaemonCli, holdMs: opts.configHoldMs, pollMs: opts.configPollMs, onChanged: (kind, cwd) => (commandCache.clear(), broadcast({ type: "config.changed", kind, cwd })) });
   const plugins = createPlugins({
-    cli: opts.cli ?? runCli,
+    cli: runDaemonCli,
     // Plugins are user- or project-wide: every live query reloads, as the extension reloads every open session.
     reload: async () => {
       const live = [...sessions.values()].filter((s) => s.live());
@@ -741,15 +761,15 @@ export function createDaemon(opts: {
       throw e;
     });
   };
-  /** The Claude login or account changed: models, plan usage and live CLIs are read again. */
-  const claudeLoginChanged = () => {
+  /** A new Claude login, account or binary invalidates models, plan usage and live CLIs. */
+  const claudeLoginChanged = (reason = "Claude login changed") => {
     modelCaches.clear();
     commandCache.clear();
     config.dropAll();
     for (const s of sessions.values()) {
       if (s.info().engine === "opencode") continue;
       if (!s.releaseQuery()) s.staleLogin = true;
-      else console.log(`session ${s.id}: Claude login changed, CLI closed`);
+      else console.log(`session ${s.id}: ${reason}, CLI closed`);
     }
     // The meter of the old global account stays until the new one answers: an empty one now (never null: it hides the meter).
     const hadUsage = lastGlobalAccount !== undefined && plans.get(lastGlobalAccount)?.current() !== undefined;
@@ -1538,7 +1558,7 @@ export function createDaemon(opts: {
         modelListWaitMs: opts.modelListWaitMs,
       }),
       createOpenCodeCatalogues(catalogueCtx, {
-        server: opts.opencode,
+        server: { ...opts.opencode, defaultBinary: () => cliTools?.managed("opencode") },
         runtime: (major, base) => {
           const config = secrets.cliConfig();
           return { env: openCodeProfileEnv(config, major, base), profile: activeProfile(config, "opencode") };
@@ -2413,6 +2433,7 @@ export function createDaemon(opts: {
     inDir,
     workerHold: (p) => orchestration.holdIn(p, inDir),
     appSettings,
+    cliTools,
     secrets,
     allowCliBypass: !!opts.allowBypass,
     jira,
