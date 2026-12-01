@@ -9,30 +9,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { ComponentProps, HTMLAttributes } from "react";
-import {
-  lazy,
-  memo,
-  Suspense,
-  use,
-  useMemo,
-} from "react";
-import { Streamdown } from "streamdown";
-import { useAddonFenceRenderers } from "../../addon-render.tsx";
-import { SHELL_LANGUAGES, ShellFence } from "../../shell-fence.tsx";
-import { VisualizeContext } from "../../visualize-context.ts";
-import { useDark } from "../../theme.ts";
-import { backslashMathToDollars, needsOf, useMarkdownPlugins } from "../../markdown-plugins.ts";
-import { MathPlaceholderParagraph, MermaidPlaceholder } from "../../markdown-placeholders.tsx";
-
-const LazyVisualizeFence = lazy(() => import("../../visualize-block.tsx").then((m) => ({ default: m.VisualizeFence })));
-function VisualizeFenceSlot(props: { code: string; isIncomplete: boolean; language: string }) {
-  return (
-    <Suspense fallback={null}>
-      <LazyVisualizeFence {...props} />
-    </Suspense>
-  );
-}
+import { Suspense, use, type ComponentProps, type HTMLAttributes } from "react";
+import type { MessageResponseProps } from "./message-response.tsx";
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: "system" | "user" | "assistant";
@@ -117,54 +95,22 @@ export const MessageAction = ({
   return button;
 };
 
-export type MessageResponseProps = ComponentProps<typeof Streamdown>;
+let response: typeof import("./message-response.tsx").MessageResponse | undefined;
+let loadingResponse: Promise<NonNullable<typeof response>> | undefined;
 
-export const MessageResponse = memo(
-  ({ className, ...props }: MessageResponseProps) => {
-    // Fences an addon draws (GH-516): its renderer is checked before mermaid and the code plugin. The constant stays while there are none.
-    const addonRenderers = useAddonFenceRenderers();
-    // The built-in `visualize` renderer (GH-690) goes first: it wins over an addon claiming the same fence.
-    const on = use(VisualizeContext);
-    // Mermaid draws with its own palette: without the dark theme its lines vanish on a dark background.
-    const dark = useDark();
-    const mermaid = useMemo(() => ({ config: { theme: dark ? ("dark" as const) : ("default" as const) } }), [dark]);
-    // katex, mermaid and shiki load only for a text that has math, a mermaid fence or a code fence (markdown-plugins.ts).
-    const text = typeof props.children === "string" ? props.children : "";
-    const streamdownPlugins = useMarkdownPlugins(text);
-    // While a plugin loads, its block reserves about the height of the final render (GH-790), so the content below does not jump.
-    const needs = useMemo(() => needsOf(text), [text]);
-    const waitMermaid = needs.mermaid && !streamdownPlugins.mermaid;
-    const waitMath = needs.math && !streamdownPlugins.math;
-    const renderers = useMemo(
-      () => [
-        ...(on ? [{ language: ["visualize"], component: VisualizeFenceSlot as never }] : []),
-        ...addonRenderers,
-        { language: SHELL_LANGUAGES, component: ShellFence as never },
-        ...(waitMermaid ? [{ language: ["mermaid"], component: MermaidPlaceholder as never }] : []),
-      ],
-      [on, waitMermaid, addonRenderers],
-    );
-    const components = useMemo(() => (waitMath ? { p: MathPlaceholderParagraph, ...props.components } : props.components), [waitMath, props.components]);
-    return (
-      <Streamdown
-        className={cn(
-          "size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-          className
-        )}
-        mermaid={mermaid}
-        plugins={renderers.length ? { ...streamdownPlugins, renderers } : streamdownPlugins}
-        {...props}
-        components={components}
-        // While the math plugin loads a `\[ \]` block is a `$$` block, so the placeholder paragraph reserves its height.
-        {...(waitMath && { children: backslashMathToDollars(text) })}
-      />
-    );
-  },
-  (prevProps, nextProps) =>
-    prevProps.children === nextProps.children &&
-    nextProps.isAnimating === prevProps.isAnimating &&
-    // UserMarkdown passes its own plugins, which change once the code plugin has loaded.
-    nextProps.plugins === prevProps.plugins
-);
+export function loadMessageResponse() {
+  return (loadingResponse ??= import("./message-response.tsx").then((m) => (response = m.MessageResponse)));
+}
 
-MessageResponse.displayName = "MessageResponse";
+function MarkdownResponse(props: MessageResponseProps) {
+  const Response = response ?? use(loadMessageResponse());
+  return <Response {...props} />;
+}
+
+export function MessageResponse(props: MessageResponseProps) {
+  return (
+    <Suspense fallback={<div className={cn("whitespace-pre-wrap break-words", props.className)}>{props.children}</div>}>
+      <MarkdownResponse {...props} />
+    </Suspense>
+  );
+}

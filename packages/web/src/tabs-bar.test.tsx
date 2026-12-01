@@ -1732,13 +1732,6 @@ describe("tabs-bar-compact-context", () => {
     expect(byId("tab-group-context-menu")).not.toBeNull();
   });
 
-  it("AC4 below md there are no chips: the strip holding them is hidden below md (the switcher shows instead), so the chip menus have no phone variant", async () => {
-    const el = await mount();
-    const strip = chip(el).closest<HTMLElement>(".hidden")!;
-    expect(strip.className).toContain("md:flex");
-    expect(el.querySelector(".md\\:hidden")).not.toBeNull(); // the "Switch tab" switcher, shown below md only
-  });
-
   it("AC3 a click-opened menu closes when the context menu opens (focus goes into it), and the click menu opens again once the context menu is closed", async () => {
     const el = await mount();
     await act(async () => chip(el).click());

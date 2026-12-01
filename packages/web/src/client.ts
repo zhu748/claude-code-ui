@@ -24,6 +24,7 @@ const OFFLINE_AFTER = 5;
 /** A socket open after the page was hidden at least this long is probed with a ping on wake: the OS may have dropped the connection without telling the page. */
 const PROBE_AFTER_MS = 10_000;
 const PROBE_TIMEOUT_MS = 1_000;
+const AUTH_PROBE_TIMEOUT_MS = 1_500;
 /** One drain task applies received messages for at most this long, then yields so the page can paint, take input and read its socket. */
 const DRAIN_BUDGET_MS = 8;
 /** How long after the socket opened to wait for `daemon_hello` before onOpen runs without it. */
@@ -108,6 +109,7 @@ export function connect(opts: {
     console.warn("claude-ui: socket down:", lastDrop);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let authProbe: AbortController | undefined;
   /** Fires onOpen for the current socket (once); undefined when the socket is down. */
   let announce: ((hello?: DaemonHello) => void) | undefined;
   let helloTimer: ReturnType<typeof setTimeout> | undefined;
@@ -119,11 +121,22 @@ export function connect(opts: {
 
   // A rejected upgrade closes before open like a down daemon (the browser hides the HTTP status), so ask the daemon over HTTP.
   // Unreachable daemon = not an auth failure.
-  const rejectsToken = () =>
-    fetch(new URL("/auth", url.replace(/^ws/, "http")), { headers: token ? { authorization: `Bearer ${token}` } : {} }).then(
-      (r) => r.status === 401,
-      () => false,
-    );
+  const rejectsToken = async () => {
+    const probe = (authProbe = new AbortController());
+    const timeout = setTimeout(() => probe.abort(), AUTH_PROBE_TIMEOUT_MS);
+    try {
+      const response = await fetch(new URL("/auth", url.replace(/^ws/, "http")), {
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+        signal: probe.signal,
+      });
+      return response.status === 401;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timeout);
+      if (authProbe === probe) authProbe = undefined;
+    }
+  };
 
   /** The socket stops being current (down, or abandoned by a probe): reject what waits on it and make requests wait for the next one. */
   function markDown() {
@@ -232,6 +245,7 @@ export function connect(opts: {
     if (ws && !sockDown && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
     clearTimeout(timer);
     timer = undefined;
+    authProbe?.abort();
     const sock = new WebSocket(url, protocols);
     ws = sock;
     sockDown = false;
@@ -276,13 +290,13 @@ export function connect(opts: {
       if (wasOpen && !closed) noteDrop(`${ev.type}${ev.code ? ` code ${ev.code}` : ""} after ${Math.round((Date.now() - openedAt) / 1000)}s open`);
       markDown();
       if (closed) return;
-      if (!wasOpen && (await rejectsToken())) {
-        if (!current()) return;
+      const rejected = !wasOpen && (await rejectsToken());
+      // A wake may have dialed again while the probe above was in flight.
+      if (closed || !current()) return;
+      if (rejected) {
         unauthorized = true;
         return opts.onStatus?.("unauthorized");
       }
-      // A wake may have dialed again while the probe above was in flight.
-      if (closed || !current()) return;
       if (wokeWhileDialing) {
         wokeWhileDialing = false;
         failures = 0;
@@ -396,6 +410,7 @@ export function connect(opts: {
     },
     close() {
       closed = true;
+      authProbe?.abort();
       clearTimeout(timer);
       clearTimeout(helloTimer);
       stopWakeEvents();

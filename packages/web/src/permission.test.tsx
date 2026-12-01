@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import type { Event, Part, PermissionUpdate } from "@claude-ui/protocol";
 import { editedInput, PermissionPanel, ruleLabel, type PermissionAnswer } from "./permission.tsx";
 import { PlanTabContext, ViewerContext, type ViewerTarget } from "./viewer.ts";
@@ -31,6 +32,7 @@ describe("ruleLabel", () => {
 });
 
 describe("PermissionPanel", () => {
+  beforeAll(loadMessageResponse);
   it("is bounded in height: the body scrolls and the Allow/Deny tray stays outside the scroller", () => {
     const html = renderToStaticMarkup(<PermissionPanel part={request()} onRespond={() => {}} />);
     expect(html).toMatch(/<form[^>]*max-h-\[60dvh\]/);

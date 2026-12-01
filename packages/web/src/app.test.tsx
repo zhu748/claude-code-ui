@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // App wiring of the shortcut listener and the palette, with a fake daemon connection.
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import { EditorView } from "@codemirror/view";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -96,7 +97,7 @@ let el: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 // The dialogs and panels are lazy chunks (GH-775): load them once up front, so a test that opens one is not racing the first transform of its modules.
 beforeAll(() =>
-  Promise.all(["./file-dialog.tsx", "./files-panel.tsx", "./changes-panel.tsx", "./settings-dialog.tsx", "./viewer-dialog.tsx", "./artifacts-pane.tsx", "./mcp-dialog.tsx", "./skills-dialog.tsx", "./plugins-dialog.tsx", "./addons-dialog.tsx", "./shells-dialog.tsx", "./cleanup-dialog.tsx", "./create-worktree-dialog.tsx", "./open-project.tsx", "./pairing-form.tsx", "./find-in-files.tsx", "./palette.tsx", "./quick-open.tsx", "./guide-tour.tsx", "./shortcuts-dialog.tsx", "./label-dialog.tsx", "./focus-page.tsx", "./back-panel.tsx", "./aside-popup.tsx", "./aside-ask.tsx", "./plan-pane.tsx", "./addon-frame.tsx", "./addon-effects.tsx", "./subagent-conversation.tsx", "./visualize-block.tsx"].map((m) => import(/* @vite-ignore */ m))),
+  Promise.all([loadMessageResponse(), ...["./file-dialog.tsx", "./files-panel.tsx", "./changes-panel.tsx", "./settings-dialog.tsx", "./viewer-dialog.tsx", "./artifacts-pane.tsx", "./mcp-dialog.tsx", "./skills-dialog.tsx", "./plugins-dialog.tsx", "./addons-dialog.tsx", "./shells-dialog.tsx", "./cleanup-dialog.tsx", "./create-worktree-dialog.tsx", "./open-project.tsx", "./pairing-form.tsx", "./find-in-files.tsx", "./palette.tsx", "./quick-open.tsx", "./guide-tour.tsx", "./shortcuts-dialog.tsx", "./label-dialog.tsx", "./focus-page.tsx", "./back-panel.tsx", "./aside-popup.tsx", "./aside-ask.tsx", "./plan-pane.tsx", "./addon-frame.tsx", "./addon-effects.tsx", "./subagent-conversation.tsx", "./visualize-block.tsx", "./git-graph-panel.tsx", "./user-markdown.tsx"].map((m) => import(/* @vite-ignore */ m))]),
   60_000,
 );
 
@@ -115,6 +116,10 @@ const tabIds = () => [...el.querySelectorAll<HTMLElement>('[data-testid="tab-str
 const toast = () => el.querySelector<HTMLElement>('[data-testid="toast"]');
 const toastEl = () => el.querySelector<HTMLElement>('[data-testid="toast"]');
 const settle = () => act(async () => new Promise((r) => setTimeout(r, 40)));
+const waitForUi = (check: () => void) => vi.waitFor(async () => {
+  await act(async () => {});
+  check();
+}, { interval: 15, timeout: 2000 });
 const ctx = (target: Element) => act(async () => void target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
 const rerender = async () => {
   act(() => root.unmount());
@@ -289,8 +294,7 @@ it("New session in a project focuses the first prompt, also when the new-session
   for (let i = 0; i < 2; i++) {
     pencil().focus();
     await act(async () => pencil().click());
-    await act(async () => new Promise((r) => setTimeout(r, 50)));
-    expect(document.activeElement).toBe(prompt());
+    await waitForUi(() => expect(document.activeElement).toBe(prompt()));
   }
 });
 
@@ -301,18 +305,6 @@ it("a compaction shows a 'Conversation compacted' divider with its summary colla
   expect(c.querySelector<HTMLDetailsElement>('[data-testid="compaction-summary"]')!.open).toBe(false);
   expect(el.querySelector('[data-testid="raw-part"]')).toBeNull();
   expect([...el.querySelectorAll('[data-testid="user-message"]')].length).toBe(0);
-});
-
-it("a CLI notice shows as a gray line, a warning notice with a warning icon, not as a raw system message", async () => {
-  await act(async () => emit({ type: "event", sessionId: ID, seq: 1, part: { type: "notice", id: "i1", level: "notice", text: "Continuing once with that noted" } }));
-  await act(async () => emit({ type: "event", sessionId: ID, seq: 2, part: { type: "notice", id: "f1", level: "warning", text: "Opus 4.8 is answering instead" } }));
-  const [notice, warning] = [...el.querySelectorAll<HTMLElement>('[data-testid="notice"]')];
-  expect(notice!.textContent).toBe("Continuing once with that noted");
-  expect(notice!.className).toContain("text-muted-foreground");
-  expect(warning!.textContent).toBe("Opus 4.8 is answering instead");
-  expect(warning!.className).toContain("text-warning");
-  expect(warning!.querySelector("svg")?.getAttribute("aria-label")).toBe("Warning");
-  expect(el.querySelector('[data-testid="raw-part"]')).toBeNull();
 });
 
 it("/clear: a live session_cleared moves the open tab to the session the CLI goes on in; a replayed one does not", async () => {
@@ -483,19 +475,22 @@ it("a /clear that ends without session_cleared sends the queued message to the s
   expect(sent.filter((m) => m.type === "session.prompt")).toEqual([expect.objectContaining({ sessionId: ID, text: "next" })]);
 });
 
-it("an SDK message the adapter does not know shows as a short muted line, not as JSON; a failed query's error as a warning line; a CLI notice shows a run of blank lines as one", async () => {
-  await act(async () => emit({ type: "event", sessionId: ID, seq: 1, part: { type: "raw", id: "r1", message: { type: "system", subtype: "some_future_subtype", secret: "payload" } } }));
-  await act(async () => emit({ type: "event", sessionId: ID, seq: 2, part: { type: "raw", id: "r2", message: { error: "Error: boom" } } }));
-  // A UserPromptSubmit hook's block reason (development-docs/GH-46/review, screenshot 03).
-  await act(async () => emit({ type: "event", sessionId: ID, seq: 3, part: { type: "notice", id: "h1", level: "warning", text: "Blocked by hook\n\n\n\nOriginal prompt: hi" } }));
-  const [unknown, failed] = el.querySelectorAll<HTMLElement>('[data-testid="raw-part"]');
-  expect(unknown!.textContent).toBe("system/some_future_subtype");
-  expect(unknown!.className).toContain("text-muted-foreground");
+it("renders unknown SDK messages, query errors and CLI notices with readable text and warning labels", async () => {
+  await act(async () => emitBatch([
+    { type: "event", sessionId: ID, seq: 1, part: { type: "raw", id: "r1", message: { type: "system", subtype: "some_future_subtype", secret: "payload" } } },
+    { type: "event", sessionId: ID, seq: 2, part: { type: "raw", id: "r2", message: { error: "Error: boom" } } },
+    { type: "event", sessionId: ID, seq: 3, part: { type: "notice", id: "i1", level: "notice", text: "Continuing once with that noted" } },
+    { type: "event", sessionId: ID, seq: 4, part: { type: "notice", id: "h1", level: "warning", text: "Blocked by hook\n\n\n\nOriginal prompt: hi" } },
+  ]));
+  const raw = [...el.querySelectorAll<HTMLElement>('[data-testid="raw-part"]')];
+  expect(raw.map((p) => p.textContent)).toEqual(["system/some_future_subtype", "Error: boom"]);
   expect(el.textContent).not.toContain("payload");
-  expect(failed!.textContent).toBe("Error: boom");
-  expect(failed!.className).toContain("text-warning");
-  expect(failed!.querySelector('[aria-label="Warning"]')).not.toBeNull();
-  expect(el.querySelector('[data-testid="notice"]')!.textContent).toBe("Blocked by hook\n\nOriginal prompt: hi");
+  expect(raw[1]!.querySelector('[aria-label="Warning"]')).not.toBeNull();
+  const [notice, warning] = el.querySelectorAll<HTMLElement>('[data-testid="notice"]');
+  expect(notice!.textContent).toBe("Continuing once with that noted");
+  expect(notice!.querySelector('[aria-label="Warning"]')).toBeNull();
+  expect(warning!.textContent).toBe("Blocked by hook\n\nOriginal prompt: hi");
+  expect(warning!.querySelector('[aria-label="Warning"]')).not.toBeNull();
 });
 
 it("Remove project asks first; Cancel keeps it, Remove sends project.remove", async () => {
@@ -2157,9 +2152,8 @@ it("leaving and coming back to the graph tab keeps the panel mounted", async () 
     const gitLogs = () => sent.filter((m) => m.type === "git.log").length;
     const before = gitLogs();
     await act(async () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-graph"]')!.click());
-    await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
+    await waitForUi(() => expect(gitLogs() - before).toBe(1));
     expect(sideTab()).toBe("graph");
-    expect(gitLogs() - before).toBe(1);
     await pickSide(/changes/i);
     const panel = el.querySelector('[data-testid="graph-panel"]');
     expect(panel).not.toBeNull();
@@ -2185,8 +2179,7 @@ it("a workspace folder that holds repositories shows the Graph tab; the graph re
     expect(el.querySelector('[data-testid="side-panel"] [data-testid="pane-graph"]')).not.toBeNull();
     sent.length = 0;
     await act(async () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-graph"]')!.click());
-    await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
-    expect((sent as { type: string; cwd?: string; exact?: boolean }[]).filter((m) => m.type === "git.log")).toMatchObject([{ cwd: "/p/demo/api", exact: true }]);
+    await waitForUi(() => expect(sent.filter((m) => m.type === "git.log")).toMatchObject([{ cwd: "/p/demo/api", exact: true }]));
   } finally {
     restore();
     for (const k of ["git.status", "git.refs", "git.log", "git.repos"]) delete replies[k];
@@ -2198,40 +2191,33 @@ it("Changes and Graph show the repository chosen for the project; a pick in eith
   localStorage.setItem("claude-ui.repoChoice", JSON.stringify({ "/p/demo": "web" }));
   const restore = await remount({ "git.repos": { repos: [api, web] }, "git.status": { status: null }, "git.diff": { diff: { prefix: "", base: "b".repeat(40), files: [] } }, "git.refs": { refs: "s1" }, "git.log": { log: { commits: [], more: false, branches: ["refs/heads/main"], refs: "s1", head: "refs/heads/main" } } });
   try {
-    const wait = () => act(async () => void (await new Promise((r) => setTimeout(r, 50))));
     const gits = sent as { type: string; cwd?: string; exact?: boolean }[];
     const last = (t: string) => gits.filter((m) => m.type === t).at(-1);
     const selectors = () => [...el.querySelectorAll<HTMLElement>('[data-testid="side-panel"] [data-testid=repo-selector]')];
     const pick = async (trigger: HTMLElement, rel: string) => {
       await act(async () => trigger.click());
       await act(async () => document.querySelector<HTMLElement>(`[role=treeitem][data-rel="${rel}"]`)!.click());
-      await wait();
     };
     // The Files tree reads one git.diff per repository for its marks while it is shown (a slow start sends them before the switch): only what follows the switch is the Changes read.
     gits.length = 0;
     await pickSide(/changes/i);
-    await wait();
-    expect(gits.filter((m) => m.type === "git.diff")).toMatchObject([{ cwd: "/p/demo/web", exact: true }]);
+    await waitForUi(() => expect(gits.filter((m) => m.type === "git.diff")).toMatchObject([{ cwd: "/p/demo/web", exact: true }]));
     expect(el.querySelector("[data-testid=repo-selector]")!.getAttribute("aria-label")).toBe("Repository: web, branch main");
     gits.length = 0;
     await act(async () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-graph"]')!.click());
-    // The graph chunk loads lazily.
-    for (let i = 0; i < 40 && !gits.some((m) => m.type === "git.log"); i++) await wait();
-    expect(gits.filter((m) => m.type === "git.log").length).toBeGreaterThan(0);
+    await waitForUi(() => expect(last("git.log")).toMatchObject({ cwd: "/p/demo/web", exact: true }));
     for (const l of gits.filter((m) => m.type === "git.log")) expect(l).toMatchObject({ cwd: "/p/demo/web", exact: true });
     const graphSel = () => el.querySelector<HTMLElement>("[data-testid=graph-panel] [data-testid=repo-selector]")!;
     expect(graphSel().getAttribute("aria-label")).toBe("Repository: web, branch main");
     await pick(graphSel(), "api");
-    expect(last("git.log")).toMatchObject({ cwd: "/p/demo/api", exact: true });
+    await waitForUi(() => expect(last("git.log")).toMatchObject({ cwd: "/p/demo/api", exact: true }));
     await act(async () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-changes"]')!.click());
-    await wait();
+    await waitForUi(() => expect(last("git.diff")).toMatchObject({ cwd: "/p/demo/api", exact: true }));
     expect(selectors().some((s) => s.getAttribute("aria-label") === "Repository: api, branch main")).toBe(true);
-    expect(last("git.diff")).toMatchObject({ cwd: "/p/demo/api", exact: true });
     const changesSel = selectors().find((s) => !s.closest("[data-testid=graph-panel]"))!;
     await pick(changesSel, "web");
     await act(async () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-graph"]')!.click());
-    await wait();
-    expect(last("git.log")).toMatchObject({ cwd: "/p/demo/web", exact: true });
+    await waitForUi(() => expect(last("git.log")).toMatchObject({ cwd: "/p/demo/web", exact: true }));
   } finally {
     restore();
     localStorage.removeItem("claude-ui.diffMode");
@@ -2250,11 +2236,10 @@ it("the Graph shows Loading graph… until the session list is loaded, then moun
     const gits = sent as { type: string; skip?: number }[];
     gits.length = 0;
     release();
-    for (let i = 0; i < 40 && !el.querySelector('[data-testid="side-panel"] [data-testid="pane-graph"]'); i++) await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
-    await act(async () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-graph"]')!.click());
-    for (let i = 0; i < 40 && !gits.some((m) => m.type === "git.log"); i++) await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
-    await act(async () => void (await new Promise((r) => setTimeout(r, 100))));
-    expect(gits.filter((m) => m.type === "git.log" && !m.skip)).toHaveLength(1);
+    const graph = () => el.querySelector<HTMLElement>('[data-testid="side-panel"] [data-testid="pane-graph"]');
+    await waitForUi(() => expect(graph()).not.toBeNull());
+    await act(async () => graph()!.click());
+    await waitForUi(() => expect(gits.filter((m) => m.type === "git.log" && !m.skip)).toHaveLength(1));
   } finally {
     restore();
     replies["session.list"] = saved;

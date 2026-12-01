@@ -46,6 +46,8 @@ function preloadInter(): Plugin {
 
 // The claude-code-ui package version, shown in Settings > About (`__APP_VERSION__`; "dev" where not defined).
 const appVersion: string = JSON.parse(readFileSync(fileURLToPath(new URL("../claude-ui/package.json", import.meta.url)), "utf8")).version ?? "dev";
+const daemonPort = process.env.PORT ?? 4280;
+const daemonHttp = { target: `http://127.0.0.1:${daemonPort}` };
 
 // Dev: `npm run dev` proxies /ws to the daemon on PORT (default 4280).
 export default defineConfig({
@@ -53,5 +55,5 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), preloadInter(), thirdPartyLicenses(), precompress()],
   build: { assetsInlineLimit },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  server: { host: "127.0.0.1", proxy: { "/media": { target: `http://127.0.0.1:${process.env.PORT ?? 4280}` }, "/app-icon": { target: `http://127.0.0.1:${process.env.PORT ?? 4280}` }, "/ws": { target: `ws://127.0.0.1:${process.env.PORT ?? 4280}`, ws: true } } },
+  server: { host: "127.0.0.1", proxy: { "/media": daemonHttp, "/app-icon": daemonHttp, "/auth": daemonHttp, "/ws": { target: `ws://127.0.0.1:${daemonPort}`, ws: true } } },
 });

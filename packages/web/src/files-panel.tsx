@@ -31,7 +31,7 @@ import { repoOfPath } from "./file-tree-model.ts";
 import type { RepoList } from "./repo-choice.ts";
 import { MediaView } from "./media-view.tsx";
 import { FileIcon } from "./file-icon.tsx";
-import { FILE_LINK_PROPS, FileBaseContext, FileImageContext, FileLinkContext } from "./file-links.tsx";
+import { FileBaseContext, FileImageContext, FileLinkContext } from "./file-links.tsx";
 import { FileTree, type FileTreeHandle } from "./file-tree.tsx";
 import { useStableProps } from "@/lib/utils";
 import { blameBase, blameEffects } from "./blame-gutter.ts";
@@ -827,7 +827,7 @@ export function FileEditor({
                 <FileBaseContext value={previewBase}>
                   <FileLinkContext value={onLink}>
                     <FileImageContext value={imageUrl}>
-                      <MessageResponse mode="static" tableMaxHeight={0} {...FILE_LINK_PROPS}>
+                      <MessageResponse mode="static" tableMaxHeight={0} linkFiles>
                         {previewDoc}
                       </MessageResponse>
                     </FileImageContext>

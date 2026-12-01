@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MessageResponse } from "./components/ai-elements/message.tsx";
+import { loadMessageResponse, MessageResponse } from "./components/ai-elements/message.tsx";
 import { CwdContext } from "./tool-card.tsx";
 import { ANSWER_MAX, VisualizeAnswerContext, VisualizeBlock, VisualizeContext, VisualizeFence, VisualizeReadContext } from "./visualize-block.tsx";
 
@@ -168,6 +168,7 @@ it("Expand opens a fullscreen frame that gets the code; Escape closes it; Downlo
 });
 
 it("MessageResponse: the setting on draws the frame, off shows the fence as code", async () => {
+  await loadMessageResponse();
   const md = "```visualize\n<p>chart</p>\n```";
   const on = await mount(
     <VisualizeContext value>

@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it } from "vitest";
 import type { AddonInfo, Part } from "@claude-ui/protocol";
-import { MessageResponse } from "./components/ai-elements/message.tsx";
+import { loadMessageResponse, MessageResponse } from "./components/ai-elements/message.tsx";
 import { AddonsContext } from "./addons.ts";
 import type { ToolCall } from "./store.ts";
 import { ToolBody } from "./tool-card.tsx";
@@ -36,6 +36,7 @@ async function mount(node: React.ReactNode) {
 const click = (e: Element | null) => act(async () => void (e as HTMLElement).click());
 
 it("a fence claimed by an addon renders AddonBlock with a show-raw button; raw shows the code", async () => {
+  await loadMessageResponse();
   const el = await mount(
     <AddonsContext value={state}>
       <MessageResponse mode="static">{"```example\nhello addon\n```"}</MessageResponse>

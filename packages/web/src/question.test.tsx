@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, afterEach, vi } from "vitest";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import type { Event, Part, Question } from "@claude-ui/protocol";
 import { answerList, answerText, QuestionMarker, QuestionPanel } from "./question.tsx";
 import { applyEvent, emptySession, pendingQuestion, type QuestionRequest } from "./store.ts";
@@ -60,7 +61,8 @@ describe("QuestionPanel", () => {
 });
 
 describe("QuestionPanel previews", () => {
-  it("renders the question and every option's preview as Markdown, side by side, each with its option's label", () => {
+  it("renders the question and every option's preview as Markdown, side by side, each with its option's label", async () => {
+    await loadMessageResponse();
     const q: Question = { ...manager, question: "Pick **one**", options: [{ label: "A", description: "", preview: "_alpha_" }, { label: "B", description: "", preview: "_beta_" }, { label: "C", description: "" }] };
     const html = renderToStaticMarkup(<QuestionPanel part={request({ questions: [q] })} onAnswer={() => {}} />);
     expect(html).toMatch(/data-streamdown="strong">one</);

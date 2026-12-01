@@ -2,6 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi, describe } from "vitest";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import { RunCard, type RunCardProps, ForkCard, StopRunContext } from "./run-card.tsx";
 import type { Part } from "@claude-ui/protocol";
 
@@ -169,6 +170,7 @@ describe("fork-card", () => {
   });
 
   it("done: steps stay collapsed behind a step count, the result shows once, the meta is the duration", async () => {
+    await loadMessageResponse();
     await act(async () => root.render(<ForkCard part={sub("done")} run={run} text="**2** files" />));
     await click(q("run-card")!.querySelector("button"));
     expect(q("run-steps-toggle")!.textContent).toContain("3 steps");

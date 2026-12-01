@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi, describe } from "vitest";
-import { MessageResponse } from "@/components/ai-elements/message";
-import { FILE_LINK_PROPS, FileBaseContext, FileLinkContext, fileRef, linkRef, resolveIn } from "./file-links.tsx";
+import { beforeAll, expect, it, vi, describe } from "vitest";
+import { loadMessageResponse, MessageResponse } from "@/components/ai-elements/message";
+import { FileBaseContext, FileLinkContext, fileRef, linkRef, resolveIn } from "./file-links.tsx";
 import { CwdContext } from "./tool-card.tsx";
 
 const MD = "Edit `src/a.ts:12` and `process.env`, see [the doc](docs/x.md#L3), [up](./y.md), [web](https://example.com/a) and [none](README).";
+
+beforeAll(loadMessageResponse);
 
 async function render(open: ((p: string, l?: number) => void) | undefined, base?: { base: string; root: string }) {
   const el = document.createElement("div");
@@ -16,7 +18,7 @@ async function render(open: ((p: string, l?: number) => void) | undefined, base?
       <CwdContext value="/w">
         <FileLinkContext value={open}>
           <FileBaseContext value={base}>
-            <MessageResponse mode="static" {...FILE_LINK_PROPS}>
+            <MessageResponse mode="static" linkFiles>
               {MD}
             </MessageResponse>
           </FileBaseContext>

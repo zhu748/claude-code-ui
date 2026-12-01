@@ -1,7 +1,7 @@
 // Area: the file tree, the editor and file history (`fs.*` except `fs.upload`, `history.*`, `media.read`).
 // Per-connection state: the watched paths, the running grep and replace dry run, the replace write flag and the cache of files at a commit;
 // `close` stops them.
-import { closeSync, existsSync, fstatSync, ftruncateSync, statSync, unwatchFile, watchFile, type Stats } from "node:fs";
+import { closeSync, existsSync, fstatSync, statSync, unwatchFile, watchFile, type Stats } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { pageKeyOf, pageUrl, publishedKey } from "./artifact-preview.ts";
@@ -9,7 +9,7 @@ import { CHUNK_BYTES, MAX_SEARCH_CHARS, parseEditorCommand, type FsEntry, type F
 import type { FilesTypes } from "./areas.ts";
 import type { DaemonContext, MediaRead } from "./daemon-context.ts";
 import type { Area, Connection, Handlers, Msg, Respond } from "./dispatch.ts";
-import { openChecked, OPEN_READ, OPEN_WRITE, readAll, readdirChecked, real, sameFile, writeAll } from "./fd-check.ts";
+import { openChecked, OPEN_READ, OPEN_UPDATE, overwriteFile, readAll, readdirChecked, real, sameFile } from "./fd-check.ts";
 import { copyEntry, createEntry, deleteEntry, duplicateFile, readFileChunk, renameEntry, walkEntry, writeFileChunk } from "./fs-ops.ts";
 import { gitBlobRead, gitBlobRef } from "./git.ts";
 import { GitRequestError, gitRequest, read as gitRead } from "./git-request.ts";
@@ -118,15 +118,12 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
   const writeChecked = (r: Respond, file: string, path: string, content: string, baseMtime: number | undefined, reason: "save" | "restore" = "save") => {
     let fd: number | undefined;
     try {
-      fd = openChecked(file, OPEN_WRITE);
+      fd = openChecked(file, OPEN_UPDATE);
       const st = fstatSync(fd);
       if (!st.isFile()) return r.fail("not_a_file", `not a file: ${path}`);
       if (baseMtime !== undefined && st.mtimeMs !== baseMtime) return r.fail("conflict", `changed on disk since it was read: ${path}`);
       localHistory.before(file, reason);
-      const data = Buffer.from(content);
-      // Write before truncating to the new length so a disk-full write error cannot leave a 0-byte file.
-      writeAll(fd, data);
-      if (data.length < st.size) ftruncateSync(fd, data.length);
+      overwriteFile(fd, Buffer.from(content), st.size);
       // Closed first: NTFS may set the write time when the handle closes, and the editor keeps this value as its next baseMtime.
       closeSync(fd);
       fd = undefined;

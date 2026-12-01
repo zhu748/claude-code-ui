@@ -3,6 +3,7 @@ import type { Part } from "@claude-ui/protocol";
 import { EditorView } from "@codemirror/view";
 import { openSearchPanel } from "@codemirror/search";
 import { act } from "react";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import type { connect } from "./client.ts";
@@ -105,6 +106,7 @@ it("a diff target shows the call's diff; File shows the current file", async () 
 });
 
 it("a plan target renders markdown", async () => {
+  await loadMessageResponse();
   await open({ target: { kind: "plan", plan: "# Plan\n\n- **one**" } });
   expect(q("[data-testid=viewer-plan]")!.querySelector('[data-streamdown="strong"]')).not.toBeNull();
 });

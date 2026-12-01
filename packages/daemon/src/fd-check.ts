@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync, writeSync, type Dirent } from "node:fs";
+import { closeSync, constants, fstatSync, ftruncateSync, openSync, readdirSync, readSync, realpathSync, statSync, writeSync, type Dirent } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 
 /** Canonical path (symlinks resolved), or undefined when it does not exist. */
 export function real(path: string) {
@@ -11,8 +12,10 @@ export function real(path: string) {
 }
 
 /** Existing files only (no O_CREAT, no O_TRUNC): nothing is destroyed before the check. No-follow where the OS has it; non-blocking keeps a swapped-in FIFO from blocking the open. */
-export const OPEN_READ = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-export const OPEN_WRITE = constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const EXISTING = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+export const OPEN_READ = constants.O_RDONLY | EXISTING;
+export const OPEN_WRITE = constants.O_WRONLY | EXISTING;
+export const OPEN_UPDATE = constants.O_RDWR | EXISTING;
 
 /**
  * True when the open file `fd` is the file the canonical path names now: no component is a link (a swapped directory fails
@@ -63,10 +66,41 @@ export function readAt(fd: number, offset: number, length: number): Buffer {
   return buf.subarray(0, got);
 }
 
-/** `data` written at the start of `fd`. */
-export function writeAll(fd: number, data: Buffer): void {
+function advanceWrite(n: number): number {
+  if (n === 0) throw new Error("The file write made no progress.");
+  return n;
+}
+
+/** Rewrite through the existing descriptor. Back up only the prefix the write can overwrite. */
+export function overwriteFile(fd: number, data: Buffer, size: number, before = readAll(fd, Math.min(size, data.length))): void {
+  const overlap = Math.min(size, data.length);
+  if (before.length < overlap) throw new Error("The file shrank before it could be saved.");
+  let end = overlap;
   let at = 0;
-  while (at < data.length) at += writeSync(fd, data, at, data.length - at, at);
+  try {
+    // Allocate any extra space before touching the original bytes.
+    while (end < data.length) end += advanceWrite(writeSync(fd, data, end, data.length - end, end));
+    while (at < overlap) at += advanceWrite(writeSync(fd, data, at, overlap - at, at));
+    if (data.length < size) ftruncateSync(fd, data.length);
+  } catch (err) {
+    try {
+      if (end > size) ftruncateSync(fd, size);
+      for (let restored = 0; restored < at;) {
+        restored += advanceWrite(writeSync(fd, before, restored, at - restored, restored));
+      }
+    } catch (restoreError) {
+      throw new AggregateError([err, restoreError], `File write failed and the original bytes could not be fully restored: ${restoreError}`);
+    }
+    throw err;
+  }
+}
+
+/** Write a whole buffer at an explicit offset, including when the filesystem accepts a partial write. */
+export async function writeHandleAll(file: FileHandle, data: Buffer, offset: number): Promise<void> {
+  for (let at = 0; at < data.length;) {
+    const { bytesWritten } = await file.write(data, at, data.length - at, offset + at);
+    at += advanceWrite(bytesWritten);
+  }
 }
 
 /** Entries of a canonical in-root folder; it must still be that folder after the read (no link component, same dev/ino). Else throws ECHANGED. */

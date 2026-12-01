@@ -128,7 +128,13 @@ export function createPlanTracker({
     return usage ? { ...usage, ...status, ...(name && { account: name }) } : usage;
   };
   /** One read at a time: a burst of callers shares it. */
-  const reread = () => (pending ??= read().catch((err) => console.error("plan usage failed:", err)).finally(() => (pending = undefined)));
+  const reread = () => {
+    if (pending) return pending;
+    const reading = read().catch((err) => console.error("plan usage failed:", err)).finally(() => {
+      if (pending === reading) pending = undefined;
+    });
+    return (pending = reading);
+  };
   // The CLI sends rate_limit_event and usage only during a turn: nothing else ends a limit while idle.
   function arm() {
     clearTimeout(expiry);
@@ -225,12 +231,14 @@ export function createPlanTracker({
       if (w) headers = w;
       if (w && fallback) usage = fromEvents(usage?.plan ?? null);
       const limit = info.rateLimitType && (LIMIT_LABELS[info.rateLimitType] ?? info.rateLimitType);
-      setStatus(
-        info.status === "allowed"
-          ? { status: "allowed" }
-          : { status: info.status, ...(info.resetsAt ? { statusResetsAt: info.resetsAt * 1000 } : {}), ...(limit ? { statusLimit: limit } : {}) },
-      );
-      statusRead = request + 1;
+      const resetAt = info.resetsAt ? info.resetsAt * 1000 : undefined;
+      const now = Date.now();
+      if (info.status === "allowed" || resetAt === undefined || resetAt > now) {
+        setStatus(info.status === "allowed" ? { status: "allowed" } : { status: info.status, statusResetsAt: resetAt, ...(limit ? { statusLimit: limit } : {}) });
+        statusRead = request + 1;
+      } else if (status.statusResetsAt !== undefined && status.statusResetsAt <= now) {
+        setStatus({ status: "allowed" });
+      }
       if (usage) emit(current()!);
       return refresh(q);
     },

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import { readFileSync } from "node:fs";
 import { createAdapter, type Part } from "@claude-ui/protocol";
 import { PermissionPanel } from "./permission.tsx";
@@ -10,6 +11,8 @@ import { PlanPane } from "./plan-pane.tsx";
 import { PlanTabContext, planOfPart } from "./viewer.ts";
 import { ToolCard } from "./tool-card.tsx";
 import { ViewerContext } from "./viewer.ts";
+
+beforeAll(loadMessageResponse);
 
 const planCall = (id: string, plan: string): Part => ({ type: "tool_call", id, toolUseId: id, tool: "ExitPlanMode", input: { plan }, status: "done" });
 const perm = (settled = false): Part => ({ type: "permission_request", id: "perm", requestId: "r", toolUseId: "p1", tool: "ExitPlanMode", input: { plan: "x" }, suggestions: [], settled }) as Part;

@@ -1,8 +1,9 @@
 import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BASH_KILL_GRACE_MS, killMovedShells, runBash, shellArgs } from "../src/bash.ts";
+import { processRunning } from "./process-state.ts";
 
 const posix = it.skipIf(process.platform === "win32");
 const dir = () => realpathSync(mkdtempSync(join(tmpdir(), "bash-")));
@@ -148,13 +149,16 @@ describe("runBash release and records", () => {
 describe("runBash TERM-proof child", () => {
   posix("a child ignoring TERM is SIGKILLed after the grace period, though the shell and the drain are long done", async () => {
     const cwd = dir();
-    const run = runBash("(trap '' TERM; exec sleep 31) & echo $! > pid; sleep 31", cwd, () => {});
-    await new Promise((r) => setTimeout(r, 300));
-    const pid = Number(readFileSync(join(cwd, "pid"), "utf8"));
+    const run = runBash("(trap '' TERM; : > ready; exec sleep 31) & echo $! > pid; sleep 31", cwd, () => {});
+    const pid = await vi.waitFor(() => {
+      readFileSync(join(cwd, "ready"));
+      const child = Number(readFileSync(join(cwd, "pid"), "utf8"));
+      expect(child).toBeGreaterThan(0);
+      return child;
+    });
     run.kill();
     await run.done;
-    await new Promise((r) => setTimeout(r, BASH_KILL_GRACE_MS + 500));
-    expect(() => process.kill(pid, 0)).toThrow();
+    await vi.waitFor(() => expect(processRunning(pid)).toBe(false), { timeout: BASH_KILL_GRACE_MS + 1500 });
   }, 10_000);
 });
 

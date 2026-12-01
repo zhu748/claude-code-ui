@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, win32, isAbsolute, relative, sep } from "node:path";
 import { describe, expect, it, afterEach, vi } from "vitest";
@@ -307,6 +309,54 @@ it("keeps a concurrently created destination and can publish under another name"
   expect(readFileSync(join(path, "report copy.txt"), "utf8")).toBe("");
   expect(history).not.toHaveBeenCalled();
   expect(readdirSync(path).some((name) => WORKSPACE_UPLOAD_PART.test(name))).toBe(false);
+});
+
+it.each(["write", "receipt"])("resumes a copy fallback interrupted during %s without another file", async (phase) => {
+  const { path, state, create, message } = setup();
+  const target = join(path, "report.txt");
+  const bytes = Buffer.from("report contents");
+  const upload = create();
+  const finish = message({ action: "finish" });
+  await upload.request(message({ action: "begin", name: "report.txt", size: bytes.length }));
+  await upload.request(message({ action: "chunk", offset: 0, data: bytes.toString("base64"), digest: digestOf(bytes) }));
+  const handle = await open(join(path, `.claude-ui-upload-${finish.id}.part`), "r");
+  const proto = Object.getPrototypeOf(handle) as typeof handle;
+  const write = proto.write as (buffer: Buffer, offset: number, length: number, position: number) => ReturnType<typeof proto.write>;
+  await handle.close();
+
+  const require = createRequire(import.meta.url);
+  const fs = require("node:fs") as typeof import("node:fs");
+  const asyncFs = require("node:fs/promises") as typeof import("node:fs/promises");
+  const rename = asyncFs.rename;
+  const link = vi.spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("hardlinks unsupported"), { code: "ENOTSUP" }); });
+  const save = vi.spyOn(asyncFs, "rename").mockImplementation(async (from, to) => {
+    if (phase === "receipt" && to === join(state, `${finish.id}.json`) && JSON.parse(readFileSync(from, "utf8")).result === target) {
+      throw Object.assign(new Error("receipt interrupted"), { code: "EIO" });
+    }
+    return rename(from, to);
+  });
+  let writes = 0;
+  const interrupt = vi.spyOn(proto, "write").mockImplementation(function (this: typeof handle, buffer: Buffer, offset: number, length: number, position: number) {
+    if (phase !== "write") return write.call(this, buffer, offset, length, position);
+    if (writes++ === 0) return write.call(this, buffer, offset, 3, position);
+    throw Object.assign(new Error("write interrupted"), { code: "ENOSPC" });
+  } as typeof proto.write);
+  syncBuiltinESMExports();
+  try {
+    expect(await upload.request(finish)).toMatchObject({ code: phase === "write" ? "disk_full" : "fs_error" });
+    expect(readFileSync(target)).toEqual(phase === "write" ? bytes.subarray(0, 3) : bytes);
+    save.mockRestore();
+    interrupt.mockRestore();
+    syncBuiltinESMExports();
+    expect(await create().request(finish)).toMatchObject({ path: target });
+    expect(readFileSync(target)).toEqual(bytes);
+    expect(readdirSync(path)).toEqual(["report.txt"]);
+  } finally {
+    link.mockRestore();
+    save.mockRestore();
+    interrupt.mockRestore();
+    syncBuiltinESMExports();
+  }
 });
 
 it("rejects bad names and corrupted chunks, and sweeps abandoned temporary data", async () => {

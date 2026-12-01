@@ -1,9 +1,9 @@
-import { closeSync, type Stats, constants, fstatSync, lstatSync, mkdirSync, openSync, read, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, write } from "node:fs";
+import { closeSync, type Stats, constants, fstatSync, lstatSync, mkdirSync, openSync, read, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { opendir, open, rm, unlink, lstat } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { CHUNK_BYTES, copyName, fileNameError, TRANSFER_MAX_BYTES, TRANSFER_MAX_ENTRIES, type FsChunkResult, type FsDeleteResult, type FsPathResult, type FsWalkEntry, type FsWalkResult } from "@claude-ui/protocol";
-import { openChecked, OPEN_READ, OPEN_WRITE, real } from "./fd-check.ts";
+import { openChecked, OPEN_READ, OPEN_WRITE, real, sameFile, writeHandleAll } from "./fd-check.ts";
 
 export { copyName };
 
@@ -27,6 +27,7 @@ export type FsOpResult<T> = T | Failure;
 export const DUPLICATE_MAX = 512 * 1024 * 1024;
 const CHUNK = CHUNK_BYTES;
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const writingChunks = new Set<string>();
 
 const fail = (code: string, message: string): Failure => ({ code, message });
 const isFailure = (x: unknown): x is Failure => typeof (x as Failure | undefined)?.code === "string" && typeof (x as Failure).message === "string";
@@ -252,7 +253,7 @@ export async function duplicateFile(ctx: FsOpsContext, path: string): Promise<Fs
       }
     }
     if (!dest || !made) return fail("exists", `no free copy name for ${r.name}`);
-    await pump(src, dest);
+    await pump(src, dest, st.mode);
     await dest.close();
     dest = undefined;
     return { path: made };
@@ -275,18 +276,17 @@ export async function duplicateFile(ctx: FsOpsContext, path: string): Promise<Fs
 
 const readAt = (fd: number, buf: Buffer, position: number, length = buf.length) =>
   new Promise<number>((res, rej) => read(fd, buf, 0, length, position, (e, n) => (e ? rej(e) : res(n))));
-const writeAt = (fd: number, buf: Buffer, position: number) =>
-  new Promise<void>((res, rej) => write(fd, buf, 0, buf.length, position, (e) => (e ? rej(e) : res())));
-
 /** The whole open file `src` into `dest`. */
-async function pump(src: number, dest: Awaited<ReturnType<typeof open>>) {
+async function pump(src: number, dest: Awaited<ReturnType<typeof open>>, mode: number) {
   const buf = Buffer.allocUnsafe(CHUNK);
   for (let at = 0; ; ) {
     const n = await readAt(src, buf, at);
     if (n === 0) break;
-    await dest.write(buf, 0, n);
+    await writeHandleAll(dest, buf.subarray(0, n), at);
     at += n;
   }
+  // Creation applies the daemon's umask. A copy preserves the source's ordinary permission bits.
+  if (!win()) await dest.chmod(mode & 0o777);
 }
 
 /** Every file, folder and link below `path` (GH-555), `path` first. Links are never entered. Over the limits: `too_many` / `too_large`, before anything is read further. */
@@ -365,7 +365,7 @@ export async function copyEntry(ctx: FsOpsContext, from: string, to: string): Pr
     if (!st.isFile()) return fail("not_a_file", `not a file: ${a.target}`);
     dest = await open(b.target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, st.mode & 0o777);
     made = true;
-    await pump(src, dest);
+    await pump(src, dest, st.mode);
     await dest.close();
     dest = undefined;
     return { path: b.target };
@@ -411,22 +411,37 @@ export function readFileChunk(ctx: FsOpsContext, path: string, offset: number, l
 export async function writeFileChunk(ctx: FsOpsContext, path: string, offset: number, data: Buffer, mode = 0o666): Promise<FsOpResult<{ size: number }>> {
   const r = resolve(ctx, path);
   if (isFailure(r)) return r;
-  let fd: number | undefined;
+  if (writingChunks.has(r.target)) return fail("conflict", `a chunk is already being written: ${r.target}`);
+  writingChunks.add(r.target);
+  let file: Awaited<ReturnType<typeof open>> | undefined;
   try {
     if (offset === 0) {
       if (exists(r.target)) return fail("exists", `already exists: ${r.target}`);
       if (parentChanged(r.parent)) return changed(path);
-      fd = openSync(r.target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, mode & 0o777);
+      file = await open(r.target, OPEN_WRITE | constants.O_CREAT | constants.O_EXCL, mode & 0o777);
     } else {
-      fd = openChecked(r.target, OPEN_WRITE);
-      if (!fstatSync(fd).isFile()) return fail("not_a_file", `not a file: ${r.target}`);
-      if (fstatSync(fd).size !== offset) return fail("conflict", `the file is not ${offset} bytes long: ${r.target}`);
+      file = await open(r.target, OPEN_WRITE);
     }
-    await writeAt(fd, data, offset);
+    if (!sameFile(file.fd, r.target)) return changed(path);
+    const st = await file.stat();
+    if (!st.isFile()) return fail("not_a_file", `not a file: ${r.target}`);
+    if (st.size !== offset) return fail("conflict", `the file is not ${offset} bytes long: ${r.target}`);
+    try {
+      await writeHandleAll(file, data, offset);
+    } catch (err) {
+      // Retry can start at the same offset after a partial write.
+      if (offset) await file.truncate(offset);
+      else if (sameFile(file.fd, r.target)) unlinkSync(r.target);
+      throw err;
+    }
     return { size: offset + data.length };
   } catch (err) {
     return fsFailure(err, r.target);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    try {
+      await file?.close();
+    } finally {
+      writingChunks.delete(r.target);
+    }
   }
 }

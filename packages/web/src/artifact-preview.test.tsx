@@ -3,8 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactConnectedContext, ArtifactFrame, FilePageFrame, ArtifactOpenedContext, ArtifactPreview, ArtifactPreviewContext, ArtifactTabContext, type ArtifactPreviewLoader, ArtifactUrlContext } from "./artifact-preview.tsx";
-import { MessageResponse } from "@/components/ai-elements/message";
-import { FILE_LINK_PROPS } from "./file-links.tsx";
+import { loadMessageResponse, MessageResponse } from "@/components/ai-elements/message";
 import type { ToolCall } from "./store.ts";
 import { ToolCard } from "./tool-card.tsx";
 
@@ -362,7 +361,7 @@ describe("artifact-link-menu", () => {
     render(
       <ArtifactTabContext value={tab}>
         <ArtifactUrlContext value={urls}>
-          <MessageResponse mode="static" {...FILE_LINK_PROPS}>
+          <MessageResponse mode="static" linkFiles>
             {`See [the page](${URL}) and [other](https://claude.ai/artifact/other).`}
           </MessageResponse>
         </ArtifactUrlContext>
@@ -370,6 +369,7 @@ describe("artifact-link-menu", () => {
     ).then(() => act(async () => void (await new Promise((r) => setTimeout(r, 50)))));
 
   it("a claude.ai link of a session publish in assistant text offers Open in tab and Open on claude.ai, no Preview; an unknown claude.ai link stays plain", async () => {
+    await loadMessageResponse();
     const tab = vi.fn();
     await md(new Map([[URL, "p1"]]), tab);
     // Only the known publish link carries the menu.

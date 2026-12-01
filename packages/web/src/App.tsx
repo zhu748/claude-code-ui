@@ -115,7 +115,6 @@ import { displayTitle, resumeSearchText, byRow, inProject, keepsBranch, patchSes
 import { BLOCK_TEXT, ignoredText, summaryText, type CleanupScope } from "./cleanup.ts";
 import { appendQuote, isBlockInsert } from "./quote.ts";
 import { MarkdownToolbar, formatShortcut } from "./markdown-toolbar.tsx";
-import { UserMarkdown } from "./user-markdown.tsx";
 import { clearSaved } from "./editor-persist.ts";
 import { clearDrafts, draftKeys, loadDraft, loadDraftImages, NEW_TAB_DRAFT, saveDraft, saveDraftImages } from "./drafts.ts";
 import { autoCloseDue, autoCloseTargets, cleanupMenu as buildCleanupMenu, cleanupTargets, loadAutoClose, saveAutoClose, type AutoClose, type CleanupContext, type CleanupRule, type TabFacts } from "./tab-cleanup.ts";
@@ -135,7 +134,7 @@ import { PermissionPanel, type PermissionAnswer } from "./permission.tsx";
 import { QuestionMarker, QuestionPanel } from "./question.tsx";
 import { awaitingPermission, bashRunning, emptySession, hasTurnText, pendingPermission, pendingQuestion, hitKey, partOf, shownState, timeline, turnText, withoutResultText, lastTextOf, stepCountOf, type SessionView, type TimelineItem, type ToolCall } from "./store.ts";
 import { createSessionFollow, type Effect, type FollowHost } from "./session-follow.ts";
-import { FILE_LINK_PROPS, FileImageContext, FileLinkContext, resolveBareName } from "./file-links.tsx";
+import { FileImageContext, FileLinkContext, resolveBareName } from "./file-links.tsx";
 import { AllowDeniedContext, AlwaysAllowDeniedContext, BackgroundShellContext, LocalSettingsFileContext, PlanTabContext, ViewerContext, isFileTarget, latestPlan, planOfPart, useOpenViewer, type OpenViewer, type ViewerState } from "./viewer.ts";
 import { BackgroundButton, ContextGroup, CwdContext, SubagentGroup, ToolBody, ToolCard, useExpanded } from "./tool-card.tsx";
 import { ForkCard, StopRunContext } from "./run-card.tsx";
@@ -258,6 +257,7 @@ const BackPanel = lazy(() => import("./back-panel.tsx").then((m) => ({ default: 
 const BackReminderCards = lazy(() => import("./back-panel.tsx").then((m) => ({ default: m.BackReminderCards })));
 const BriefRow = lazy(() => import("./back-panel.tsx").then((m) => ({ default: m.BriefRow })));
 const AsidePopup = lazy(() => import("./aside-popup.tsx").then((m) => ({ default: m.AsidePopup })));
+const UserMarkdown = lazy(() => import("./user-markdown.tsx").then((m) => ({ default: m.UserMarkdown })));
 const AsideAsk = lazy(() => import("./aside-ask.tsx").then((m) => ({ default: m.AsideAsk })));
 const PlanPane = lazy(() => import("./plan-pane.tsx").then((m) => ({ default: m.PlanPane })));
 const AddonFrame = lazy(() => import("./addon-frame.tsx").then((m) => ({ default: m.AddonFrame })));
@@ -7218,7 +7218,15 @@ const PartView = memo(function PartView({ part, view, result, awaiting, plan, it
             <Message from="user">
               <MessageContent className="[overflow-wrap:anywhere]">
                 <ImageStrip images={part.images} partId={part.id} />
-                {shown.map((seg, i) => (seg.kind === "paste" ? <PastedBlock key={i} body={seg.body} id={pastedBlockId(part.text, i)} /> : <UserMarkdown key={i} text={seg.text} />))}
+                {shown.map((seg, i) =>
+                  seg.kind === "paste" ? (
+                    <PastedBlock key={i} body={seg.body} id={pastedBlockId(part.text, i)} />
+                  ) : (
+                    <Suspense key={i} fallback={<span className="whitespace-pre-wrap break-words">{seg.text}</span>}>
+                      <UserMarkdown text={seg.text} />
+                    </Suspense>
+                  ),
+                )}
               </MessageContent>
             </Message>
           )}
@@ -7353,7 +7361,7 @@ function AssistantText({ text, streaming }: { text: string; streaming: boolean }
     // OpenCode text part margin-top 24px, on top of the 12px timeline gap.
     <Message from="assistant" className="relative mt-6" data-testid="assistant-text" data-part="assistant-text">
       <MessageContent>
-        <MessageResponse mode={revealing ? "streaming" : "static"} isAnimating={revealing} {...FILE_LINK_PROPS}>
+        <MessageResponse mode={revealing ? "streaming" : "static"} isAnimating={revealing} linkFiles>
           {shown}
         </MessageResponse>
       </MessageContent>

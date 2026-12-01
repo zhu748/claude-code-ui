@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, afterEach, beforeEach } from "vitest";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import type { ToolCall } from "./store.ts";
 import { ArtifactPreviewContext, ArtifactTabContext } from "./artifact-preview.tsx";
 import { ContextGroup, CwdContext, SubagentGroup, ToolBody, ToolCard } from "./tool-card.tsx";
@@ -139,7 +140,8 @@ describe("Grep/Glob card", () => {
 });
 
 describe("ExitPlanMode", () => {
-  it("shows the plan as markdown, not the JSON parameters", () => {
+  it("shows the plan as markdown, not the JSON parameters", async () => {
+    await loadMessageResponse();
     const html = renderToStaticMarkup(<ToolBody call={done("ExitPlanMode", { plan: "# Plan\n\n- step **one**" })} result={result("ok")} />);
     expect(html).toContain('data-testid="plan"');
     expect(html).toContain('data-streamdown="strong">one<');

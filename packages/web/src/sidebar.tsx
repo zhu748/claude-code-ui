@@ -346,8 +346,10 @@ export function SessionList({
     }
   }
   // Menu targets come from the unfiltered, unsearched groups: search and Only active never shrink what an action covers.
-  let unfiltered: SessionGroup[] | undefined;
-  const baseGroup = (cwd: string) => (unfiltered ??= groupByCwd(nested.top, "", projects, archived, worktrees, nested.workers, merge)).find((g) => g.cwd === cwd);
+  const baseGroup = useMemo(() => {
+    let groups: Map<string, SessionGroup> | undefined;
+    return (cwd: string) => (groups ??= new Map(groupByCwd(top, "", projects, archived, worktrees, nested.workers, merge).map((g) => [g.cwd, g]))).get(cwd);
+  }, [top, projects, archived, worktrees, nested.workers, merge]);
   const idle = (sessions: SessionListItem[], days: number) => idleTargets(sessions, nested.workers, { days, now: Date.now(), activeId, state });
   const menuBase = (sessions: () => SessionListItem[], where: string, prefix: string) => ({
     prefix,
@@ -694,6 +696,19 @@ export function SessionList({
         )}
         {groups.map((g) => {
           const open = isOpen(groupKey(g));
+          let baseSessions: Set<string> | undefined;
+          const hasSessions = (path: string) =>
+            (baseSessions ??= new Set(baseGroup(g.cwd)?.worktrees.filter((w) => w.sessions.length).map((w) => w.path))).has(path);
+          const branchTails = new Map<string | undefined, Map<string, number>>();
+          if (open && narrow && g.worktrees.length) {
+            const allRows: (Worktree & { side?: string })[] = g.repo ? baseGroup(g.cwd)?.worktrees ?? g.worktrees : worktrees?.[g.cwd] ?? g.worktrees;
+            for (const row of allRows) {
+              let counts = branchTails.get(row.side);
+              if (!counts) branchTails.set(row.side, (counts = new Map()));
+              const tail = lastSegment(row.branch ?? lastSegment(row.path));
+              counts.set(tail, (counts.get(tail) ?? 0) + 1);
+            }
+          }
           const sidesLabel = g.repo && g.sides!.length > 1 ? t("sidebar.sidesCount", { count: g.sides!.length }) : undefined;
           const groupSides = sidesOf(g);
           const toggleButton = (
@@ -775,14 +790,15 @@ export function SessionList({
                   const clone = g.repo && r.clone ? ` · ${r.clone}` : "";
                   // Below md: only what follows the last "/" (the ticket part of "user/GH-1-fix"); the full name is the aria label and tooltip.
                   // Two rows of the project with the same tail (alice/fix, bob/fix) keep the full branch; counted on all its rows, not just the searched ones.
-                  const sameTail = (g.repo ? g.worktrees.filter((w) => w.side === r.side) : (worktrees?.[g.cwd] ?? g.worktrees)).filter((w) => lastSegment(w.branch ?? lastSegment(w.path)) === lastSegment(branch)).length > 1;
-                  const shortBranch = sameTail ? branch : lastSegment(branch);
+                  const tail = lastSegment(branch);
+                  const sameTail = (branchTails.get(r.side)?.get(tail) ?? 0) > 1;
+                  const shortBranch = sameTail ? branch : tail;
                   const label = `${rowSide ? `${rowSide.label} · ` : ""}${kind} : ${branch}${clone}`;
                   // The row text is the branch only: the kind is the row icon (house, branch), the Side an icon; the name and the tooltip say both.
                   const text = `${narrow ? shortBranch : branch}${clone}`;
                   const busy = isBusy(r);
                   // A linked worktree with no session at all is one line: no chevron, a click starts a session there.
-                  const compact = !r.main && !r.outsideRoots && !r.sessions.length && !(baseGroup(g.cwd)?.worktrees.find((x) => x.path === r.path)?.sessions.length);
+                  const compact = !r.main && !r.outsideRoots && !r.sessions.length && !hasSessions(r.path);
                   const rowButton = (
                       <button
                         className={cn("flex h-7 w-full items-center gap-2 rounded-md pl-6 text-left text-sm outline-none transition-colors hover:bg-secondary/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset motion-reduce:transition-none max-md:h-11 max-md:pr-26 pointer-coarse:pr-26", r.outsideRoots ? "pr-8" : "pr-1.5", "text-muted-foreground")}

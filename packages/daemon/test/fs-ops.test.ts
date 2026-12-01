@@ -1,7 +1,8 @@
 import { chmodSync, linkSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { open } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { copyEntry, copyName, countEntries, createEntry, deleteEntry, duplicateFile, readFileChunk, renameEntry, walkEntry, writeFileChunk, type FsOpsContext } from "../src/fs-ops.ts";
 
 const posix = process.platform !== "win32";
@@ -138,6 +139,38 @@ describe("file operations (GH-360)", () => {
 });
 
 describe("copy, paste and drop primitives (GH-555)", () => {
+  it("copies and receives file chunks even when a filesystem write accepts only part of the buffer", async () => {
+    const d = dir();
+    const src = join(d, "original.txt");
+    const copy = join(d, "copy.txt");
+    const received = join(d, "received.txt");
+    const bytes = Buffer.from("keep every byte");
+    writeFileSync(src, bytes);
+    const handle = await open(src, "r");
+    const proto = Object.getPrototypeOf(handle) as typeof handle;
+    const write = proto.write as (buffer: Buffer, offset: number, length: number, position: number) => ReturnType<typeof proto.write>;
+    await handle.close();
+    const partial = vi.spyOn(proto, "write").mockImplementation(function (this: typeof handle, buffer: Buffer, offset: number, length: number, position: number) {
+      return write.call(this, buffer, offset, Math.min(length, 3), position);
+    } as typeof proto.write);
+    try {
+      expect(await copyEntry(ctx(), src, copy)).toEqual({ path: copy });
+      expect(await writeFileChunk(ctx(), received, 0, bytes)).toEqual({ size: bytes.length });
+      expect(readFileSync(copy)).toEqual(bytes);
+      expect(readFileSync(received)).toEqual(bytes);
+      const more = Buffer.from(" and the next chunk");
+      const [append, duplicate] = await Promise.all([
+        writeFileChunk(ctx(), received, bytes.length, more),
+        writeFileChunk(ctx(), received, bytes.length, Buffer.from("duplicate")),
+      ]);
+      expect(append).toEqual({ size: bytes.length + more.length });
+      expect(duplicate).toMatchObject({ code: "conflict" });
+      expect(readFileSync(received)).toEqual(Buffer.concat([bytes, more]));
+    } finally {
+      partial.mockRestore();
+    }
+  });
+
   it("walk lists a nested folder, folders first, does not follow a link, caps before more is read", async () => {
     const d = dir();
     mkdirSync(join(d, "a/b"), { recursive: true });

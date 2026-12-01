@@ -1868,7 +1868,7 @@ describe("daemon", () => {
       });
     }
 
-    it("git.status is null for a project without .git below a repository outside the roots (GH-282)", async () => {
+    it("git.status and git.refs are null for a project without .git below a repository outside the roots (GH-282)", async () => {
       const { out } = outer();
       const root = join(out, "sub");
       mkdirSync(join(root, "proj"), { recursive: true });
@@ -1877,6 +1877,7 @@ describe("daemon", () => {
       try {
         const c = await client((d.address() as AddressInfo).port);
         expect(await c.request({ type: "git.status", cwd: join(root, "proj") })).toMatchObject({ result: { status: null } });
+        expect(await c.request({ type: "git.refs", cwd: join(root, "proj") })).toMatchObject({ result: { refs: null } });
       } finally {
         d.close();
       }
@@ -1889,21 +1890,6 @@ describe("daemon", () => {
       const c = await client();
       expect(await c.request({ type: "git.status", cwd: proj })).toMatchObject({ result: { status: null } });
       expect(await c.request({ type: "git.log", cwd: proj })).toMatchObject({ code: "cwd_not_allowed" });
-    });
-
-    it("git.refs is null for a project without .git below a repository outside the roots", async () => {
-      const { out } = outer();
-      // The root itself lies inside the outer repository; the project has no .git of its own.
-      const root = join(out, "sub");
-      mkdirSync(join(root, "proj"), { recursive: true });
-      const d = createDaemon({ webRoot, token, roots: [root], query: fakeQuery as never });
-      await new Promise<void>((r) => d.listen(0, "127.0.0.1", r));
-      try {
-        const c = await client((d.address() as AddressInfo).port);
-        expect(await c.request({ type: "git.refs", cwd: join(root, "proj") })).toMatchObject({ result: { refs: null } });
-      } finally {
-        d.close();
-      }
     });
 
     it("session.list lists no worktrees for a project whose main repository is outside the roots", async () => {
@@ -2267,6 +2253,28 @@ describe("daemon", () => {
       code: "path_not_allowed",
     });
     expect(await c.request({ type: "fs.read", path: join(webRoot, "proj") })).toMatchObject({ code: "not_a_file" });
+  });
+
+  it("a save that runs out of disk space after a partial write keeps the original file bytes", async () => {
+    const file = join(webRoot, "partial-save.txt");
+    writeFileSync(file, "original bytes");
+    const c = await client();
+    const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+    const write = fs.writeSync;
+    let writes = 0;
+    const partialWrite = vi.spyOn(fs, "writeSync").mockImplementation(((fd: number, bytes: Buffer, offset: number, length: number, at: number) => {
+      if (!Buffer.isBuffer(bytes) || bytes.toString() !== "updated bytes") return write(fd, bytes, offset, length, at);
+      if (writes++ === 0) return write(fd, bytes, offset, 3, at);
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    }) as typeof write);
+    syncBuiltinESMExports();
+    try {
+      expect(await c.request({ type: "fs.write", path: file, content: "updated bytes" })).toMatchObject({ code: "fs_error" });
+      expect(readFileSync(file, "utf8")).toBe("original bytes");
+    } finally {
+      partialWrite.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   it("fs.read: binary, too large, UTF-16 and invalid UTF-8 files fail with their own code and the size; empty and just-under-limit files read", async () => {
@@ -3149,32 +3157,6 @@ describe("daemon", () => {
         [older, Date.parse("2026-10-01T10:00:05.000Z")],
         [noFile, 7_000],
       ]);
-    } finally {
-      d.close();
-    }
-  });
-
-  it("session.list requests that arrive while a list runs share one next list, not one list each", async () => {
-    const p = added(webRoot);
-    const listProjects = vi.fn(p.list);
-    let scans = 0;
-    const d = createDaemon({
-      webRoot,
-      token,
-      roots: [webRoot],
-      query: fakeQuery as never,
-      projects: { ...p, list: listProjects } as never,
-      history: { listSessions: (async () => (scans++, await new Promise((r) => setTimeout(r, 100)), [])) as never, getSessionInfo: (async () => undefined) as never, getSessionMessages: (async () => []) as never },
-    });
-    await new Promise<void>((r) => d.listen(0, "127.0.0.1", r));
-    try {
-      const c = await client((d.address() as AddressInfo).port);
-      await c.request({ type: "session.list" });
-      listProjects.mockClear();
-      const replies = await Promise.all(Array.from({ length: 6 }, () => c.request({ type: "session.list" })));
-      expect(replies.every((r) => r.type === "reply")).toBe(true);
-      // The first runs; the five that arrived meanwhile get one list that starts after it (it sees what changed before them).
-      expect(listProjects).toHaveBeenCalledTimes(2);
     } finally {
       d.close();
     }

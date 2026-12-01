@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi, describe, afterEach, beforeEach } from "vitest";
+import { expect, it, vi, describe, afterEach, beforeAll, beforeEach } from "vitest";
+import { loadMessageResponse } from "@/components/ai-elements/message";
 import type { connect } from "./client.ts";
 import { createEditorStore } from "./editor-store.ts";
 import { EditorSync, FilesPanel, FileTab } from "./files-panel.tsx";
@@ -428,6 +429,8 @@ it("a slow fs.read shows Loading file… until it answers", async () => {
 
 const MD_DOC = "# Title\n\nsee [next](./next.md) and `src/c.ts:2`\n";
 const mdPanel = () => treePanel({ read: (path) => ({ content: path.endsWith(".md") ? MD_DOC : "const a = 1;", mtime: 1 }) });
+
+beforeAll(loadMessageResponse);
 
 it("markdown tab: Source / Preview / Split (aria-pressed), the preview renders the draft live, the choice is kept in localStorage; a non-markdown file has no control", async () => {
   localStorage.clear();

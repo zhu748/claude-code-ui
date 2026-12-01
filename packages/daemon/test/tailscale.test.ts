@@ -1,8 +1,9 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { cliCandidates, installHint, readServe, readStatus, SERVE_WATCHER, startServe, tailscalePreflight, type Exec } from "../src/tailscale.ts";
+import { processRunning } from "./process-state.ts";
 
 const running = { BackendState: "Running", Self: { DNSName: "m.tn.ts.net." }, CertDomains: ["m.tn.ts.net"] };
 const winServe = { TCP: { "443": { HTTPS: true } }, Web: { "m.tn.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:4280" } } } } };
@@ -134,7 +135,7 @@ describe("SERVE_WATCHER", () => {
     const ended = new Promise((r) => w.on("exit", r));
     w.stdin.end();
     await ended;
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(processRunning(pid)).toBe(false);
   });
   it.skipIf(process.platform === "win32")("also kills the real serve behind a sh wrapper without exec (macOS /usr/local/bin/tailscale)", async () => {
     const inner = `"${process.execPath}" -e "console.log(process.pid);setInterval(() => {}, 1000)"; :`; // `; :` stops sh from exec-ing the last command
@@ -143,8 +144,7 @@ describe("SERVE_WATCHER", () => {
     const ended = new Promise((r) => w.on("exit", r));
     w.stdin.end();
     await ended;
-    await new Promise((r) => setTimeout(r, 100));
-    expect(() => process.kill(pid, 0)).toThrow();
+    await vi.waitFor(() => expect(processRunning(pid)).toBe(false));
   });
   it.skipIf(process.platform === "win32").each(["SIGINT", "SIGTERM", "SIGHUP"] as const)("kills the detached serve on %s (Ctrl+C reaches the watcher, not the serve's own group)", async (sig) => {
     const w = nodeSpawn(process.execPath, ["-e", SERVE_WATCHER, process.execPath, "-e", "console.log(process.pid);setInterval(() => {}, 1000)"], { stdio: ["pipe", "pipe", "inherit"] });
@@ -152,7 +152,6 @@ describe("SERVE_WATCHER", () => {
     const ended = new Promise((r) => w.on("exit", r));
     w.kill(sig);
     await ended;
-    await new Promise((r) => setTimeout(r, 100));
-    expect(() => process.kill(pid, 0)).toThrow();
+    await vi.waitFor(() => expect(processRunning(pid)).toBe(false));
   });
 });

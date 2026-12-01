@@ -37,12 +37,19 @@ describe("plan usage", () => {
     expect(t.current()).toMatchObject({ plan: "max" });
   });
 
-  it("reset() during a running read starts a new read, so the ring does not stay empty", async () => {
-    let n = 0;
-    const t = createPlanTracker({ onChange: () => {}, read: async () => void n++ });
-    void t.reread();
-    await t.reset();
-    expect(n).toBe(2);
+  it("reset starts a fresh read that later callers share even after the original read completes", async () => {
+    const releases: (() => void)[] = [];
+    const read = vi.fn(() => new Promise<void>((resolve) => releases.push(resolve)));
+    const t = createPlanTracker({ onChange: () => {}, read });
+    const original = t.reread();
+    const reset = t.reset();
+    releases[0]!();
+    await original;
+    const next = t.reread();
+    releases.slice(1).forEach((release) => release());
+    await Promise.all([reset, next]);
+    expect(next).toBe(reset);
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it("reset() before any reading broadcasts nothing (a cloud provider keeps its hidden ring)", async () => {
@@ -80,8 +87,9 @@ describe("plan usage", () => {
     expect(fast.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET).toHaveBeenCalledWith({ skipBehaviors: true });
     expect(seen.map((u) => u?.plan)).toEqual(["team"]);
 
-    await t.rateLimit({ status: "rejected", resetsAt: 1790854800, rateLimitType: "five_hour" }, fast as never);
-    expect(seen.at(-2)).toMatchObject({ status: "rejected", statusResetsAt: 1790854800_000 });
+    const reset = Math.floor(Date.now() / 1000) + 60;
+    await t.rateLimit({ status: "rejected", resetsAt: reset, rateLimitType: "five_hour" }, fast as never);
+    expect(seen.at(-2)).toMatchObject({ status: "rejected", statusResetsAt: reset * 1000 });
     expect(t.current()).toMatchObject({ plan: "team", status: "rejected" });
     await t.rateLimit({ status: "allowed" }, fast as never);
     expect(t.current()).toMatchObject({ status: "allowed" });
@@ -100,6 +108,9 @@ describe("plan usage", () => {
       expect(seen.at(-1)).toMatchObject({ status: "allowed" });
       expect(seen.at(-1)!.statusResetsAt).toBeUndefined();
       await t.refresh(q as never);
+      expect(t.current()).toMatchObject({ status: "allowed" });
+
+      await t.rateLimit({ status: "rejected", resetsAt: at("2026-10-01T11:00:00Z") / 1000, rateLimitType: "five_hour" }, q as never);
       expect(t.current()).toMatchObject({ status: "allowed" });
 
       await t.rateLimit({ status: "rejected", rateLimitType: "five_hour" }, q as never);

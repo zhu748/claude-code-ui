@@ -658,7 +658,7 @@ it("a block cut after its first line keeps the colors of the lines before the cu
 
 it("tables in a chat reply cap height at 300px unless tableMaxHeight is 0, and placeholders preserve layout", async () => {
   const { renderToStaticMarkup } = await import("react-dom/server");
-  const { MessageResponse } = await import("./components/ai-elements/message.tsx");
+  const { MessageResponse } = await import("./components/ai-elements/message-response.tsx");
   const { MathPlaceholderParagraph, MermaidPlaceholder } = await import("./markdown-placeholders.tsx");
   const table = `| a | b |\n|---|---|\n${Array.from({ length: 40 }, (_, i) => `| r${i} | v${i} |`).join("\n")}\n`;
   expect(renderToStaticMarkup(<MessageResponse mode="static">{table}</MessageResponse>)).toMatch(/max-height:\s*300px/);

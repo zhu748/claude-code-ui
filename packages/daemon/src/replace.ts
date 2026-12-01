@@ -2,11 +2,11 @@
 // thread that is killed at a deadline (a user regex can backtrack without end); the undo of the last replaces lives in memory.
 // shortcut: undo lives in memory (lost on restart); Local history keeps each file's previous content.
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, ftruncateSync, lstatSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync } from "node:fs";
 import { isAbsolute, join, posix, win32 } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { FsReplaceResult, ReplaceFile, ReplaceLine, ReplaceSkip } from "@claude-ui/protocol";
-import { openChecked, OPEN_READ, readAll, writeAll } from "./fd-check.ts";
+import { openChecked, OPEN_READ, OPEN_UPDATE, overwriteFile, readAll } from "./fd-check.ts";
 import { cutLine, GREP_LIMITS, matcher } from "./grep.ts";
 
 export const REPLACE_LIMITS = { fileBytes: 8 << 20, totalBytes: 64 << 20, ms: 5000, replaceChars: 1000, undoRecords: 5, undoBytes: 64 << 20, undoMs: 3_600_000 };
@@ -17,8 +17,6 @@ export class ReplaceError extends Error {
   }
 }
 
-/** Read and write through one fd (the file is read, then rewritten without a reopen gap). No O_CREAT, no O_TRUNC. */
-const OPEN_RW = constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
 /** Error message for a replacement that cannot be used with this query, or undefined. Pure. Regex off: only the length and line break rules. */
@@ -265,7 +263,7 @@ export async function replaceInFiles(
       }
       let fd: number | undefined;
       try {
-        fd = openChecked(file, q.dryRun ? OPEN_READ : OPEN_RW);
+        fd = openChecked(file, q.dryRun ? OPEN_READ : OPEN_UPDATE);
         const st = fstatSync(fd);
         if (!st.isFile()) {
           out.push(skipped(f.path, "fs_error", "Not a file"));
@@ -330,8 +328,7 @@ export async function replaceInFiles(
         const data = Buffer.from(joinLines(p.lines));
         if (data.equals(p.before)) continue;
         opts.snapshot(p.file, "replace");
-        writeAll(p.fd, data);
-        if (data.length < st.size) ftruncateSync(p.fd, data.length);
+        overwriteFile(p.fd, data, st.size, p.before);
         done.push({ rel: p.path, file: p.file, before: p.before, afterHash: sha(data), lines: p.picks.length });
         changedLines += p.picks.length;
       } catch (e) {
@@ -369,19 +366,19 @@ export async function undoReplace(cwd: string, id: string, skip: string[], opts:
         out.push(skipped(f.rel, "path_not_allowed", "Outside the allowed folders"));
         continue;
       }
-      fd = openChecked(file, OPEN_RW);
+      fd = openChecked(file, OPEN_UPDATE);
       const st = fstatSync(fd);
       if (!st.isFile()) {
         out.push(skipped(f.rel, "fs_error", "Not a file"));
         continue;
       }
-      if (st.size > REPLACE_LIMITS.fileBytes * 2 || sha(readAll(fd, st.size)) !== f.afterHash) {
+      const current = st.size <= REPLACE_LIMITS.fileBytes * 2 ? readAll(fd, st.size) : undefined;
+      if (!current || sha(current) !== f.afterHash) {
         out.push(skipped(f.rel, "changed", "Changed after the replace"));
         continue;
       }
       opts.snapshot(file, "restore");
-      writeAll(fd, f.before);
-      if (f.before.length < st.size) ftruncateSync(fd, f.before.length);
+      overwriteFile(fd, f.before, st.size, current);
       files++;
       lines += f.lines;
     } catch (e) {

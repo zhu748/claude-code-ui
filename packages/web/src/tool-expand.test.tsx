@@ -157,7 +157,10 @@ it("a multi-line user prompt keeps its line breaks as markdown and still wraps l
   await render(view([{ type: "user_text", id: "u3", text: "line one\nline two\n\nline four", images: [] }]));
   const content = el.querySelector<HTMLElement>('[data-testid="user-message"] .bg-secondary, [data-testid="user-message"] [class*="bg-secondary"]')!;
   // Markdown: a single newline is a <br>, a blank line starts a new paragraph.
-  expect(content.querySelectorAll("p")).toHaveLength(2);
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(content.querySelectorAll("p")).toHaveLength(2);
+  });
   expect(content.querySelectorAll("br")).toHaveLength(1);
   expect(content.textContent).toContain("line one\nline two");
   expect(content.textContent).toContain("line four");

@@ -1628,6 +1628,7 @@ it("Esc stops the turn of a docked pane only from inside its dock, not from the 
 });
 
 it("while a permission card replaces the prompt box, Ask aside still opens an Aside (button, and the palette's /btw insert)", async () => {
+  await import("./aside-ask.tsx");
   const perm = applyEvent(emptySession(), { type: "event", sessionId: "s1", seq: 1, part: { type: "permission_request", id: "p1", requestId: "p1", toolUseId: "t1", tool: "Bash", input: { command: "rm x" }, suggestions: [], settled: false } as never });
   const onAside = vi.fn(async () => {});
   const d = await render({ onAside }, perm);

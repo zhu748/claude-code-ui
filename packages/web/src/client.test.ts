@@ -202,6 +202,32 @@ describe("connect", () => {
     expect(done.scannedFiles).toBe(1);
     c.close();
   });
+
+  it("redials after a stalled HTTP authentication probe", async () => {
+    const http = createServer(() => {}); // The proxy accepted the probe, but never sends headers.
+    http.on("connection", (socket) => socket.on("error", (error: NodeJS.ErrnoException) => {
+      // An aborted probe can reset the test server's socket as it closes.
+      if (error.code !== "ECONNRESET") throw error;
+    }));
+    let attempts = 0;
+    http.on("upgrade", (_req, socket) => {
+      attempts++;
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    });
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const status: ConnectionStatus[] = [];
+    const port = (http.address() as AddressInfo).port;
+    const c = connect({ url: `ws://127.0.0.1:${port}/ws`, token: "t", onStatus: (s) => status.push(s) });
+    try {
+      await until(() => attempts >= 2, 4000);
+      expect(status).toContain("reconnecting");
+      expect(status).not.toContain("unauthorized");
+    } finally {
+      c.close();
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
+  });
 });
 
 describe("redial on wake", () => {

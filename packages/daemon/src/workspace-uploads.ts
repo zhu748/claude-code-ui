@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { constants, linkSync, lstatSync, renameSync, statSync, type BigIntStats } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { constants, linkSync, lstatSync, renameSync, statSync, unlinkSync, type BigIntStats } from "node:fs";
+import { mkdir, open, readFile, readdir, rename, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { CHUNK_BYTES, CHUNKED_UPLOAD_ID, fileNameError, MIN_WORKSPACE_UPLOAD_CHUNK_BYTES, type ChunkedUploadAction, type WorkspaceUploadResult } from "@claude-ui/protocol";
-import { OPEN_READ, OPEN_WRITE, real, sameFile } from "./fd-check.ts";
+import { OPEN_READ, OPEN_WRITE, real, sameFile, writeHandleAll } from "./fd-check.ts";
 import { DUPLICATE_MAX, type FsOpResult, type FsOpsContext } from "./fs-ops.ts";
 
 export const WORKSPACE_UPLOAD_PART = /^\.claude-ui-upload-[a-f0-9]{32}\.part$/i;
@@ -25,8 +25,23 @@ type Job = {
   updated: number;
   stageIdentity?: string;
   publishing?: string;
+  copyIdentity?: string;
   result?: string;
 };
+
+type PublishedCopy = { path: string; stat: BigIntStats };
+const unchanged = (a: BigIntStats, b: BigIntStats) => identity(a) === identity(b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+const copyBuffer = (size: number) => Buffer.allocUnsafe(Math.min(Math.max(size, 1), 256 * 1024));
+
+async function readPiece(file: FileHandle, buf: Buffer, pos: number, length: number) {
+  let at = 0;
+  while (at < length) {
+    const { bytesRead } = await file.read(buf, at, length - at, pos + at);
+    if (!bytesRead) throw new UploadError("upload_changed", "The upload file changed during publishing.");
+    at += bytesRead;
+  }
+  return buf.subarray(0, length);
+}
 
 class UploadError extends Error {
   constructor(readonly code: string, message: string) {
@@ -98,7 +113,12 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
     if (found?.isFile() && identity(found) === job.stageIdentity) await unlink(part);
   }
 
-  async function forget(job: Job, id: string) {
+  async function forget(job: Job, id: string, copy?: PublishedCopy) {
+    // Preserve completed copies and anything that changed while the staged upload was being checked.
+    if (copy && copy.stat.size < BigInt(job.size)) {
+      const entry = statEntry(copy.path);
+      if (entry && unchanged(entry, copy.stat) && real(copy.path) === copy.path) unlinkSync(copy.path);
+    }
     await removeStage(job, id);
     if (!job.result && real(job.dir) === job.dir) await removeEmptyDir?.(job.dir);
     for (const path of [record(id) + ".next", record(id)]) {
@@ -138,6 +158,73 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
     if (entry?.isFile() && identity(entry) === job.stageIdentity) return path;
   }
 
+  /** A copy has a different inode from the stage. A retry verifies its recorded inode and bytes before using it. */
+  async function publishedCopy(job: Job, id: string): Promise<PublishedCopy | undefined> {
+    if (!job.copyIdentity || !job.publishing || !job.stageIdentity) return;
+    try {
+      checkDir(job);
+      const path = join(job.dir, safeName(job.publishing));
+      const entry = statEntry(path);
+      if (!entry?.isFile() || identity(entry) !== job.copyIdentity || entry.size > BigInt(job.size)) return;
+      const part = staging(job, id);
+      const source = await open(part, OPEN_READ);
+      try {
+        const st = await source.stat({ bigint: true });
+        if (!sameFile(source.fd, part) || !st.isFile() || identity(st) !== job.stageIdentity || st.size !== BigInt(job.size)) return;
+        const copy = await open(path, OPEN_READ);
+        try {
+          if (!sameFile(copy.fd, path) || !unchanged(entry, await copy.stat({ bigint: true }))) return;
+          const size = Number(entry.size);
+          const a = copyBuffer(size), b = copyBuffer(size);
+          for (let pos = 0; pos < size; pos += a.length) {
+            const length = Math.min(a.length, size - pos);
+            if (!(await readPiece(source, a, pos, length)).equals(await readPiece(copy, b, pos, length))) return;
+          }
+          if (!unchanged(st, await source.stat({ bigint: true })) || !unchanged(entry, await copy.stat({ bigint: true })) || !sameFile(copy.fd, path)) return;
+          return { path, stat: entry };
+        } finally {
+          await copy.close();
+        }
+      } finally {
+        await source.close();
+      }
+    } catch (err) {
+      if (err instanceof UploadError || codeOf(err) === "ENOENT") return;
+      throw err;
+    }
+  }
+
+  async function publishCopy(job: Job, id: string, source: FileHandle, target: string, previous?: PublishedCopy) {
+    const out = await open(target, previous ? OPEN_WRITE : OPEN_WRITE | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try {
+      const st = await out.stat({ bigint: true });
+      if (!sameFile(out.fd, target) || (previous && !unchanged(previous.stat, st))) {
+        throw new UploadError("upload_changed", "The upload destination changed during publishing.");
+      }
+      if (!previous) {
+        job.copyIdentity = identity(st);
+        try {
+          // Persist the destination identity before the first byte is written.
+          await save(id, job);
+        } catch (err) {
+          if (sameFile(out.fd, target)) unlinkSync(target);
+          throw err;
+        }
+      }
+      checkDir(job);
+      if (!sameFile(out.fd, target)) throw new UploadError("upload_changed", "The upload destination changed during publishing.");
+      const buf = copyBuffer(job.size - Number(st.size));
+      for (let pos = Number(st.size); pos < job.size; pos += buf.length) {
+        const bytes = await readPiece(source, buf, pos, Math.min(buf.length, job.size - pos));
+        await writeHandleAll(out, bytes, pos);
+      }
+      await out.datasync();
+      if (!sameFile(out.fd, target)) throw new UploadError("upload_changed", "The upload destination changed during publishing.");
+    } finally {
+      await out.close();
+    }
+  }
+
   async function finish(job: Job, id: string, msg: Extract<UploadRequest, { action: "finish" }>) {
     if (job.offset !== job.size) throw new UploadError("upload_offset", "The upload is incomplete.");
     // A lost reply or daemon restart after publishing still returns the original receipt.
@@ -145,8 +232,12 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
     if (published) {
       job.result = published;
     } else {
-      const name = safeName(msg.name ?? job.name);
+      const copy = await publishedCopy(job, id);
+      const name = safeName(copy ? job.publishing : msg.name ?? job.name);
       const target = join(job.dir, name);
+      if (!copy && job.copyIdentity && job.publishing === name && statEntry(target)) {
+        throw new UploadError("exists", "The upload destination changed during publishing.");
+      }
       const part = await stage(job, id);
       const fh = await open(part, OPEN_READ);
       let closed = false;
@@ -161,15 +252,23 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
           throw new UploadError("upload_changed", "The upload's temporary file changed.");
         }
         job.publishing = name;
-        await save(id, job);
+        if (!copy) {
+          job.copyIdentity = undefined;
+          await save(id, job);
+        }
         checkDir(job);
         if (!sameFile(fh.fd, part)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
         const existing = statEntry(target);
-        if (msg.replace === true && existing?.isFile()) {
+        if (copy) {
+          await publishCopy(job, id, fh, target, copy);
+        } else if (msg.replace === true && existing?.isFile()) {
           if (fs.busy(target)) throw new UploadError("in_use", "The upload destination is in use.");
           beforeReplace(target);
           // Close the stage handle before rename so Windows does not fail with EBUSY/EPERM.
           await closeFh();
+          checkDir(job);
+          const stageNow = statEntry(part);
+          if (!stageNow || !unchanged(st, stageNow)) throw new UploadError("upload_changed", "The upload's temporary file changed.");
           renameSync(part, target);
         } else {
           // Exclusive and atomic. A concurrently created name (including a symlink) is preserved.
@@ -178,24 +277,8 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
           } catch (err) {
             const c = codeOf(err);
             // Filesystems without hardlink support (exFAT, SMB, 9p): copy into an exclusively opened destination.
-            if (c !== "EXDEV" && c !== "EPERM" && c !== "ENOTSUP" && c !== "EINVAL") throw err;
-            const out = await open(target, OPEN_WRITE | constants.O_CREAT | constants.O_EXCL, 0o600);
-            try {
-              const buf = Buffer.allocUnsafe(Math.min(Math.max(job.size, 1), 256 * 1024));
-              let pos = 0;
-              while (pos < job.size) {
-                const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, job.size - pos), pos);
-                if (!bytesRead) throw new UploadError("upload_changed", "The upload's temporary file changed.");
-                let off = 0;
-                while (off < bytesRead) off += (await out.write(buf, off, bytesRead - off, pos + off)).bytesWritten;
-                pos += bytesRead;
-              }
-            } catch (copyErr) {
-              await out.close().catch(() => {});
-              await unlink(target).catch(() => {});
-              throw copyErr;
-            }
-            await out.close();
+            if (c !== "EXDEV" && c !== "EPERM" && c !== "ENOTSUP" && c !== "EOPNOTSUPP" && c !== "EINVAL") throw err;
+            await publishCopy(job, id, fh, target);
           }
         }
         job.result = target;
@@ -219,14 +302,16 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
           const job = await load(id);
           if (job) {
             if (job.result) return result(job);
-            const published = publishedPath(job);
+            const direct = publishedPath(job);
+            const copy = direct ? undefined : await publishedCopy(job, id);
+            const published = direct ?? (copy?.stat.size === BigInt(job.size) ? copy.path : undefined);
             if (published) {
               job.result = published;
               await save(id, job);
               await removeStage(job, id);
               return result(job);
             }
-            await forget(job, id);
+            await forget(job, id, copy);
           }
           return { offset: 0, digest: "" };
         }
@@ -275,11 +360,7 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
           }
           // A partial write or a lost checkpoint is rolled back to the last acknowledged position.
           if (st.size !== BigInt(job.offset)) await fh.truncate(job.offset);
-          for (let at = 0; at < length;) {
-            const { bytesWritten } = await fh.write(data, at, length - at, job.offset + at);
-            if (!bytesWritten) throw new UploadError("fs_error", "The upload could not be written.");
-            at += bytesWritten;
-          }
+          await writeHandleAll(fh, data, job.offset);
           await fh.datasync();
           job.offset += length;
           job.digest = digest;
@@ -309,7 +390,7 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
       if (!CHUNKED_UPLOAD_ID.test(id) || operations.has(id)) continue;
       await serial(id, async () => {
         const job = await load(id);
-        if (job && now() - job.updated > TTL_MS) await forget(job, id);
+        if (job && now() - job.updated > TTL_MS) await forget(job, id, job.result ? undefined : await publishedCopy(job, id));
       }).catch((err) => console.warn("workspace upload cleanup:", (err as Error).message));
     }
   }

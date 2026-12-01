@@ -124,6 +124,7 @@ describe("session skeleton", () => {
   });
 
   it("an aside popup shows the skeleton while its subscribe is pending, then the aside timeline", async () => {
+    await import("./aside-popup.tsx");
     const AS = "99999999-2222-3333-4444-555555555555";
     const asInfo = { ...info, id: AS, title: "two?" };
     const asSub = defer<unknown>();

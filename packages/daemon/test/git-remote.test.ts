@@ -9,6 +9,7 @@ import { setGitRunner, threadRunner, type GitRunOptions } from "../src/git-runne
 import { endProcessTrees } from "../src/git-runner.ts";
 import { BATCH_SSH } from "../src/git-runner.ts";
 import { checkedOutOf, FETCH_ARGS, gitBranch, gitFetch, gitPull, gitPush, localRemotePath, redactUrls, remoteConfig, remoteEnv, tidy } from "../src/git-remote.ts";
+import { processRunning } from "./process-state.ts";
 
 if (process.platform === "win32") vi.setConfig({ testTimeout: 120_000 });
 const posix = process.platform !== "win32";
@@ -212,15 +213,6 @@ describe("gitFetch", () => {
   });
 });
 
-/** Running: a killed process that init has not reaped yet (zombie) does not count. */
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 const until = async (f: () => boolean, ms = 3000) => {
   for (let t = 0; t < ms && !f(); t += 25) await new Promise((r) => setTimeout(r, 25));
 };
@@ -256,8 +248,7 @@ describe("gitFetch process control", () => {
     const pids = readFileSync(join(root, "pids"), "utf8").split("\n").filter(Boolean).map(Number);
     expect(pids.length).toBeGreaterThan(0);
     // The call settled only after the group ended: no ssh survives, and the lock is free again.
-    await until(() => !pids.some(alive));
-    expect(pids.some(alive)).toBe(false);
+    await vi.waitFor(() => expect(pids.some(processRunning)).toBe(false), { timeout: 3000 });
     remoteConfig.timeout = 120_000;
     run(a, "remote", "remove", "s1");
     run(a, "remote", "remove", "s2");
@@ -273,10 +264,12 @@ describe("gitFetch process control", () => {
     await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
     const pid = Number(readFileSync(pidFile, "utf8"));
     await new Promise((r) => setTimeout(r, 100));
-    expect(alive(pid)).toBe(true);
-    endProcessTrees();
-    await until(() => !alive(pid));
-    expect(alive(pid)).toBe(false);
+    try {
+      expect(processRunning(pid)).toBe(true);
+    } finally {
+      endProcessTrees();
+    }
+    await vi.waitFor(() => expect(processRunning(pid)).toBe(false), { timeout: 3000 });
     await p;
   });
 
