@@ -5,6 +5,7 @@
 
 const pending = new Map();
 const handlers = new Map();
+const CALL_TIMEOUT_MS = 30_000;
 let n = 0;
 
 /** A refused or invalid request. `code`: "refused" (capability not approved or not available here), "bad_request", "unknown" (no such request). */
@@ -22,7 +23,8 @@ addEventListener("message", (e) => {
   const m = e.data;
   if (!m || m.v !== 1) return;
   if (typeof m.id === "string" && pending.has(m.id)) {
-    const { resolve, reject } = pending.get(m.id);
+    const { resolve, reject, timer } = pending.get(m.id);
+    clearTimeout(timer);
     pending.delete(m.id);
     return m.ok ? resolve(m.result) : reject(new AddonError(m.error?.code ?? "unknown", m.error?.message ?? "request failed"));
   }
@@ -35,7 +37,11 @@ addEventListener("message", (e) => {
 export function call(type, payload = {}) {
   const id = `r${++n}`;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.delete(id)) return;
+      reject(new AddonError("timeout", `${type} timed out`));
+    }, CALL_TIMEOUT_MS);
+    pending.set(id, { resolve, reject, timer });
     parent.postMessage({ ...payload, v: 1, id, type }, "*"); // opaque origin: "*" is the only target
   });
 }
@@ -77,6 +83,10 @@ export function defineEffect(hooks) {
   document.body.style.background = "transparent";
   document.body.append(canvas);
   const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    canvas.remove();
+    return () => {};
+  }
   const fx = { width: 0, height: 0, bleed: 0, rect: { w: 0, h: 0 }, dpr: 1, theme: "dark", colors: {}, motion: true, state: { "focus-within": false, hover: false, attrs: {} }, time: 0, dt: 0 };
   let started = false;
   let paused = false;
@@ -192,16 +202,28 @@ export function autoHeight() {
 export function watchSession(fn) {
   const parts = new Map();
   let read = false;
+  let stopped = false;
   const offInit = on("init", async () => {
     parts.clear();
-    for (const p of await readSession()) parts.set(p.id, p);
-    read = true;
-    fn([...parts.values()]);
+    read = false;
+    try {
+      const initial = await readSession();
+      if (stopped) return;
+      for (const p of initial) parts.set(p.id, p);
+      read = true;
+      fn([...parts.values()]);
+    } catch {
+      // Capability refused or request timed out; do not surface an unhandled rejection.
+    }
   });
   const offParts = on("session.parts", (m) => {
-    if (!read) return;
+    if (!read || stopped) return;
     for (const p of m.parts) parts.set(p.id, p);
     fn([...parts.values()]);
   });
-  return () => (offInit(), offParts());
+  return () => {
+    stopped = true;
+    offInit();
+    offParts();
+  };
 }

@@ -1,6 +1,4 @@
 import type { GrammarState, Highlighter, ThemedToken } from "shiki";
-// Only the language list is static (small); shiki itself and its engine load with the first block that is painted (an entry-chunk cost otherwise).
-import { bundledLanguagesInfo } from "shiki/langs";
 import { sinceUserScroll } from "./scroll-rest.ts";
 
 /**
@@ -35,9 +33,14 @@ const CUT_TRIES = 3;
 /** Ranges painted (or removed) between two clock reads. */
 const CHUNK = 100;
 
-const ALIAS = new Map(bundledLanguagesInfo.flatMap((l) => [l.id, ...(l.aliases ?? [])].map((a) => [a, l.id] as const)));
-/** The shiki language of a fence's language (streamdown's mapping); undefined: shown plain. */
-const langOf = (l: string | undefined) => ALIAS.get((l ?? "").trim().toLowerCase());
+/** Language alias map, loaded lazily with shiki so `shiki/langs` stays out of the entry chunk. */
+let aliasMap: Map<string, string> | undefined;
+const rawLang = (l: string | undefined) => (l ?? "").trim().toLowerCase();
+const langOf = (l: string | undefined) => {
+  const raw = rawLang(l);
+  if (!raw || raw === "text") return undefined;
+  return aliasMap ? aliasMap.get(raw) : raw;
+};
 
 export const paintSupported = () =>
   typeof CSS !== "undefined" && "highlights" in CSS && typeof Highlight === "function" && typeof StaticRange === "function" && typeof IntersectionObserver === "function";
@@ -172,23 +175,40 @@ const linesOf = (code: Element) => [...code.children].map((l) => (l.textContent 
 /** The code a plain streamdown block shows (the code given to the plugin: trailing newlines trimmed). */
 export const codeOf = (code: Element) => linesOf(code).join("\n");
 
-/** "ready" when shiki and the language are loaded; else starts loading them ("wait") and pumps again when done. */
-function prepare(lang: string): "ready" | "wait" {
+/** "ready" when shiki and the language are loaded; "skip" for unknown languages; else starts loading them ("wait") and pumps again when done. */
+function prepare(lang: string): "ready" | "wait" | "skip" {
+  if (aliasMap) {
+    const resolved = aliasMap.get(lang);
+    if (!resolved || resolved === "text") return "skip";
+    lang = resolved;
+  }
   if (cooling(lang)) return "wait";
-  if (ready?.getLoadedLanguages().includes(lang)) return "ready";
+  if (aliasMap && ready?.getLoadedLanguages().includes(lang)) return "ready";
   if (loading.has(lang)) return "wait";
   loading.add(lang);
   if (!shiki) {
-    const created = Promise.all([import("shiki"), import("shiki/engine/javascript")]).then(([s, e]) =>
-      s.createHighlighter({ themes: [THEMES.light, THEMES.dark], langs: [], engine: e.createJavaScriptRegexEngine({ forgiving: true }) }),
-    );
+    const created = Promise.all([import("shiki"), import("shiki/engine/javascript"), import("shiki/langs")]).then(([s, e, l]) => {
+      aliasMap ??= new Map(l.bundledLanguagesInfo.flatMap((info) => [info.id, ...(info.aliases ?? [])].map((a) => [a, info.id] as const)));
+      for (const b of blocks.values()) {
+        const canonical = aliasMap.get(b.lang);
+        if (!canonical || canonical === "text") b.skip = true;
+        else if (canonical !== b.lang) {
+          const codeText = b.key.slice(b.lang.length + 1);
+          b.lang = canonical;
+          b.key = `${canonical}\0${codeText}`;
+        }
+      }
+      return s.createHighlighter({ themes: [THEMES.light, THEMES.dark], langs: [], engine: e.createJavaScriptRegexEngine({ forgiving: true }) });
+    });
     shiki = created;
     // Only a failed creation makes a new instance: a failed language never does (one instance holds the languages).
     created.catch(() => void (shiki === created && (shiki = undefined)));
   }
   shiki
     .then(async (h) => {
-      await h.loadLanguage(lang as never);
+      const canonical = aliasMap?.get(lang);
+      if (!canonical || canonical === "text") return;
+      await h.loadLanguage(canonical as never);
       ready = h;
     })
     .catch((e) => {
@@ -360,7 +380,12 @@ function work(until: number) {
         data = cache.get(b.key);
         if (data) remember(b.key, data);
         else {
-          if (prepare(b.lang) === "wait") return;
+          const state = prepare(b.lang);
+          if (state === "skip") {
+            b.skip = true;
+            continue;
+          }
+          if (state === "wait") return;
           const t = tokenize(b, until);
           if (t === undefined) return;
           if (t === "later") continue;

@@ -360,6 +360,12 @@ export function createEditorStore(getClient: () => Client | undefined, storage: 
       parked.delete(path);
       return st && st.sliceDoc() === state.tabs[path]?.draft ? st : undefined;
     },
+    dispose() {
+      clearTimeout(writeTimer);
+      writeTimer = undefined;
+      if (typeof window !== "undefined") window.removeEventListener("pagehide", flush);
+      listeners.clear();
+    },
   };
 }
 

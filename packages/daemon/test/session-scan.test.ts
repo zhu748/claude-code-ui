@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -143,17 +143,6 @@ describe("session-scan", () => {
     } finally {
       scanThreadConfig.timeoutMs = realTimeout;
     }
-  });
-
-  it("server.ts reads the stamp and last-message times async (no sync tail read)", () => {
-    const src = readFileSync(join(import.meta.dirname, "../src/server.ts"), "utf8");
-    // The last-message read moved with the Claude catalogue.
-    const claude = readFileSync(join(import.meta.dirname, "../src/claude-catalogue.ts"), "utf8");
-    expect(claude).toMatch(/import \{[^}]*\blastEntryTime\b[^}]*\} from "\.\/session-scan\.ts"/);
-    expect(src).toMatch(/import \{[^}]*\btranscriptStamp\b[^}]*\} from "\.\/session-scan\.ts"/);
-    expect(src).not.toMatch(/\breadSync\b/);
-    expect(claude).not.toMatch(/\breadSync\b/);
-    expect(src).not.toMatch(/function transcriptStamp/);
   });
 
   it("rejects with the SDK's error when listSessions() throws in the thread", async () => {

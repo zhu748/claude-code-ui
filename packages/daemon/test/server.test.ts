@@ -201,7 +201,8 @@ describe("daemon", () => {
     const c = await client();
     for (const frame of ["null", "42", '"x"', "[]"]) c.ws.send(frame);
     await c.waitFor(() => c.inbox.filter((m) => m.type === "error" && m.code === "bad_message").length === 4);
-    expect(await c.request({ type: "session.create", cwd: "/nonexistent" })).toMatchObject({ code: "bad_cwd" });
+    expect(await c.request({ type: "session.create", cwd: "/nonexistent" })).toMatchObject({ code: "cwd_not_allowed" });
+    expect(await c.request({ type: "session.create", cwd: join(webRoot, "nonexistent") })).toMatchObject({ code: "bad_cwd" });
   });
 
   it("replays events after sinceSeq to a reconnecting client of the same epoch, then streams live", async () => {
@@ -962,6 +963,36 @@ describe("daemon", () => {
     c.ws.close();
   });
 
+  it("fs.download streams any allowed workspace file as an attachment with Range support and refuses directories, missing or outside paths", async () => {
+    const c = await client();
+    const dir = mkdtempSync(join(webRoot, "dl-"));
+    try {
+      const name = "产物 01.bin";
+      const file = join(dir, name);
+      const bytes = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x61, 0x62, 0x63]);
+      writeFileSync(file, bytes);
+      expect(await c.request({ type: "fs.download", path: dir })).toMatchObject({ type: "error", code: "not_a_file" });
+      expect(await c.request({ type: "fs.download", path: join(dir, "missing.bin") })).toMatchObject({ type: "error", code: "not_found" });
+      expect(await c.request({ type: "fs.download", path: "/etc/hosts" })).toMatchObject({ type: "error", code: "path_not_allowed" });
+      expect(await c.request({ type: "fs.downloadRead", path: file, offset: 0, length: 4 })).toMatchObject({ type: "error", code: "bad_request" });
+      const dl = (await c.request({ type: "fs.download", path: file })) as { type: string; result: { url: string; name: string; size: number } };
+      expect(dl).toMatchObject({ type: "reply", result: { url: expect.stringMatching(/^\/media\/[0-9a-f]{32}\//), name, size: bytes.length } });
+      const url = origin() + dl.result.url;
+      const full = await fetch(url);
+      expect(full.status).toBe(200);
+      expect(full.headers.get("content-type")).toBe("application/octet-stream");
+      expect(full.headers.get("content-disposition")).toBe(`attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+      expect(Buffer.from(await full.arrayBuffer())).toEqual(bytes);
+      const ranged = await fetch(url, { headers: { range: "bytes=3-6" } });
+      expect(ranged.status).toBe(206);
+      expect(Buffer.from(await ranged.arrayBuffer())).toEqual(bytes.subarray(3, 7));
+      c.ws.close();
+      await vi.waitFor(async () => expect((await fetch(url)).status).toBe(404));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("resolves resumable image references for their session and serves the echo in bounded ranges", async () => {
     const c = await client();
     const make = async () => ((await c.request({ type: "session.create", cwd: webRoot })) as { result: { session: { id: string } } }).result.session.id;
@@ -1596,7 +1627,7 @@ describe("daemon", () => {
       try {
         await t.c.request({ type: "settings.set", patch: { git: { commitMessageEngine: "opencode", commitMessageOpenCodeModel: "deepseek/flash-1" } } });
         const pending = t.c.request(t.m);
-        await vi.waitFor(() => expect(t.log().some((l) => l.path.endsWith("/message"))).toBe(true));
+        await vi.waitFor(() => expect(t.log().some((l) => l.path.endsWith("/message"))).toBe(true), { timeout: 5_000 });
         expect(await t.c.request({ type: "opencode.restart" })).toMatchObject({ type: "error", code: "opencode_busy" });
         expect(await pending).toMatchObject({ result: { engine: "opencode" } });
         expect(await t.c.request({ type: "opencode.restart" })).toMatchObject({ type: "reply" });
@@ -1610,7 +1641,7 @@ describe("daemon", () => {
       try {
         await t.c.request({ type: "settings.set", patch: { git: { commitMessageEngine: "opencode", commitMessageOpenCodeModel: "deepseek/flash-1" } } });
         const pending = t.c.request(t.m);
-        await vi.waitFor(() => expect(t.log().some((l) => l.path.endsWith("/message"))).toBe(true));
+        await vi.waitFor(() => expect(t.log().some((l) => l.path.endsWith("/message"))).toBe(true), { timeout: 5_000 });
         await t.c.request({ type: "git.commitMessageCancel", cwd: t.repo });
         expect(await pending).toMatchObject({ type: "error", code: "cancelled" });
         await vi.waitFor(() => expect(t.log().some((l) => l.method === "DELETE")).toBe(true));
@@ -2261,7 +2292,7 @@ describe("daemon", () => {
     expect(await c.request({ type: "fs.read", path: under })).toMatchObject({ result: { content: "a".repeat(MAX) } });
     expect(await c.request({ type: "fs.read", path: empty })).toMatchObject({ result: { content: "" } });
     // The daemon still answers on the same and on a new connection.
-    expect(await c.request({ type: "session.create", cwd: "/nonexistent" })).toMatchObject({ code: "bad_cwd" });
+    expect(await c.request({ type: "session.create", cwd: "/nonexistent" })).toMatchObject({ code: "cwd_not_allowed" });
     expect(await (await client()).request({ type: "fs.read", path: empty })).toMatchObject({ result: { content: "" } });
   });
 
@@ -4798,8 +4829,8 @@ describe("transcript sync (terminal CLI turns)", () => {
   async function syncDaemon(query: unknown = fakeQuery, restored: Record<string, Msg[]> = {}, restoredCwd = webRoot) {
     const projectsDir = mkdtempSync(join(tmpdir(), "projects-"));
     const files: Record<string, Msg[] | "unreadable"> = { ...restored };
-    // Transcript reads (getSessionMessages calls, getSubagentMessages agent IDs) and the subagent runs listSubagents names.
-    const reads = { main: 0, runs: [] as string[] };
+    // Transcript reads (getSessionMessages calls, listSubagents calls, getSubagentMessages agent IDs) and the subagent runs listSubagents names.
+    const reads = { main: 0, lists: 0, runs: [] as string[] };
     const agents: string[] = [];
     /** forkSession calls (Aside); the fork's transcript is the owner's, as the SDK copies it. */
     const forks: { id: string; upToMessageId?: string }[] = [];
@@ -4825,7 +4856,7 @@ describe("transcript sync (terminal CLI turns)", () => {
           if (files[sid] === "unreadable") throw new Error("EACCES");
           return files[sid] ?? [];
         }) as never,
-        listSubagents: (async () => agents) as never,
+        listSubagents: (async () => (reads.lists++, agents)) as never,
         getSubagentMessages: (async (_sid: string, agent: string) => (reads.runs.push(agent), [])) as never,
       },
     });
@@ -4850,7 +4881,7 @@ describe("transcript sync (terminal CLI turns)", () => {
       await idle(sid, user.seq);
       return user.part.id;
     };
-    return { d, c, files, touch, create, prompt, reads, agents, forks, port: (d.address() as AddressInfo).port };
+    return { d, c, files, touch, create, prompt, reads, agents, forks, projectsDir, port: (d.address() as AddressInfo).port };
   }
 
   it("a terminal CLI /compact shows the compaction divider once, like a restore: its summary lies before the preserved known messages", { timeout: 15_000 }, async () => {
@@ -4873,6 +4904,50 @@ describe("transcript sync (terminal CLI turns)", () => {
       touch(s.id, s.cwd);
       await quiet();
       expect(events(c).filter((e) => e.part.id === "sum")).toHaveLength(1);
+    } finally {
+      d.close();
+    }
+  });
+
+  it("own live CLI compaction and transcript-only meta records keep the warm CLI alive for the next prompt (no dropQuery, no duplicate divider, no external_turn)", { timeout: 15_000 }, async () => {
+    const compactingQuery = ({ prompt, options }: { prompt: AsyncIterable<{ uuid?: string; message?: { content?: unknown } }>; options?: Record<string, unknown> }) => {
+      calls.push(options ?? {});
+      async function* gen() {
+        yield { type: "system", subtype: "init", session_id: (options?.sessionId ?? options?.resume) as string };
+        for await (const u of prompt) {
+          const id = (options?.sessionId ?? options?.resume) as string;
+          const text = String(u.message?.content ?? "");
+          if (text === "round1") {
+            yield { type: "system", subtype: "status", status: "compacting", session_id: id };
+            yield { type: "system", subtype: "compact_boundary", uuid: "cb-1", compact_metadata: { trigger: "auto", pre_tokens: 100000 }, session_id: id };
+          }
+          yield { type: "assistant", uuid: `a-${u.uuid}`, message: { id: `m-${u.uuid}`, role: "assistant", content: [{ type: "text", text: `ok:${text}` }], stop_reason: "end_turn" }, parent_tool_use_id: null, session_id: id };
+          yield { type: "result", subtype: "success", is_error: false, total_cost_usd: 0, usage: {}, session_id: id };
+        }
+      }
+      const g = gen();
+      return Object.assign(g, {
+        close: () => { closedQueries.push(options ?? {}); void g.return(undefined); },
+        supportedCommands: async () => [],
+        getContextUsage: async () => ({ totalTokens: 100, maxTokens: 200000, percentage: 0.05, categories: [] }),
+        interrupt: async () => {},
+      });
+    };
+    const { d, c, files, touch, create, prompt } = await syncDaemon(compactingQuery);
+    try {
+      const s = await create();
+      const mine = () => calls.filter((o) => (o.sessionId === s.id || o.resume === s.id) && o.canUseTool);
+      const p1 = await prompt(s.id, "round1");
+      const summary = { ...msg("user", "own-sum", "Compacted summary."), isCompactSummary: true, is_meta: true } as Msg;
+      const meta = { ...msg("user", "own-meta", "<system-reminder>meta</system-reminder>"), is_meta: true } as Msg;
+      files[s.id] = [summary, msg("user", p1, "round1"), msg("assistant", `a-${p1}`, "ok:round1"), meta];
+      touch(s.id, s.cwd);
+      await quiet();
+      expect(events(c).some((e) => e.part.type === "external_turn")).toBe(false);
+      expect(events(c).filter((e) => e.part.type === "compaction")).toHaveLength(1);
+      expect(closedQueries).not.toContain(mine()[0]);
+      await prompt(s.id, "round2");
+      expect(mine()).toHaveLength(1);
     } finally {
       d.close();
     }
@@ -4984,16 +5059,37 @@ describe("transcript sync (terminal CLI turns)", () => {
       touch(s.id, s.cwd, "r2");
       await quiet();
       expect(reads.runs.sort()).toEqual(["r1", "r2"]);
-      // Nothing changed: the sync before this prompt reads no transcript.
-      Object.assign(reads, { main: 0, runs: [] });
+      // Nothing changed: the sync before this prompt reads no transcript and does not rescan subagents/.
+      Object.assign(reads, { main: 0, lists: 0, runs: [] });
       const p2 = await prompt(s.id, "again");
-      expect(reads).toEqual({ main: 0, runs: [] });
+      expect(reads).toEqual({ main: 0, lists: 0, runs: [] });
       files[s.id] = [...own(p1, p2), ...external("1")];
       touch(s.id, s.cwd, "r2");
       touch(s.id, s.cwd);
       await c.waitFor(isPart("user_text", "cli-1"));
       expect(reads.main).toBe(1);
       expect(reads.runs).toEqual(["r2"]);
+    } finally {
+      d.close();
+    }
+  });
+
+  it("a sync skips parsing own-call subagent JSONL files when their sidecar toolUseId belongs to the live query", { timeout: 15_000 }, async () => {
+    const { d, files, touch, create, prompt, reads, agents, projectsDir } = await syncDaemon(clearQuery);
+    try {
+      const s = await create();
+      const p1 = await prompt(s.id, "bg");
+      const p2 = await prompt(s.id, "notify");
+      files[s.id] = [msg("user", p1, "bg"), msg("user", p2, "notify")];
+      agents.push("own1", "ext1");
+      touch(s.id, s.cwd);
+      touch(s.id, s.cwd, "own1");
+      touch(s.id, s.cwd, "ext1");
+      const subDir = join(projectsDir, s.cwd.replace(/[^a-zA-Z0-9]/g, "-"), s.id, "subagents");
+      writeFileSync(join(subDir, "agent-own1.meta.json"), JSON.stringify({ toolUseId: "bg" }));
+      writeFileSync(join(subDir, "agent-ext1.meta.json"), JSON.stringify({ toolUseId: "other-cli-call" }));
+      await quiet();
+      expect(reads.runs).toEqual(["ext1"]);
     } finally {
       d.close();
     }

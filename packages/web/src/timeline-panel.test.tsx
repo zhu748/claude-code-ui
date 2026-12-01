@@ -64,7 +64,7 @@ it("a row click opens the comparison with the current file", async () => {
   const { q, all, calls } = setup();
   await flush();
   await act(async () => all('[data-testid="timeline-row"] button')[0]!.click());
-  await flush();
+  await vi.waitFor(() => expect(q('[data-testid="viewer-dialog"]')).not.toBeNull());
   expect(calls.filter((c) => c.type === "history.read" || c.type === "fs.read")).toMatchObject([{ type: "history.read", id: "e2" }, { type: "fs.read", path: FILE }]);
   expect(q('[data-testid="viewer-dialog"]').dataset.kind).toBe("compare");
 });

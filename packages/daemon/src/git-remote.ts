@@ -173,7 +173,7 @@ export async function gitFetch(cwd: string, o: RemoteOptions & { defaultRemote?:
 const hex = (h: unknown): h is string => isHash(h);
 /** Only local branches: a push or pull never acts on HEAD, a sha, a tag or a remote branch. */
 export function branchRef(ref: unknown): string {
-  const ok = typeof ref === "string" && ref.length <= 255 && /^refs\/heads\/[^\0-\x20\x7f~^:?*[\\]+$/.test(ref) && !ref.includes("..") && !ref.includes("@{") && !ref.endsWith("/") && !ref.endsWith(".lock") && !ref.endsWith(".") && !ref.includes("//");
+  const ok = typeof ref === "string" && ref.length <= 255 && /^refs\/heads\/(?!-)[^\0-\x20\x7f~^:?*[\\]+$/.test(ref) && !ref.includes("..") && !ref.includes("@{") && !ref.endsWith("/") && !ref.endsWith(".lock") && !ref.endsWith(".") && !ref.includes("//");
   if (!ok) throw new WorktreeError("bad_request", "Not a local branch");
   return ref;
 }

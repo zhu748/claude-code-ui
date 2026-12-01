@@ -6,12 +6,11 @@ import type { FileDiffOptions } from "@pierre/diffs";
 import { DiffSkeleton, MultiFileDiff } from "./diffs.tsx";
 import { useColorTheme, useDark } from "./theme.ts";
 import { DIFF_THEMES, diffThemes } from "./code-palette.ts";
-import type { ToolUIPart } from "ai";
 import { createContext, memo, Suspense, use, useEffect, useMemo, useState, type ReactNode } from "react";
 import { SendToBackIcon, Maximize2Icon, PanelsTopLeftIcon, SquareArrowOutUpRightIcon } from "lucide-react";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
-import { Tool, ToolChevron, ToolContent, ToolHeader, ToolInput, ToolOutput, ToolStatusMark, toolRowClass } from "@/components/ai-elements/tool";
+import { Tool, ToolChevron, ToolContent, ToolHeader, ToolInput, ToolOutput, ToolStatusMark, toolRowClass, type ToolPartState } from "@/components/ai-elements/tool";
 import { CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { Mark, statusText } from "./todo-dock.tsx";
@@ -31,7 +30,7 @@ import { AddonsContext, rendererFor } from "./addons.ts";
 
 type ToolResult = Extract<Part, { type: "tool_result" }>;
 
-const STATE: Record<ToolStatus, ToolUIPart["state"]> = {
+const STATE: Record<ToolStatus, ToolPartState> = {
   pending: "input-streaming",
   running: "input-available",
   done: "output-available",

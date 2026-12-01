@@ -5,7 +5,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type
 import type { EffectColors, EffectPulse, EffectState, EventMessage } from "@claude-ui/addon-sdk";
 import { AddonApiContext, AddonsContext } from "./addons.ts";
 import { capFrames, effectDpr, effectSpecs, FADE_MS, specKey, watchdog, watchedAttrs, whenMatches, type EffectSpec } from "./addon-effects.ts";
-import { frameUrl } from "./addon-frame.tsx";
+import { frameUrl } from "./addons.ts";
 import { useT } from "./i18n.ts";
 import { useColorTheme, useDark } from "./theme.ts";
 
@@ -72,6 +72,8 @@ export function AddonEffects() {
 
   useEffect(() => {
     if (!specs.length) {
+      for (const i of info.current.values()) clearTimeout(i.fadeTimer);
+      info.current.clear();
       setLive((l) => (l.length ? [] : l));
       return;
     }
@@ -191,6 +193,7 @@ export function AddonEffects() {
   // Effect frames send only effect.ready / effect.done / effect.frameCost. Any bridge request is refused: an effect has no session, prompt or toast.
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
+      if (e.origin && e.origin !== "null") return;
       const key = [...frames.current].find(([, f]) => f.contentWindow === e.source)?.[0];
       const l = key && liveRef.current.find((x) => x.key === key);
       if (!key || !l) return;
@@ -224,7 +227,11 @@ export function AddonEffects() {
       }
     };
     addEventListener("message", onMessage);
-    return () => removeEventListener("message", onMessage);
+    return () => {
+      removeEventListener("message", onMessage);
+      for (const i of info.current.values()) clearTimeout(i.fadeTimer);
+      info.current.clear();
+    };
   }, []);
 
   // A window effect behind the app: the panels switch to --panel-alpha while it shows (index.css).

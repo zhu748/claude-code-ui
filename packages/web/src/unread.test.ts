@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import type { Event, SessionState } from "@claude-ui/protocol";
 import { applyEvent, emptySession, withSubscribe } from "./store.ts";

@@ -65,6 +65,7 @@ function lazyDiff(pick: (m: React_) => React.ComponentType<any>) {
     const [real, setReal] = useState<React.ComponentType<Record<string, unknown>> | undefined>(undefined);
     useEffect(() => {
       let alive = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const attempt = () => {
         loadPierre()
           .then(() => import("@pierre/diffs/react"))
@@ -72,12 +73,13 @@ function lazyDiff(pick: (m: React_) => React.ComponentType<any>) {
             if (alive) setReal(pick(m) as React.ComponentType<Record<string, unknown>>);
           })
           .catch(() => {
-            if (alive) setTimeout(attempt, CHUNK_RETRY_MS);
+            if (alive) timer = setTimeout(attempt, CHUNK_RETRY_MS);
           });
       };
       attempt();
       return () => {
         alive = false;
+        clearTimeout(timer);
       };
     }, []);
     return real ? createElement(real, props) : <DiffSkeleton rows={6} />;

@@ -48,7 +48,7 @@ function parseKnown(v: unknown): Map<string, string> | undefined | null {
   return out;
 }
 
-export type SessionsAreaContext = Pick<DaemonContext, "sessions" | "findSession" | "restoreRefusal" | "locate" | "titleOf" | "list" | "listVersions" | "sessionIds" | "catalogues" | "rememberEngine" | "rememberLastUsed" | "addProject" | "projects" | "allowed" | "inside" | "refused" | "isRemoving" | "deleting" | "uploads" | "firstSend" | "localFiles" | "localFilesCache" | "mirror" | "holds" | "unhold" | "queue" | "sendPrompt" | "runBash" | "autoContinue" | "briefDropped" | "briefFailed" | "startBrief" | "dropQueuedBrief" | "asideOf" | "settings" | "saveSettings" | "orchestration" | "deleteSessionById" | "appSettings" | "broadcast" | "broadcastSettings" | "clock" | "perfMon" | "logEpoch" | "media" | "checkArtifact" | "readArtifactPiece" | "scratchpadRoot" | "within" | "transcripts" | "transcriptCwd" | "sessionCwd" | "projectsDir" | "port"> & { opts: Pick<DaemonContext["opts"], "attached" | "replayMaxEvents"> };
+export type SessionsAreaContext = Pick<DaemonContext, "sessions" | "findSession" | "restoreRefusal" | "locate" | "titleOf" | "list" | "listVersions" | "sessionIds" | "catalogues" | "rememberEngine" | "rememberLastUsed" | "addProject" | "projects" | "allowed" | "inside" | "refused" | "missingInRoots" | "isRemoving" | "deleting" | "uploads" | "firstSend" | "localFiles" | "localFilesCache" | "mirror" | "holds" | "unhold" | "queue" | "sendPrompt" | "runBash" | "autoContinue" | "briefDropped" | "briefFailed" | "startBrief" | "dropQueuedBrief" | "asideOf" | "settings" | "saveSettings" | "orchestration" | "deleteSessionById" | "appSettings" | "broadcast" | "broadcastSettings" | "clock" | "perfMon" | "logEpoch" | "media" | "checkArtifact" | "readArtifactPiece" | "scratchpadRoot" | "within" | "transcripts" | "transcriptCwd" | "sessionCwd" | "projectsDir" | "port"> & { opts: Pick<DaemonContext["opts"], "attached" | "replayMaxEvents"> };
 
 /** The same event reaches every subscribing connection's feed (one per open tab): the media-stripped event and its JSON
  *  frame are the same for all of them, computed once per event (weakly cached by the event object — the log holds it
@@ -68,7 +68,7 @@ function preparedEvent(e: Event): string {
 }
 
 export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): Area<SessionsTypes> {
-  const { sessions, findSession, restoreRefusal, locate, titleOf, list, listVersions, sessionIds, catalogues, rememberEngine, rememberLastUsed, addProject, projects, allowed, inside, refused, isRemoving, deleting, uploads, firstSend, localFiles, localFilesCache, mirror, holds, unhold, queue, sendPrompt, runBash, autoContinue, briefDropped, briefFailed, startBrief, dropQueuedBrief, asideOf, settings, saveSettings, orchestration, deleteSessionById, appSettings, broadcast, broadcastSettings, clock, perfMon, logEpoch, media, checkArtifact, readArtifactPiece, scratchpadRoot, within, transcripts, transcriptCwd, sessionCwd, projectsDir, port, opts } = ctx;
+  const { sessions, findSession, restoreRefusal, locate, titleOf, list, listVersions, sessionIds, catalogues, rememberEngine, rememberLastUsed, addProject, projects, allowed, inside, refused, missingInRoots, isRemoving, deleting, uploads, firstSend, localFiles, localFilesCache, mirror, holds, unhold, queue, sendPrompt, runBash, autoContinue, briefDropped, briefFailed, startBrief, dropQueuedBrief, asideOf, settings, saveSettings, orchestration, deleteSessionById, appSettings, broadcast, broadcastSettings, clock, perfMon, logEpoch, media, checkArtifact, readArtifactPiece, scratchpadRoot, within, transcripts, transcriptCwd, sessionCwd, projectsDir, port, opts } = ctx;
   const unsubscribes = new Map<string, () => void>();
   /** This connection's session feeds: events go to the socket while its buffer allows, else from the log later (feed.ts). */
   const feeds = createFeeds(conn.ws, (e) => conn.sendPrepared(preparedEvent(e)));
@@ -102,13 +102,13 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
   };
 
   const create = async (msg: Msg<"session.create">, r: Respond) => {
-    if (typeof msg.cwd === "string" && refused(msg.cwd)) return r.fail("cwd_not_allowed", `outside the allowlisted roots: ${msg.cwd}`);
-    if (typeof msg.cwd !== "string" || !existsSync(msg.cwd) || !statSync(msg.cwd).isDirectory())
-      return r.fail("bad_cwd", `not a directory: ${msg.cwd}`);
+    if (typeof msg.cwd !== "string") return r.fail("bad_cwd", `not a directory: ${msg.cwd}`);
+    if (refused(msg.cwd)) return r.fail("cwd_not_allowed", `outside the allowlisted roots: ${msg.cwd}`);
+    const cwd = allowed(msg.cwd);
+    if (!cwd) return missingInRoots(msg.cwd) ? r.fail("bad_cwd", `not a directory: ${msg.cwd}`) : r.fail("cwd_not_allowed", `outside the allowlisted roots: ${msg.cwd}`);
+    if (!statSync(cwd).isDirectory()) return r.fail("bad_cwd", `not a directory: ${msg.cwd}`);
     if (msg.model !== undefined && !isModel(msg.model)) return r.fail("bad_model", "model must be a non-empty string");
     if (msg.engine !== undefined && !(ENGINES as readonly unknown[]).includes(msg.engine)) return r.fail("bad_request", `engine must be one of ${ENGINES.join(", ")}`);
-    const cwd = allowed(msg.cwd);
-    if (!cwd) return r.fail("cwd_not_allowed", `outside the allowlisted roots: ${msg.cwd}`);
     if (isRemoving(cwd)) return r.fail("worktree_removing", "This worktree is being removed");
     const catalogue = catalogues.byName(msg.engine ?? DEFAULT_ENGINE);
     if (!catalogue) return r.fail("bad_request", `no engine ${msg.engine}`);
@@ -163,8 +163,9 @@ export function createSessionsArea(ctx: SessionsAreaContext, conn: Connection): 
     try {
       if (typeof msg.sessionId === "string") {
         const s = await find(r, msg.sessionId);
+        if (!s) return;
         // An Engine whose `agents` is a gap has none to read: the web never asks (the chooser needs the flag).
-        if (s && isSupported(s.support.agents)) void s.refreshAgents().catch(() => {});
+        if (isSupported(s.support.agents)) void s.refreshAgents().catch(() => {});
       }
       const catalogue = catalogues.byName(msg.engine ?? DEFAULT_ENGINE);
       if (!catalogue) return r.fail("bad_request", `no engine ${msg.engine}`);

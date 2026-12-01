@@ -154,8 +154,10 @@ export function createSettingsArea(ctx: SettingsAreaContext, conn: Pick<Connecti
 
   /** `patch`: what the change sets (the checks and follow-ups read it); `write` saves it and returns the new settings. */
   const settingsWrite = async (patch: SettingsPatch | undefined, write: () => Settings, { reply, fail }: Respond) => {
-    // The command runs on the daemon machine's desktop: a remote browser must not plant it for the local user's next click.
+    // Commands and startup options run on the daemon machine: a remote browser must not plant them for the local user.
     if (patch?.editor !== undefined && !conn.sameHost) return fail("not_local", "Only a browser on the daemon machine can change the editor command");
+    if (patch?.opencode?.path !== undefined && !conn.sameHost) return fail("not_local", "Only a browser on the daemon machine can change the OpenCode binary path");
+    if (patch?.launcher !== undefined && !conn.sameHost) return fail("not_local", "Only a browser on the daemon machine can change the launcher settings");
     try {
       const picked = patch?.claude?.account;
       if (picked !== undefined && picked !== "" && picked !== "cli" && !secrets.claudeAccounts().some((a) => a.id === picked)) return fail("bad_settings", "Claude account: unknown account");
@@ -223,7 +225,7 @@ export function createSettingsArea(ctx: SettingsAreaContext, conn: Pick<Connecti
   const addonsRun = async (msg: Msg<Extract<SettingsTypes, `addons.${string}`>>, { reply, fail }: Respond) => {
     if (!ctx.addons) return fail("addons_unavailable", "addons live on the Hub");
     try {
-      return reply(await ctx.addons.handle(msg as AddonsRequest));
+      return reply(await ctx.addons.handle(msg as AddonsRequest, { sameHost: conn.sameHost }));
     } catch (e) {
       return fail(e instanceof ConfigError ? e.code : "addons_failed", (e as Error).message);
     }

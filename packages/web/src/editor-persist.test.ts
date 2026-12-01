@@ -1,7 +1,10 @@
-// @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
+import { installMemoryStorage } from "./test-helpers.ts";
 import { clearSaved, loadSaved, parseSaved, toSaved, writeSaved } from "./editor-persist.ts";
 import { opened, openedMedia, type Tab } from "./files.ts";
+
+installMemoryStorage("localStorage");
+installMemoryStorage("sessionStorage");
 
 const clean = (p: string, extra: Partial<Tab> = {}): Tab => ({ ...opened(p, { content: "x", mtime: 1 }), ...extra });
 const dirty = (p: string) => ({ ...clean(p), draft: "mine" });

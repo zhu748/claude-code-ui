@@ -304,7 +304,15 @@ export function createUploads(o: { dir?: string; now?: () => number; uid?: numbe
     async sweep(known: (id: string) => boolean | Promise<boolean>): Promise<string[]> {
       const removed: string[] = [];
       for (const [key, draft] of drafts) if (expired(draft)) dropDraft(key);
-      for (const name of readdirSync(parent)) {
+      let names: string[];
+      try {
+        names = readdirSync(parent);
+      } catch (e) {
+        // The uploads folder went away (a daemon closing in a scratch dir): nothing to sweep.
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return removed;
+        throw e;
+      }
+      for (const name of names) {
         try {
           if (!SESSION_DIR.test(name)) continue;
           const dir = join(parent, name);

@@ -30,15 +30,17 @@ export const MAX_WATCHED_PATHS = 500;
 
 export type FilesAreaContext = Pick<DaemonContext, "git" | "allowed" | "inside" | "roots" | "missingInRoots" | "localHistory" | "replaceUndo" | "reposOf" | "lastOpen" | "appSettings" | "media" | "fsOps" | "uploads" | "workspaceUploads" | "checkArtifact" | "within"> & { opts: Pick<DaemonContext["opts"], "openExternal"> };
 
+/** Daemon-wide replace/undo write lock keyed by the daemon's replaceUndo store so two tabs cannot race on the same files. */
+const writingReplaceStores = new WeakSet<object>();
+
 export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<FilesTypes> {
   const { git, allowed, inside, roots, missingInRoots, localHistory, replaceUndo, reposOf, lastOpen, appSettings, media, fsOps, uploads, checkArtifact, within, opts } = ctx;
   // fs.watch: watched path as the client gave it → canonical path and its stat listener.
   const watched = new Map<string, { real: string; listener: (curr: Stats, prev: Stats) => void }>();
   /** The running `fs.grep` of this connection: stopped by a newer one and the close. */
   let grepping: AbortController | undefined;
-  /** The running `fs.replace` dry run of this connection (a newer one and the close stop it), and whether an apply or undo is running. */
+  /** The running `fs.replace` dry run of this connection (a newer one and the close stop it). */
   let replacing: AbortController | undefined;
-  let writingReplace = false;
   const unwatchAll = () => {
     watched.forEach((w) => unwatchFile(w.real, w.listener));
     watched.clear();
@@ -122,8 +124,9 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
       if (baseMtime !== undefined && st.mtimeMs !== baseMtime) return r.fail("conflict", `changed on disk since it was read: ${path}`);
       localHistory.before(file, reason);
       const data = Buffer.from(content);
-      ftruncateSync(fd, 0);
+      // Write before truncating to the new length so a disk-full write error cannot leave a 0-byte file.
       writeAll(fd, data);
+      if (data.length < st.size) ftruncateSync(fd, data.length);
       // Closed first: NTFS may set the write time when the handle closes, and the editor keeps this value as its next baseMtime.
       closeSync(fd);
       fd = undefined;
@@ -213,8 +216,8 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
       }
     }
     if (!dry) {
-      if (writingReplace) return res.fail("busy", "Another replace or undo is running");
-      writingReplace = true;
+      if (writingReplaceStores.has(replaceUndo)) return res.fail("busy", "Another replace or undo is running");
+      writingReplaceStores.add(replaceUndo);
     }
     const ctl = dry ? (replacing = new AbortController()) : undefined;
     const o = { allowed, snapshot: (f: string, why: "replace" | "restore") => localHistory.before(f, why), undo: replaceUndo, afterWrite: () => clearSearchCache(cwd) };
@@ -226,7 +229,7 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
     } catch (e) {
       return res.fail(e instanceof ReplaceError ? e.code : "fs_error", (e as Error).message);
     } finally {
-      if (!dry) writingReplace = false;
+      if (!dry) writingReplaceStores.delete(replaceUndo);
       if (ctl && replacing === ctl) replacing = undefined;
     }
   };
@@ -284,6 +287,57 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
       return res.reply({ url: `/media/${nonce}/${encodeURIComponent(basename(file))}?v=${st.mtimeMs}`, mime, size: st.size, mtime: st.mtimeMs });
     } catch (err) {
       return res.fail("fs_error", String(err));
+    }
+  };
+
+  /** fs.download: issues a same-origin `/media/<nonce>/<name>` attachment download URL for any regular file inside the allowlisted roots (or a session visualize file). */
+  const fsDownload = async (msg: Msg<"fs.download">, res: Respond) => {
+    if (typeof msg.path !== "string") return res.fail("bad_request", "path must be a string");
+    const file = allowed(msg.path) ?? visualizeReadable(msg.path, uploads.parent);
+    if (!file && missingInRoots(msg.path)) return res.fail("not_found", `no such file: ${msg.path}`);
+    if (!file) return res.fail("path_not_allowed", `outside the allowlisted roots: ${msg.path}`);
+    let fd: number | undefined;
+    try {
+      fd = openChecked(file, OPEN_READ);
+      const st = fstatSync(fd);
+      if (!st.isFile()) return res.fail("not_a_file", `not a file: ${msg.path}`);
+      const name = basename(file);
+      const nonce = conn.nonceFor(`download\0${file}`);
+      media.set(nonce, { src: { kind: "file", path: file, download: true }, ws: conn.ws, used: Date.now() });
+      return res.reply({ url: `/media/${nonce}/${encodeURIComponent(name)}`, name, size: st.size });
+    } catch (err) {
+      return fsFail(res, err, msg.path);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  };
+
+  /** fs.downloadRead: hub-to-side chunked read of any allowed regular file for GET /media download proxying. */
+  const fsDownloadRead = async (msg: Msg<"fs.downloadRead">, res: Respond) => {
+    if (!conn.fromHub) return res.fail("bad_request", "fs.downloadRead is for the hub only");
+    if (typeof msg.path !== "string") return res.fail("bad_request", "path must be a string");
+    if (!isPiece(msg.offset, msg.length)) return res.fail("bad_request", `offset and length must be integers, length at most ${MEDIA_CHUNK}`);
+    const file = allowed(msg.path) ?? visualizeReadable(msg.path, uploads.parent);
+    if (!file && missingInRoots(msg.path)) return res.fail("not_found", `no such file: ${msg.path}`);
+    if (!file) return res.fail("path_not_allowed", `outside the allowlisted roots: ${msg.path}`);
+    let fh;
+    try {
+      fh = await open(file, OPEN_READ);
+    } catch (err) {
+      return fsFail(res, err, msg.path);
+    }
+    try {
+      if (!sameFile(fh.fd, file)) return res.fail("path_not_allowed", `changed during the request: ${msg.path}`);
+      const st = await fh.stat();
+      if (!st.isFile()) return res.fail("not_a_file", `not a file: ${msg.path}`);
+      const n = Math.max(0, Math.min(msg.length, st.size - msg.offset));
+      const buf = Buffer.alloc(n);
+      const got = n ? (await fh.read(buf, 0, n, msg.offset)).bytesRead : 0;
+      return res.reply({ data: buf.subarray(0, got).toString("base64"), name: basename(file), size: st.size, mtime: st.mtimeMs });
+    } catch (err) {
+      return fsFail(res, err, msg.path);
+    } finally {
+      await fh.close();
     }
   };
 
@@ -356,7 +410,8 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
       if (msg.type === "history.rename") return await localHistory.rename(msg.path, msg.id, msg.label), r.reply({});
       if (msg.type === "history.delete") return await localHistory.remove(msg.path, msg.id), r.reply({});
       const content = await localHistory.read(msg.path, msg.id);
-      const file = allowed(msg.path)!;
+      const file = allowed(msg.path);
+      if (!file) return r.fail("path_not_allowed", `outside the allowlisted roots: ${msg.path}`);
       // The conflict check comes first inside writeChecked; the current content is snapshotted there, with reason restore.
       return writeChecked(r, file, msg.path, content, msg.baseMtime, "restore");
     } catch (e) {
@@ -460,6 +515,8 @@ export function createFilesArea(ctx: FilesAreaContext, conn: Connection): Area<F
     "fs.read": read,
     "media.read": mediaRead,
     "fs.media": fsMedia,
+    "fs.download": fsDownload,
+    "fs.downloadRead": fsDownloadRead,
     "fs.htmlPreview": htmlPreview,
     "fs.openExternal": openExternal,
     "fs.write": write,

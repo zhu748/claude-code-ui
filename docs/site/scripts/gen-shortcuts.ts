@@ -1,6 +1,7 @@
 // Writes docs/site/reference/shortcuts.md from the app's shortcut registry (packages/web/src/shortcuts.ts, leader.ts).
 // Runs before `docs:dev` and `docs:build`, so the page always matches the code. Do not edit the generated page by hand.
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SHORTCUTS, keyLabels, type Shortcut, type ShortcutGroup } from "../../../packages/web/src/shortcuts.ts";
 import { PREFIX_KEYS } from "../../../packages/web/src/leader.ts";
@@ -195,8 +196,10 @@ Các phím này cố định (không nằm trong danh sách có thể đổi).
 `,
 };
 
+const outBase = process.env.SHORTCUTS_OUT_DIR || fileURLToPath(new URL("..", import.meta.url));
 for (const [lang, page] of Object.entries(PAGES)) {
-  const out = fileURLToPath(new URL(`../${lang === "en" ? "" : `${lang}/`}reference/shortcuts.md`, import.meta.url));
+  const out = join(outBase, lang === "en" ? "" : lang, "reference", "shortcuts.md");
+  mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, page);
   console.log(`wrote ${out}`);
 }

@@ -4,12 +4,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NODE_MIN, NODE_MIN_MAJOR } from "@claude-ui/protocol";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach, beforeEach, vi } from "vitest";
 import type { Exec } from "../src/docker-side.ts";
 import type { Runner } from "../src/update.ts";
 import { kindOf, nameOf, sideTarget, startOptIn } from "../src/side-kinds.ts";
 import { addSshHost, checkSshSide, includeFiles, isWindowsHost, listSshHosts, parseSshCommand, parseSshConfig, loginEnvScript, prepareSshSide, sshArgs, sshConfigPath, sshError } from "../src/ssh-side.ts";
-import { checkScript, setupMessage, setupScript, SWEEP_LINE, attachArgs } from "../src/sides.ts";
+import { checkScript, setupMessage, setupScript, SWEEP_LINE, attachArgs, createSides, wslSide, type SavedSide, type SideProcess, isNewerBuild } from "../src/sides.ts";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { safeKey } from "../src/side-bundle.ts";
+import { daemon, hub, noDaemon, pipe } from "./ssh-side-harness.ts";
 
 const dir = (p: string) => realpathSync(mkdtempSync(join(tmpdir(), p)));
 const decode = (remote: string) => Buffer.from(/echo (\S+) \|/.exec(remote)![1]!, "base64").toString();
@@ -563,4 +567,514 @@ describe.skipIf(process.platform === "win32")("remote install root: sweep and ru
     expect(setupScript("", "k", "ssh", "never", undefined, attachArgs(false))).toContain('"$cli" side --attach --start');
     expect(setupScript("", "k", "ssh", "never", undefined, attachArgs(true))).toMatch(/"\$cli" side --attach$/);
   });
+});
+
+describe("ssh-sides", () => {
+/** A side process that answers `ready` at once, or exits with `code` after writing `stderr`. */
+function proc(o: { ready?: boolean; code?: number; stderr?: string } = {}): SideProcess {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const exit = new EventEmitter();
+  setTimeout(() => {
+    if (o.ready !== false) stdout.write('{"ready":true,"schema":[1,1],"version":"1.0.0"}\n');
+    else (stderr.write(o.stderr ?? ""), setTimeout(() => exit.emit("exit", o.code ?? 255), 5));
+  }, 5);
+  return { stdin: new PassThrough(), stdout, stderr, kill: () => exit.emit("exit", 0), on: (e, l) => exit.on(e, l) };
+}
+
+function registry(spawn: () => SideProcess, saved: SavedSide[] = []) {
+  const saves: SavedSide[][] = [];
+  const sides = createSides({ targets: [sideTarget("ssh", "box"), wslSide("Ubuntu")], spawn, save: (x) => saves.push(x), saved, exitMessage: (id, code, err) => (id === "ssh:box" ? sshError("box", { code, stderr: err }) : undefined) });
+  return { sides, saves };
+}
+const row = (s: ReturnType<typeof createSides>, id: string) => s.list().find((x) => x.id === id)!;
+
+describe("SSH Side in the registry", () => {
+  it("is listed off as SSH: <alias>; once ready it is not saved: Start with Claude UI is off by default", async () => {
+    const { sides, saves } = registry(() => proc());
+    expect(row(sides, "ssh:box")).toEqual({ id: "ssh:box", label: "SSH: box", state: "off" });
+    await sides.start("ssh:box");
+    expect(row(sides, "ssh:box")).toMatchObject({ state: "ready" });
+    expect(row(sides, "ssh:box").autoStart).toBeUndefined();
+    expect(saves).toEqual([]);
+    sides.close();
+  });
+
+  it("Start with Claude UI on: saved, and the next Hub start connects and starts a Daemon by itself; off again forgets it", async () => {
+    const { sides, saves } = registry(() => proc());
+    expect(sides.prefs("ssh:box", { start: true })).toBe(true);
+    expect(saves.at(-1)).toEqual([{ id: "ssh:box" }]);
+    sides.close();
+    const next = registry(() => proc(), [{ id: "ssh:box" }]);
+    await vi_waitFor(() => row(next.sides, "ssh:box").state === "ready");
+    expect(row(next.sides, "ssh:box").autoStart).toBe(true);
+    next.sides.prefs("ssh:box", { start: false });
+    expect(next.saves.at(-1)).toEqual([]);
+    next.sides.close();
+  });
+
+  it("ssh ending with 255 before ready ends in error with the next step; host key and unreachable too", async () => {
+    for (const [stderr, text] of [["box: Permission denied (publickey).", "Run `ssh box` once in a terminal"], ["Host key verification failed.", "Run `ssh box` once in a terminal"], ["ssh: connect to host box port 22: Connection refused", "is not reachable"]] as const) {
+      const { sides } = registry(() => proc({ ready: false, stderr }));
+      await expect(sides.start("ssh:box")).rejects.toThrow(text);
+      expect(row(sides, "ssh:box")).toMatchObject({ state: "error" });
+      expect(row(sides, "ssh:box").message).toContain(text);
+      sides.close();
+    }
+  });
+});
+
+describe("SSH Side: Add SSH host and updates", () => {
+  it("a host added shows up in the list at once, as SSH: <alias>; an alias that exists is refused", async () => {
+    const hosts: string[] = [];
+    const sides = createSides({
+      targets: [],
+      spawn: () => proc(),
+      discover: async () => hosts.map((h) => sideTarget("ssh", h)),
+      discoverMs: 0,
+      addSshHost: (command, alias) => {
+        const a = alias ?? command.split(" ").at(-1)!;
+        if (hosts.includes(a)) throw new Error(`The host "${a}" already exists in the ssh config.`);
+        hosts.push(a);
+        return a;
+      },
+    });
+    expect(await sides.addSshHost("ssh box")).toBe("ssh:box");
+    expect(sides.list().map((x) => x.label)).toContain("SSH: box");
+    await expect(sides.addSshHost("ssh box")).rejects.toThrow("already exists");
+    sides.close();
+  });
+  it("without ssh on the machine there is no Add SSH host", async () => {
+    const sides = createSides({ targets: [], spawn: () => proc() });
+    await expect(sides.addSshHost("ssh box")).rejects.toThrow("ssh is not available");
+    sides.close();
+  });
+});
+
+async function vi_waitFor(cond: () => boolean) {
+  for (let i = 0; i < 200 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+  expect(cond()).toBe(true);
+}
+});
+
+describe("ssh-reattach", () => {
+const MIN = 60_000;
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => vi.useRealTimers());
+
+/** A store for `side-attached.json`. */
+const store = (ids?: string[]) => {
+  const st = { ids, writes: 0 };
+  return { st, attached: { read: () => st.ids, write: (x: string[]) => ((st.ids = x), st.writes++) } };
+};
+const row = (h: ReturnType<typeof hub>) => h.sides.list().find((s) => s.id === "ssh:box")!;
+
+describe("Hub restart", () => {
+  it("while a turn runs: the new Hub attaches at start and its connection reaches the same Daemon", async () => {
+    const { d, st } = daemon();
+    const s = store();
+    const a = hub(d, { attached: s.attached });
+    await a.sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    st.busy = true;
+    expect(s.st.ids).toEqual(["ssh:box"]);
+    a.sides.close(); // the Hub stops: it stays in the attached set
+    expect(s.st.ids).toEqual(["ssh:box"]);
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    expect(st.exited).toBe(0);
+    const b = hub(d, { attached: s.attached });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(b.spawned).toEqual([expect.objectContaining({ attach: true, setup: "never" })]);
+    expect(row(b).state).toBe("ready");
+    b.sides.open("ssh:box", () => {});
+    await vi.advanceTimersByTimeAsync(5);
+    expect(st.opened).toBe(1);
+    b.sides.close();
+    d.close();
+  });
+
+  it("a host not attached at shutdown is not contacted at Hub start, also when saved with Start with Claude UI off elsewhere", async () => {
+    const { d } = daemon();
+    const h = hub(d, { attached: store([]).attached });
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(h.spawned).toEqual([]);
+    expect(row(h).state).toBe("off");
+    h.sides.close();
+    d.close();
+  });
+
+  it("Start with Claude UI on (saved): the Hub connects at start and starts a Daemon when none runs (launch, not attach-only)", async () => {
+    const { d } = daemon({ build: safeKey("k") });
+    const h = hub(d, { attached: store([]).attached, saved: [{ id: "ssh:box", key: "k" }], key: () => "k" });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(h.spawned).toEqual([expect.objectContaining({ setup: "never" })]);
+    expect(h.spawned[0]!.attach).toBeUndefined();
+    expect(row(h).state).toBe("ready");
+    h.sides.close();
+    d.close();
+  });
+
+  it("an attached host whose Daemon exited stays off and is forgotten", async () => {
+    const { d } = daemon();
+    const s = store(["ssh:box"]);
+    const h = hub(d, { attached: s.attached, next: noDaemon } as never);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(row(h)).toMatchObject({ state: "off", message: expect.stringContaining("Open it again") });
+    expect(s.st.ids).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(h.spawned.length).toBe(1);
+    h.sides.close();
+    d.close();
+  });
+
+  it("an unreachable host at start stays attached: the next Hub start tries it again", async () => {
+    const { d } = daemon();
+    const s = store(["ssh:box"]);
+    const h = hub(d, { attached: s.attached, next: () => Promise.reject(new Error("ssh: Connection refused")) as never } as never);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(row(h).state).toBe("error");
+    expect(s.st.ids).toEqual(["ssh:box"]);
+    h.sides.close();
+    d.close();
+  });
+
+  it("a missing store (first run after the upgrade) is seeded with the saved SSH Sides", async () => {
+    const { d } = daemon({ build: safeKey("k") });
+    const h = hub(d, { attached: store(undefined).attached, saved: [{ id: "ssh:box", key: "k" }], key: () => "k" });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(row(h).state).toBe("ready");
+    h.sides.close();
+    d.close();
+  });
+});
+
+describe("two Hubs", () => {
+  it("both attach to the same Hub there and both are ready; no takeover", async () => {
+    const { d, st } = daemon();
+    const a = hub(d);
+    const b = hub(d);
+    await a.sides.start("ssh:box");
+    await b.sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    a.sides.open("ssh:box", () => {});
+    b.sides.open("ssh:box", () => {});
+    await vi.advanceTimersByTimeAsync(5);
+    expect(row(a).state).toBe("ready");
+    expect(row(b).state).toBe("ready");
+    expect(st.opened).toBe(2);
+    expect(st.exited).toBe(0);
+    a.sides.close();
+    b.sides.close();
+    d.close();
+  });
+});
+
+describe("update and mismatch", () => {
+  /** A Hub of build "new"; `update` runs (`claude-ui update` there) are counted and exit 0. */
+  function updHub(d: ReturnType<typeof daemon>["d"], extra: Partial<Parameters<typeof createSides>[0]> = {}) {
+    const updates: number[] = [];
+    const sides = createSides({
+      targets: [sideTarget("ssh", "box")],
+      spawn: (_id, o) => {
+        if (o.run !== "update") return pipe(d);
+        updates.push(1);
+        const exit = new EventEmitter();
+        setTimeout(() => exit.emit("exit", 0), 1);
+        return { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => {}, on: (e, l) => exit.on(e, l) } as SideProcess;
+      },
+      key: () => "new",
+      heartbeatMs: 1e9,
+      attached: store(["ssh:box"]).attached,
+      ...extra,
+    });
+    return { sides, updates, row: () => sides.list().find((s) => s.id === "ssh:box")! };
+  }
+
+  it("an attach-started Hub of an older build is updated; the row shows updatePending", async () => {
+    const old = daemon({ build: "old", startedBy: "attach" });
+    const h = updHub(old.d);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(h.updates.length).toBe(1);
+    expect(h.row().updatePending).toBe(true);
+    h.sides.close();
+    old.d.close();
+  });
+
+  it("a Hub the user started is never updated; neither the same build nor Update automatically off", async () => {
+    const user = daemon({ build: "old" });
+    const a = updHub(user.d);
+    const same = daemon({ build: safeKey("new"), startedBy: "attach" });
+    const b = updHub(same.d);
+    const off = daemon({ build: "old", startedBy: "attach" });
+    const c = updHub(off.d, { saved: [{ id: "ssh:box", key: "new", update: false }] });
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    for (const h of [a, b, c]) {
+      expect(h.row().state).toBe("ready");
+      expect(h.row().updatePending).toBeUndefined();
+      expect(h.updates.length).toBe(0);
+      h.sides.close();
+    }
+    user.d.close();
+    same.d.close();
+    off.d.close();
+  });
+
+  it("only an older Daemon is updated: an older Hub does not downgrade a newer Daemon", () => {
+    expect(isNewerBuild("1.2.0-5", "1.1.0-9")).toBe(true);
+    expect(isNewerBuild("1.2.0-9", "1.2.0-5")).toBe(true);
+    expect(isNewerBuild("1.2.0-5", "1.2.0-5")).toBe(false);
+    expect(isNewerBuild("1.1.0-9", "1.2.0-1")).toBe(false);
+    expect(isNewerBuild("1.2.0-5", undefined)).toBe(true);
+    expect(isNewerBuild("new", "old")).toBe(true);
+  });
+});
+});
+
+describe("ssh-survive-pipe", () => {
+const MIN = 60_000;
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => vi.useRealTimers());
+
+describe("attach server: the Grace period", () => {
+  it("does not count while a Hub is attached or a turn runs; counts while a turn waits on a prompt; at expiry stops idle turns and exits", async () => {
+    const { d, st } = daemon({ graceMs: 30 * MIN, startedBy: "attach" });
+    const p = pipe(d, [1, 1]);
+    await vi.advanceTimersByTimeAsync(2 * 60 * MIN);
+    expect(st.exited).toBe(0); // attached: held at 0
+    p.drop();
+    st.busy = true; // a running turn pauses the count
+    await vi.advanceTimersByTimeAsync(2 * 60 * MIN);
+    expect(st.exited).toBe(0);
+    st.busy = false; // the turn now waits on a prompt (idle) or ended
+    await vi.advanceTimersByTimeAsync(29 * MIN);
+    expect(st.exited).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * MIN);
+    expect(st.stopped).toBe(1);
+    expect(st.exited).toBe(1);
+    d.close();
+  });
+
+  it("the Grace period restarts from full when a long unattended turn ends", async () => {
+    const { d, st } = daemon({ graceMs: 30 * MIN, startedBy: "attach" });
+    pipe(d, [1, 1]).drop();
+    await vi.advanceTimersByTimeAsync(20 * MIN);
+    st.busy = true; // a turn starts while unattended
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    st.busy = false; // it lands: not 10 min left but the full 30
+    await vi.advanceTimersByTimeAsync(29 * MIN);
+    expect(st.exited).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * MIN);
+    expect(st.exited).toBe(1);
+    d.close();
+  });
+
+  it("a Hub that attaches within the Grace period starts the count over", async () => {
+    const { d, st } = daemon({ graceMs: 30 * MIN, startedBy: "attach" });
+    pipe(d, [1, 1]).drop();
+    await vi.advanceTimersByTimeAsync(29 * MIN);
+    const p = pipe(d, [1, 1]);
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    p.drop();
+    await vi.advanceTimersByTimeAsync(29 * MIN);
+    expect(st.exited).toBe(0);
+    d.close();
+  });
+
+  it("the Hub sets the Grace period on attach ({grace: ms})", async () => {
+    const { d, st } = daemon({ graceMs: 30 * MIN, startedBy: "attach" });
+    const p = pipe(d, [1, 1]);
+    p.stdin.write('{"grace":120000}\n');
+    await vi.advanceTimersByTimeAsync(10);
+    p.drop();
+    await vi.advanceTimersByTimeAsync(3 * MIN);
+    expect(st.exited).toBe(1);
+    d.close();
+  });
+
+  it("Grace counts only with no pipe, no browser, no turn; a Hub the user started never exits", async () => {
+    const { d, st } = daemon({ graceMs: 10 * MIN, startedBy: "attach" });
+    st.browsers = 1;
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(st.exited).toBe(0); // a browser holds it
+    st.browsers = 0;
+    await vi.advanceTimersByTimeAsync(11 * MIN);
+    expect(st.exited).toBe(1);
+    d.close();
+    const user = daemon({ graceMs: MIN });
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(user.st.exited).toBe(0);
+    user.d.close();
+  });
+
+  it("two pipes attach at once: both get pushes and running; one dropping leaves the other", async () => {
+    const { d, st } = daemon({ graceMs: MIN, startedBy: "attach" });
+    const a = pipe(d, [1, 1]);
+    const b = pipe(d, [1, 1]);
+    await vi.advanceTimersByTimeAsync(10);
+    d.push({ sessionId: "s", title: "t", body: "b" });
+    d.running(true);
+    for (const p of [a, b]) {
+      const out = p.received.join("");
+      expect(out).toContain('"push"');
+      expect(out).toContain('{"running":true}');
+    }
+    a.drop();
+    await vi.advanceTimersByTimeAsync(5 * MIN);
+    expect(st.exited).toBe(0); // b is still attached
+    b.drop();
+    await vi.advanceTimersByTimeAsync(2 * MIN);
+    expect(st.exited).toBe(1);
+    d.close();
+  });
+
+  it("a hello with a schema range that does not overlap gets one ready frame, then the pipe ends", async () => {
+    const { d } = daemon({ startedBy: "attach" });
+    const p = pipe(d, [2, 2]);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(p.received.join("").trim().split("\n")).toEqual([expect.stringContaining('"schema":[1,1]')]);
+    expect((p.stdout as unknown as PassThrough).writableEnded).toBe(true);
+    d.close();
+  });
+
+  // The pipe's socket dies before its hello (a killed bridge): refused like a hello that never comes,
+  // never an unhandled 'error' event that would take the whole daemon down; later pipes still attach.
+  it("a pipe that errors while it waits for the hello is refused, and the server goes on serving", async () => {
+    const { d, st } = daemon({ graceMs: 30 * MIN, startedBy: "attach" });
+    const toDaemon = new PassThrough();
+    const fromDaemon = new PassThrough();
+    d.attach(toDaemon, fromDaemon);
+    toDaemon.destroy(new Error("EPIPE: the bridge died before the hello"));
+    await new Promise((r) => process.nextTick(r));
+    expect(st.opened).toBe(0); // never began: no virtual connection was accepted
+    expect((fromDaemon as unknown as PassThrough).writableEnded).toBe(true);
+    const p = pipe(d, [1, 1]);
+    await new Promise((r) => process.nextTick(r));
+    expect(p.received.join("")).toContain('"ready"');
+    p.drop();
+    d.close();
+  });
+
+  it("heartbeats both ways every 15 s; 3 missed frames from the Hub end the pipe", async () => {
+    const { d, st } = daemon({ heartbeatMs: 15_000 });
+    const p = pipe(d, [1, 1]);
+    p.stdin.write('{"c":1,"o":1}\n');
+    const out: string[] = [];
+    p.stdout.on("data", (b) => out.push(String(b)));
+    await vi.advanceTimersByTimeAsync(15_000);
+    p.stdin.write('{"hb":1}\n');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(out.join("").match(/"hb":1/g)?.length).toBe(2);
+    expect(st.closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(st.closed).toBe(1); // silence: the connections of the dead pipe closed
+    d.close();
+  });
+});
+
+describe("Side registry: an SSH Side survives the pipe", () => {
+  it("a dropped pipe shows reconnecting within ~45 s, the Daemon keeps running, attach brings it back", async () => {
+    const { d, st } = daemon();
+    const h = hub(d);
+    await h.sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    expect(h.state()).toBe("ready");
+    h.pipes[0]!.drop();
+    expect(h.state()).toBe("reconnecting");
+    expect(st.exited).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000 + 10);
+    expect(h.state()).toBe("ready");
+    expect(h.spawned.map((s) => !!s.attach)).toEqual([false, true]); // the first start launches, the reattach only attaches
+    h.sides.close();
+  });
+
+  it("a silent pipe (3 missed heartbeats, 45 s) ends the ssh and the Side goes reconnecting; a live one is pinged every 15 s", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const exit = new EventEmitter();
+    const sent: string[] = [];
+    stdin.on("data", (b) => sent.push(String(b)));
+    let killed = 0;
+    const silent: SideProcess = { stdin, stdout, stderr: new PassThrough(), kill: () => (killed++, exit.emit("exit", 255)), on: (e, l) => exit.on(e, l) };
+    stdout.write('{"ready":true,"killTree":true,"hb":true,"schema":[1,1],"version":"1.1.0"}\n');
+    const sides = createSides({ targets: [sideTarget("ssh", "box")], spawn: () => silent, reconnectMs: [60_000] });
+    await sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sent.join("").match(/"hb":1/g)?.length).toBe(2);
+    expect(killed).toBe(0);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(killed).toBe(1);
+    expect(sides.list()[1]!.state).toBe("reconnecting");
+    sides.close();
+  });
+
+  it("the Grace period set in Settings is sent on attach and when it changes", async () => {
+    const { d } = daemon();
+    const saved: Record<string, number>[] = [];
+    const h = hub(d, { grace: { read: () => ({ "ssh:box": 45 }), write: (g) => void saved.push(g) } });
+    await h.sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    expect(h.pipes[0]!.sent.join("")).toContain(`"grace":${45 * MIN}`);
+    expect(h.sides.list().find((s) => s.id === "ssh:box")!.graceMinutes).toBe(45);
+    h.sides.prefs("ssh:box", { graceMinutes: 10 });
+    expect(saved.at(-1)).toEqual({ "ssh:box": 10 });
+    expect(h.pipes[0]!.sent.join("")).toContain(`"grace":${10 * MIN}`);
+    h.sides.close();
+  });
+
+  it("the Grace period of a host with no saved value is 30 minutes on attach", async () => {
+    const { d } = daemon();
+    const h = hub(d, { grace: { read: () => ({}), write: () => {} } });
+    await h.sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    expect(h.pipes[0]!.sent.join("")).toContain(`"grace":${30 * MIN}`);
+    h.sides.close();
+  });
+
+  it("an attach that finds no Daemon ends in off with the way back; opening the host starts a fresh one", async () => {
+    const { d } = daemon();
+    const first = pipe(d);
+    const queue: (() => SideProcess)[] = [() => first, noDaemon, () => pipe(d)];
+    const calls: { attach?: boolean }[] = [];
+    const sides = createSides({ targets: [sideTarget("ssh", "box")], spawn: (_id, o) => (calls.push(o), queue.shift()!()) });
+    const row = () => sides.list()[1]!;
+    await sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    first.drop();
+    expect(row().state).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(2_000 + 10); // the attach finds no Daemon
+    expect(row()).toMatchObject({ state: "off", message: expect.stringContaining("Open it again") });
+    await vi.advanceTimersByTimeAsync(10 * MIN); // no more tries
+    expect(calls.length).toBe(2);
+    await sides.start("ssh:box"); // the user opens the host: a fresh launch (not attach-only)
+    await vi.advanceTimersByTimeAsync(5);
+    expect(row().state).toBe("ready");
+    expect(calls.map((c) => !!c.attach)).toEqual([false, true, false]);
+    sides.close();
+  });
+
+  it("a host that stays unreachable stops being tried once the Grace period must have run out", async () => {
+    const { d } = daemon();
+    const first = pipe(d);
+    const unreachable = (): SideProcess => {
+      const exit = new EventEmitter();
+      const stderr = new PassThrough();
+      setTimeout(() => (stderr.write("ssh: connect to host box port 22: Connection refused"), exit.emit("exit", 255)), 1);
+      return { stdin: new PassThrough(), stdout: new PassThrough(), stderr, kill: () => {}, on: (e, l) => exit.on(e, l) };
+    };
+    let n = 0;
+    const sides = createSides({ targets: [sideTarget("ssh", "box")], spawn: () => (n++ === 0 ? first : unreachable()), grace: { read: () => ({ "ssh:box": 1 }), write: () => {} } });
+    await sides.start("ssh:box");
+    await vi.advanceTimersByTimeAsync(5);
+    first.drop();
+    await vi.advanceTimersByTimeAsync(10 * 1000);
+    expect(sides.list()[1]!.state).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(3 * MIN); // Grace (1 min) + 1 min margin
+    expect(sides.list()[1]!.state).toBe("error");
+    const tries = n;
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    expect(n).toBe(tries);
+    sides.close();
+  });
+
+});
 });

@@ -20,4 +20,7 @@ export default {
   "common.time.minutes": "{n} 分钟",
   "common.time.hours": "{n} 小时",
   "common.time.days": "{n} 天",
+  "common.error": "出了点问题",
+  "common.retry": "重试",
+  "common.reload": "重新加载",
 } as const;

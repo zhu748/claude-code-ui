@@ -78,6 +78,3 @@ Then("the file {string} has the text {string}", async ({ project }, file: string
   await expect.poll(() => readFileSync(join(project.path, file), "utf8"), { timeout: 30_000 }).toBe(`${text}\n`);
 });
 
-Then("the project has {int} stash entry/entries", async ({ project }, n: number) => {
-  expect(git(project.path, "stash", "list").split("\n").filter(Boolean)).toHaveLength(n);
-});

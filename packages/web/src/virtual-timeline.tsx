@@ -95,11 +95,6 @@ export function VirtualTimeline<T>({
   const [stuck, setStuck] = useState(-1);
   const latest = useRef({ items, sticky, onReachTop });
   latest.current = { items, sticky, onReachTop };
-  /** `user`: caused by a scroll event (the caller may retry a failed page then, not on every layout pass). */
-  const reachTop = (user = false) => {
-    const el = scrollRef.current;
-    if (el && !hidden.current && el.clientHeight && el.scrollTop < el.clientHeight * TOP_THRESHOLD) latest.current.onReachTop?.(user);
-  };
   const focusKey = useRef<string>(undefined);
   // Start padding of scrollToIndex: BAR for a reveal, 0 for the sticky button (kept across the virtualizer's re-renders).
   const padding = useRef(0);
@@ -162,12 +157,12 @@ export function VirtualTimeline<T>({
     return stickyAt.current.at;
   };
   // The last sticky item whose top is above the viewport top (-1: none). ponytail: linear scan, binary search if 10k+ items.
-  const updateStuck = () => {
+  const updateStuck = (knownTop?: number) => {
     // While pinned nothing can be stuck (the bar renders only while unpinned), and every pinned→unpinned transition
     // commits and re-runs this from the layout effect below: skipping saved a full walk per scroll event and per
     // streaming batch, which was the common case.
     if (pin.current) return;
-    const top = scrollRef.current!.scrollTop;
+    const top = knownTop ?? scrollRef.current!.scrollTop;
     let found = -1;
     if (latest.current.sticky) {
       const at = stickyIndices();
@@ -188,11 +183,12 @@ export function VirtualTimeline<T>({
   useLayoutEffect(() => {
     const el = scrollRef.current!;
     const onScroll = () => {
-      if (!el.clientHeight) return;
+      const ch = el.clientHeight;
+      if (!ch) return;
       const top = el.scrollTop;
-      updateStuck();
-      reachTop(true);
-      const dist = el.scrollHeight - el.clientHeight - top;
+      updateStuck(top);
+      if (!hidden.current && top < ch * TOP_THRESHOLD) latest.current.onReachTop?.(true);
+      const dist = el.scrollHeight - ch - top;
       const next = dist <= 1 || (top >= offset.current && (pin.current || dist <= END_THRESHOLD));
       offset.current = top;
       if (next !== pin.current) setPinned((pin.current = next));
@@ -205,25 +201,30 @@ export function VirtualTimeline<T>({
       hidden.current = true;
     };
   }, []);
-  // Follows output after every commit while pinned: opening (remount = "open at the bottom"), appended items, a growing
-  // last item, the Thinking row.
+  // Single post-commit layout pass (read geometry first, then write scrollTop) to avoid forced synchronous reflows during streaming:
+  // follows output while pinned, requests older pages when content is short/near top, updates sticky bar when unpinned, and focuses clicked sticky target.
   useLayoutEffect(() => {
     const el = scrollRef.current!;
-    if (!pin.current || hidden.current || !el.clientHeight) return;
-    el.scrollTop = el.scrollHeight;
-    // A user scroll up before this scroll's event still compares with the followed position.
-    offset.current = el.scrollTop;
-    markAppScroll(el);
-  });
-  // A page that did not fill the screen (or a short session) asks for the next one at once.
-  useLayoutEffect(() => {
-    if (latest.current.onReachTop) reachTop();
-  });
-  // After every commit: new items or measurements change what is stuck; a clicked sticky item gets the focus once rendered.
-  useLayoutEffect(() => {
-    if (!hidden.current) updateStuck();
+    if (!hidden.current) {
+      const ch = el.clientHeight;
+      if (ch) {
+        if (pin.current) {
+          const sh = el.scrollHeight;
+          const nextTop = Math.max(0, sh - ch);
+          if (latest.current.onReachTop && nextTop < ch * TOP_THRESHOLD) latest.current.onReachTop(false);
+          el.scrollTop = sh;
+          // A user scroll up before this scroll's event still compares with the followed position.
+          offset.current = nextTop;
+          markAppScroll(el);
+        } else {
+          const top = el.scrollTop;
+          if (latest.current.onReachTop && top < ch * TOP_THRESHOLD) latest.current.onReachTop(false);
+          updateStuck(top);
+        }
+      }
+    }
     if (focusKey.current === undefined) return;
-    const row = scrollRef.current!.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey.current)}"]`);
+    const row = el.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey.current)}"]`);
     if (row) {
       focusKey.current = undefined;
       row.focus({ preventScroll: true });

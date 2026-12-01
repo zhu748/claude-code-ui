@@ -14,9 +14,10 @@ export const Tick = ({ on }: { on: boolean }) => <span className="grid size-4 sh
 
 export function MenuEntries({ kind, entries }: { kind: "menu" | "context"; entries: MenuEntry[] }) {
   const P = kind === "menu" ? Menu : ContextMenu;
-  const body = (list: MenuEntry[]) =>
+  const body = (list: MenuEntry[], offset: number) =>
     list.map((e, i) => {
-      if (e.kind === "sep") return <P.Separator key={`sep${i}`} className="-mx-1 my-1 h-px bg-border" />;
+      const idx = offset + i;
+      if (e.kind === "sep") return <P.Separator key={`sep${idx}`} className="-mx-1 my-1 h-px bg-border" />;
       if (e.kind === "check")
         return (
           <P.CheckboxItem key={e.id} className={CHECK_ITEM} checked={e.checked} onCheckedChange={e.onChange} data-testid={e.id}>
@@ -33,7 +34,7 @@ export function MenuEntries({ kind, entries }: { kind: "menu" | "context"; entri
         );
       if (e.kind === "info")
         return (
-          <div key={`info:${e.label}`} className="flex max-w-72 items-center gap-2 px-2 py-1 text-muted-foreground text-xs" aria-hidden data-testid="menu-info">
+          <div key={`info:${idx}:${e.label}`} className="flex max-w-72 items-center gap-2 px-2 py-1 text-muted-foreground text-xs" aria-hidden data-testid="menu-info">
             {e.icon}
             <span className="min-w-0 truncate">{e.label}</span>
           </div>
@@ -46,7 +47,7 @@ export function MenuEntries({ kind, entries }: { kind: "menu" | "context"; entri
   while (i < entries.length) {
     const e = entries[i]!;
     if (e.kind !== "label") {
-      parts.push(...body([e]).map((x) => x!));
+      parts.push(...body([e], i).map((x) => x!));
       i++;
       continue;
     }
@@ -55,7 +56,7 @@ export function MenuEntries({ kind, entries }: { kind: "menu" | "context"; entri
     parts.push(
       <P.Group key={`group${i}`}>
         <P.GroupLabel className="px-2 py-1 text-muted-foreground text-xs">{e.label}</P.GroupLabel>
-        {body(entries.slice(i + 1, j))}
+        {body(entries.slice(i + 1, j), i + 1)}
       </P.Group>,
     );
     i = j;

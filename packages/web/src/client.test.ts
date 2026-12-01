@@ -597,4 +597,13 @@ describe("batched apply of received messages (GH-760)", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("close() rejects pending and waiting requests immediately", async () => {
+    let opened = false;
+    const c = connect({ url, token: "t0k", onEvent: () => {}, onOpen: () => (opened = true) });
+    await until(() => opened, 2000);
+    const inflight = c.request({ type: "ping" });
+    c.close();
+    await expect(inflight).rejects.toThrow("disconnected");
+  });
 });

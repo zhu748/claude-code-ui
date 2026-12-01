@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { afterEach, expect, it } from "vitest";
 import { neighbourAfterDock, loadDocked, parseDocked, saveDocked, stripTabs } from "./docked-sessions.ts";
 

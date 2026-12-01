@@ -4,8 +4,10 @@ import type { SessionListItem, Worktree } from "@claude-ui/protocol";
 import { ArrowLeftIcon, ArrowRightIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, CircleAlertIcon, ClockIcon, CrosshairIcon, HourglassIcon, LoaderCircleIcon, TriangleAlertIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { BackMark } from "@claude-ui/protocol";
-import { RING, Snooze } from "./back-panel.tsx";
+import { RING } from "./back-controls.tsx";
+import { Snooze } from "./back-panel.tsx";
 import { answeredLabel, backRows, type BackRow, attentionRows, BLOCKING, capRows, focusSubtitle, KIND_LABEL, loadFocusCollapsed, nestRows, nextWaiting, QUIET_SHOWN_MS, quietLabel, rowTodos, saveFocusCollapsed, taskProgress, waitLabel, workingRows, type AttentionKind, type AttentionRow, type Waiting } from "./focus.ts";
+import { FocusRow, useNow } from "./focus-row.tsx";
 import { useT, type Key } from "./i18n.ts";
 import { loadDraft, saveDraft } from "./drafts.ts";
 import { announceDraft, flushDrafts } from "./use-draft.ts";
@@ -24,15 +26,7 @@ import { useHold } from "./lifecycle.ts";
 import { toolSummary } from "./tools.ts";
 import type { TodoItem } from "@claude-ui/protocol";
 
-/** Re-renders every `ms`: the wait times tick. */
-export function useNow(ms: number) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(t);
-  }, [ms]);
-  return now;
-}
+export { FocusRow, useNow };
 
 /** A request answered while the page was shown: its row shrinks to one line until the page is left. */
 type Answered = { id: string; sessionId: string; since: number; label: string };
@@ -484,29 +478,5 @@ function AttentionRowView({ row, title, now, selected, onSelect, onAct }: { row:
         {row.action === "cancel_continue" ? t("app.focusPage.cancelContinue") : t("app.focusPage.openSession")}
       </Button>
     </div>
-  );
-}
-
-/** The sidebar's Focus entry above Projects, with how many sessions wait. */
-export function FocusRow({ count, active, onOpen }: { count: number; active: boolean; onOpen: () => void }) {
-  const t = useT();
-  return (
-    <button
-      type="button"
-      aria-current={active || undefined}
-      className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring max-md:min-h-11 ${active ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground"}`}
-      onClick={onOpen}
-      data-testid="focus-row-sidebar"
-      data-command="focus.open"
-    >
-      <CrosshairIcon className="size-4 shrink-0" aria-hidden />
-      <span className="min-w-0 flex-1 truncate font-medium">{t("app.focusPage.title")}</span>
-      {count > 0 && (
-        <span className="flex items-center gap-1 rounded-full bg-warning px-1.5 text-background text-xs tabular-nums leading-5" data-testid="focus-count">
-          <CircleAlertIcon className="size-3" aria-hidden />
-          {t("app.focusPage.sidebarWaiting", { count })}
-        </span>
-      )}
-    </button>
   );
 }

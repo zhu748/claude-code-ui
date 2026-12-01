@@ -111,8 +111,13 @@ export function setThemeOption(themeId: ThemeId, optionId: string, value: boolea
   syncThemeOptions();
 }
 
+let neonLoaded = false;
 /** Sets `data-theme` on <html> (removed for Default) and its `data-opt-*`; writes nothing, so startup leaves a fresh browser fresh. */
 export function applyColorTheme(id: ThemeId) {
+  if (id === "neon" && !neonLoaded) {
+    neonLoaded = true;
+    void import("./neon-theme.css");
+  }
   if (id === "default") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.setAttribute("data-theme", id);
   syncThemeOptions();
@@ -143,7 +148,7 @@ const STALE_MS = 2000;
 export function applyAddonCss(addons: readonly AddonInfo[]) {
   /** `file`: the addon whose file it is (URL, `v=`); `owner`: the addon whose layer it loads into; `as`: the extending theme (`<addon>:<theme>`) the daemon scopes a base theme's file under. */
   const imp = (file: AddonInfo, path: string, owner: AddonInfo, theme?: string, as?: string) => {
-    const q = [...(theme ? [`theme=${theme}`] : []), ...(as ? [`as=${as}`] : []), ...(file.dev && file.rev !== undefined ? [`v=${file.rev}`] : [])].join("&");
+    const q = [...(theme ? [`theme=${encodeURIComponent(theme)}`] : []), ...(as ? [`as=${as.split(":").map(encodeURIComponent).join(":")}`] : []), ...(file.dev && file.rev !== undefined ? [`v=${encodeURIComponent(String(file.rev))}`] : [])].join("&");
     return `@import url("${file.base + path.split("/").map(encodeURIComponent).join("/") + (q && `?${q}`)}") layer(addon.${identOf(owner.name)});`;
   };
   const running = addons.filter((a) => a.base && a.manifest);
@@ -209,10 +214,21 @@ export function applyTheme(pref: ThemePref) {
 }
 
 const isDark = () => document.documentElement.classList.contains("dark");
+const themeListeners = new Set<() => void>();
+let themeObserver: MutationObserver | undefined;
 const onDarkChange = (cb: () => void) => {
-  const o = new MutationObserver(cb);
-  o.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
-  return () => o.disconnect();
+  themeListeners.add(cb);
+  if (!themeObserver) {
+    themeObserver = new MutationObserver(() => themeListeners.forEach((l) => l()));
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
+  }
+  return () => {
+    themeListeners.delete(cb);
+    if (!themeListeners.size && themeObserver) {
+      themeObserver.disconnect();
+      themeObserver = undefined;
+    }
+  };
 };
 
 /** True while `.dark` is on <html>: for components that theme themselves (diffs). */

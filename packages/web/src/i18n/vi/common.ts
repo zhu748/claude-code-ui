@@ -22,4 +22,7 @@ export default {
   "common.time.minutes": "{n} phút",
   "common.time.hours": "{n} giờ",
   "common.time.days": "{n} ngày",
+  "common.error": "Đã xảy ra lỗi",
+  "common.retry": "Thử lại",
+  "common.reload": "Tải lại",
 } satisfies Partial<Messages>;

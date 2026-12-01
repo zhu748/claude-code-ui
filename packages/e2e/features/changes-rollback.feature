@@ -2,7 +2,6 @@ Feature: Changes tab rolls back files and hunks and adds files and diff lines to
 
   Background:
     Given the scratch project is a git repository with two commits
-    And the scratch project has a committed 30-line file "long.txt"
 
   Scenario: Rollback restores checked files and a row menu rolls back one file
     Given the scratch project has the edited file "README.md" and the new file "b.txt"

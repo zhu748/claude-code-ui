@@ -11,7 +11,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
-import { DEFAULT_ENGINE, EFFORTS, type Effort, createAdapter, type Settings, editorLabel, type Engine as EngineName, type PromptResult, type EditorId, imageBlock, LOCAL_SIDE, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type ArtifactPreviewResult, type AttachmentReadResult, type BackMark, BACK_BRIEF_MAX, BACK_TAG, type ClientMessage, type ListResult, type MediaReadResult, type ModelInfo, type ServerMessage, type SessionListItem, type SlashCommand, type Worktree } from "@claude-ui/protocol";
+import { DEFAULT_ENGINE, EFFORTS, type Effort, createAdapter, type Settings, editorLabel, type Engine as EngineName, type PromptResult, type EditorId, imageBlock, LOCAL_SIDE, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type ArtifactPreviewResult, type AttachmentReadResult, type BackMark, BACK_BRIEF_MAX, BACK_TAG, type ClientMessage, type FsDownloadReadResult, type ListResult, type MediaReadResult, type ModelInfo, type ServerMessage, type SessionListItem, type SlashCommand, type Worktree } from "@claude-ui/protocol";
 import { deleteSession, forkSession, getSessionInfo, getSessionMessages, getSubagentMessages, listSessions, listSubagents, query as sdkQuery, renameSession, tagSession, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ARTIFACT_ASSET_HEADERS, ARTIFACT_PREVIEW_MAX, artifactHeaders, assetKey, assetRequestAllowed, assetType, scratchpadOf, sideArtifactUrl } from "./artifact-preview.ts";
 import { configDir } from "./token.ts";
@@ -63,6 +63,7 @@ import { createRouter, type Sides } from "./sides.ts";
 import { createListVersions } from "./list-versions.ts";
 import { createSessionSettings } from "./session-settings.ts";
 import { createUploads, uploadStorageId } from "./uploads.ts";
+import { visualizeReadable } from "./visualize-write.ts";
 import { createWorkspaceUploads } from "./workspace-uploads.ts";
 import { createFirstSend } from "./first-send.ts";
 import { createUpdater, type Updater } from "./update.ts";
@@ -128,7 +129,10 @@ const LOCAL_HOSTNAMES = ["127.0.0.1", "localhost"];
 /** A connection whose browser runs on this machine: a local Host name and a loopback peer (a Tailscale or LAN Host, and a side's virtual connection, are not). */
 const sameMachine = (req: IncomingMessage | undefined) => {
   try {
-    return !!req && [...LOCAL_HOSTNAMES, "[::1]"].includes(new URL("http://" + req.headers.host).hostname) && /^(127\.|::1$|::ffff:127\.)/.test(req.socket.remoteAddress ?? "");
+    const rawHost = req?.headers.host;
+    if (!req || !rawHost) return false;
+    const u = new URL("http://" + rawHost);
+    return u.host === rawHost.toLowerCase() && [...LOCAL_HOSTNAMES, "[::1]"].includes(u.hostname) && /^(127\.|::1$|::ffff:127\.)/.test(req.socket.remoteAddress ?? "");
   } catch {
     return false;
   }
@@ -356,10 +360,13 @@ export function createDaemon(opts: {
   });
   /** Options of every session: settings changes are saved under its ID. */
   // Local settings files per cwd. `Session.snapshot()` is synchronous, so `planDirs` reads this cache; async paths refresh or warm it.
+  const MAX_LOCAL_FILES_CACHE = 256;
   const localFilesCache = new Map<string, string[]>();
   const localFiles = async (cwd: string) => {
     const files = await localSettingsFiles(cwd);
+    localFilesCache.delete(cwd);
     localFilesCache.set(cwd, files);
+    if (localFilesCache.size > MAX_LOCAL_FILES_CACHE) localFilesCache.delete(localFilesCache.keys().next().value!);
     return files;
   };
   const cachedLocalFiles = (cwd: string) => localFilesCache.get(cwd) ?? [join(cwd, ".claude", "settings.local.json")];
@@ -448,6 +455,7 @@ export function createDaemon(opts: {
     mcpRoutes.delete(token);
   };
   async function serveOpenCodeMcp(req: IncomingMessage, res: ServerResponse) {
+    if (!hostOk(req)) return void res.writeHead(403).end();
     // The token before any body read.
     const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
     const route = token === undefined ? undefined : [...mcpRoutes].find(([t]) => timingSafeEqual(digest(t), digest(token)))?.[1];
@@ -542,15 +550,29 @@ export function createDaemon(opts: {
     profileFlags.add(dir);
     const file = join(dir, "settings.json");
     const discard = () => {
-      try { rmSync(dir, { recursive: true, force: true }); profileFlags.delete(dir); } catch {}
+      if (!profileFlags.delete(dir)) return;
+      try { rmSync(dir, { recursive: true, force: true }); } catch {}
     };
     try {
       writeFileSync(file, JSON.stringify(flags), { mode: 0o600 });
       const run = query({ ...input, options: { ...input.options, settings: file } });
       const close = run.close.bind(run);
+      const next = run.next.bind(run);
       const finish = run.return?.bind(run);
+      const fail = run.throw?.bind(run);
       run.close = () => { try { close(); } finally { discard(); } };
+      run.next = async (...a) => {
+        try {
+          const r = await next(...a);
+          if (r.done) discard();
+          return r;
+        } catch (e) {
+          discard();
+          throw e;
+        }
+      };
       if (finish) run.return = async (value) => { try { return await finish(value); } finally { discard(); } };
+      if (fail) run.throw = async (err) => { try { return await fail(err); } finally { discard(); } };
       return run;
     } catch (err) {
       discard();
@@ -747,7 +769,7 @@ export function createDaemon(opts: {
   const inRoots = (path: string) =>
     roots.some((r) => {
       const rel = relative(r, path);
-      return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+      return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
     });
   /** Path callback of git.ts, git-write.ts and git-remote.ts: inside a root, symlinks resolved. */
   const inside = (p: string) => inRoots(real(p) ?? p);
@@ -785,7 +807,7 @@ export function createDaemon(opts: {
     busy: (t) => {
       const under = (cwd: string) => {
         const rel = relative(t, real(cwd) ?? cwd);
-        return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+        return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
       };
       return [...sessions.values()].some((s) => under(s.cwd)) || [...removing].some(under) || terminals.any(under);
     },
@@ -831,7 +853,9 @@ export function createDaemon(opts: {
     if (hit?.stamp === stamp) return hit.list;
     const sp = perfMon.span("worktree.list");
     const entry = { stamp, list: listWorktrees(cwd, inside).finally(() => sp.end()) };
+    worktreeLists.delete(cwd);
     worktreeLists.set(cwd, entry);
+    if (worktreeLists.size > 256) worktreeLists.delete(worktreeLists.keys().next().value!);
     // A failed read of a git folder (spawn error, killed process) is not kept: the next list reads again.
     void entry.list.then((l) => l === null && stamp !== "-" && worktreeLists.get(cwd) === entry && worktreeLists.delete(cwd));
     return entry.list;
@@ -861,7 +885,9 @@ export function createDaemon(opts: {
         return undefined;
       }),
     };
+    originKeys.delete(common);
     originKeys.set(common, entry);
+    if (originKeys.size > 256) originKeys.delete(originKeys.keys().next().value!);
     return entry.key;
   };
 
@@ -981,17 +1007,44 @@ export function createDaemon(opts: {
    * subagent run's messages for its file stamp. Kept only while a live mirror watches the session: a one-shot read (restore,
    * cleared title, a prompt without subscriber) parses into a cache it drops. Dropped when the mirror stops or on delete.
    */
-  type Cache = { tail: JsonlTail; stamp?: string; main?: SessionMessage[]; runs: Map<string, { stamp: string; messages: SessionMessage[] }> };
+  type Cache = {
+    tail: JsonlTail;
+    stamp?: string;
+    main?: SessionMessage[];
+    subDirStamp?: string;
+    subAgents?: string[];
+    subFiles?: string[];
+    subHasNestedDirs?: boolean;
+    subMeta: Map<string, { stamp: string; toolUseId?: string }>;
+    runs: Map<string, { stamp: string; messages: SessionMessage[] }>;
+  };
   const caches = new Map<string, Cache>();
   const fileStamp = async (file: string | undefined) => (file ? stat(file).then(stampOf, () => undefined) : undefined);
+  const subagentToolUseId = async (cache: Cache, runPath: string): Promise<string | undefined> => {
+    const metaPath = runPath.replace(/\.jsonl$/, ".meta.json");
+    const stamp = await fileStamp(metaPath);
+    if (!stamp) return undefined;
+    const hit = cache.subMeta.get(metaPath);
+    if (hit?.stamp === stamp) return hit.toolUseId;
+    let toolUseId: string | undefined;
+    try {
+      const parsed = JSON.parse(await readFile(metaPath, "utf8")) as { toolUseId?: unknown };
+      if (typeof parsed.toolUseId === "string" && parsed.toolUseId) toolUseId = parsed.toolUseId;
+    } catch {
+      // Unreadable or half-written sidecar: fall back to reading the run transcript.
+    }
+    cache.subMeta.set(metaPath, { stamp, toolUseId });
+    return toolUseId;
+  };
   /**
    * Main chain and subagent runs of a session's transcript. An unreadable run transcript leaves that run out, not the session.
-   * Stat-gated: the main chain is rebuilt only after its file changed, from the lines appended since the last read; a run is
-   * read again only after its file changed. A transcript not at the expected path (long cwd) is read whole by the SDK.
+   * Stat-gated: the main chain is rebuilt only after its file changed, from the lines appended since the last read; the subagents
+   * folder listing and each run are read again only after their file or directory changed. Own-call runs named in `skipCalls`
+   * whose sidecar matches skip full JSONL parsing altogether. A transcript not at the expected path (long cwd) is read whole by the SDK.
    */
-  async function readTranscript(id: string, listedCwd: string): Promise<Transcript> {
+  async function readTranscript(id: string, listedCwd: string, skipCalls?: ReadonlySet<string>): Promise<Transcript> {
     const cwd = transcriptCwd(id, listedCwd);
-    const cache: Cache = caches.get(id) ?? { tail: new JsonlTail(), runs: new Map() };
+    const cache: Cache = caches.get(id) ?? { tail: new JsonlTail(), subMeta: new Map(), runs: new Map() };
     if (mirrors.has(id)) caches.set(id, cache);
     const file = transcriptFile(projectsDir, cwd, id);
     // Taken before the read: a write during it changes the stamp, so the next read takes it.
@@ -1004,13 +1057,31 @@ export function createDaemon(opts: {
       main = await history.getSessionMessages(id, { dir: cwd, sessionStore: cache.tail.store() });
       Object.assign(cache, { stamp, main });
     }
-    const agents = await history.listSubagents(id, { dir: cwd }).catch((err) => (console.error(`listing subagent runs of ${id} failed:`, err), []));
-    const dir = transcriptFile(projectsDir, cwd, id).replace(/\.jsonl$/, "/subagents");
+    const dir = file.replace(/\.jsonl$/, "/subagents");
+    const subDirStamp = await fileStamp(dir);
+    let agents: string[];
     let files: string[] = [];
-    try {
-      if (agents.length) files = readdirSync(dir, { recursive: true, encoding: "utf8" });
-    } catch {
-      // No raw run files: the SDK output as is.
+    if (stamp !== undefined && subDirStamp === undefined && !opts.history?.listSubagents) {
+      agents = [];
+      Object.assign(cache, { subDirStamp: undefined, subAgents: [], subFiles: [], subHasNestedDirs: false });
+    } else if (subDirStamp !== undefined && subDirStamp === cache.subDirStamp && !cache.subHasNestedDirs && cache.subAgents && cache.subFiles) {
+      agents = cache.subAgents;
+      files = cache.subFiles;
+    } else {
+      agents = await history.listSubagents(id, { dir: cwd }).catch((err) => (console.error(`listing subagent runs of ${id} failed:`, err), []));
+      try {
+        if (agents.length) files = readdirSync(dir, { recursive: true, encoding: "utf8" });
+      } catch {
+        // No raw run files: the SDK output as is.
+      }
+      if (subDirStamp !== undefined) {
+        Object.assign(cache, {
+          subDirStamp,
+          subAgents: agents,
+          subFiles: files,
+          subHasNestedDirs: files.some((entry) => entry.includes("/") || entry.includes("\\")),
+        });
+      }
     }
     const runFile = (a: string) => {
       const f = files.find((f) => basename(f) === `agent-${a}.jsonl`);
@@ -1019,6 +1090,10 @@ export function createDaemon(opts: {
     const runs = await Promise.all(
       agents.map(async (a) => {
         const f = runFile(a);
+        if (f && skipCalls?.size) {
+          const callId = await subagentToolUseId(cache, f);
+          if (callId && skipCalls.has(callId)) return [];
+        }
         const runStamp = await fileStamp(f);
         const cached = cache.runs.get(a);
         if (runStamp !== undefined && cached?.stamp === runStamp) return cached.messages;
@@ -1055,7 +1130,9 @@ export function createDaemon(opts: {
       // Also called once with zeroed stats for a missing file: no change then.
       const sync = (stamp: string) => {
         if (stamps.get(s.id) === stamp) return;
+        stamps.delete(s.id);
         stamps.set(s.id, stamp);
+        if (stamps.size > 512) stamps.delete(stamps.keys().next().value!);
         void s.sync();
       };
       const listener = (curr: Stats) => sync(stampOf(curr));
@@ -1103,7 +1180,7 @@ export function createDaemon(opts: {
     const n = (holds.get(id) ?? 1) - 1;
     if (n > 0) holds.set(id, n);
     else holds.delete(id);
-    touched.set(id, Date.now());
+    if (sessions.has(id)) touched.set(id, Date.now());
   };
 
   const queue = createPromptQueue({
@@ -1261,7 +1338,12 @@ export function createDaemon(opts: {
     const notLive = () => ({ code: "session_not_live", message: `session ${s.id} is ${s.info().state}` });
     if (!s.isLive()) return notLive();
     // Sync before prompt: the prompt continues after the terminal CLI's turns (a running turn is steered as is).
-    if (s.info().state === "idle") await s.sync();
+    if (s.info().state === "idle") {
+      const syncStart = performance.now();
+      await s.sync();
+      const syncMs = performance.now() - syncStart;
+      if (syncMs >= 1000) console.warn(`session ${s.id}: pre-prompt transcript sync took ${Math.round(syncMs)} ms`);
+    }
     if (!s.isLive()) return notLive();
     // A message the user sent while the sync ran cancelled an automatic continue: send nothing (GH-164).
     if (stillWanted && !stillWanted()) return { code: "cancelled", message: "cancelled" };
@@ -1791,6 +1873,10 @@ export function createDaemon(opts: {
   const digest = (t: string) => createHash("sha256").update(t).digest();
   const expected = digest(opts.token);
   const isToken = (t: string | undefined) => t !== undefined && timingSafeEqual(digest(t), expected);
+  const AUTH_FAIL_WINDOW_MS = 60_000;
+  const AUTH_FAIL_MAX = 30;
+  const AUTH_FAIL_MAX_IPS = 1024;
+  const authFails = new Map<string, { count: number; since: number }>();
   const hasToken = (req: IncomingMessage) =>
     (req.headers["sec-websocket-protocol"] ?? "")
       .split(",")
@@ -1849,7 +1935,10 @@ export function createDaemon(opts: {
   /** Host, Origin and Sec-Fetch-Site of a /media or /artifact request: the own host names, own origin, same-origin or direct navigation only. */
   const hostOk = (req: IncomingMessage) => {
     try {
-      return hostnames.has(new URL("http://" + req.headers.host).hostname);
+      const rawHost = req.headers.host;
+      if (!rawHost) return false;
+      const u = new URL("http://" + rawHost);
+      return u.host === rawHost.toLowerCase() && hostnames.has(u.hostname);
     } catch {
       return false;
     }
@@ -1893,7 +1982,7 @@ export function createDaemon(opts: {
     }
     if (l.isSymbolicLink()) return { code: "path_not_allowed", message: `a symlink: ${named}` };
     if (!l.isFile()) return { code: "not_a_file", message: `not a file: ${named}` };
-    if (kind === "asset" && l.nlink > 1) return { code: "path_not_allowed", message: `hard-linked file: ${named}` };
+    if (l.nlink > 1) return { code: "path_not_allowed", message: `hard-linked file: ${named}` };
     const path = real(named);
     if (!path || refused(path)) return { code: "path_not_allowed", message: `refused path: ${named}` };
     if (privateDir && within(path, privateDir) && !(uploadsReal && within(path, uploadsReal))) return { code: "path_not_allowed", message: `refused path: ${named}` };
@@ -1916,11 +2005,11 @@ export function createDaemon(opts: {
     stream.pipe(res);
   };
   /** Opens a checked artifact file: no-follow, device/inode match as /media; undefined when it is not a regular file within the cap. */
-  const openArtifact = (path: string, asset = false) => {
+  const openArtifact = (path: string, _asset = false) => {
     try {
       const fd = openChecked(path, OPEN_READ);
       const st = fstatSync(fd);
-      if (!st.isFile() || st.size > ARTIFACT_PREVIEW_MAX || (asset && st.nlink > 1)) {
+      if (!st.isFile() || st.size > ARTIFACT_PREVIEW_MAX || st.nlink > 1) {
         closeSync(fd);
         return undefined;
       }
@@ -1998,18 +2087,19 @@ export function createDaemon(opts: {
       if (!f) return void res.writeHead(404).end();
       return streamFile(req, res, f.fd, f.size, { ...ARTIFACT_ASSET_HEADERS, "content-type": a.type, ...(a.type === "image/svg+xml" && { "content-disposition": "attachment" }) });
     }
+    const reqScheme = (r: IncomingMessage) => (String(r.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim().toLowerCase() === "https" ? "https" : "http");
     const dest = req.headers["sec-fetch-dest"];
     if (!requestOk(req) || (dest && dest !== "iframe")) return void res.writeHead(403).end();
     entry.used = Date.now();
     if (src.kind === "sidePage") {
-      const sideBase = src.assets ? `http://${new URL("http://" + req.headers.host).host}/artifact/${nonce}/` : undefined;
+      const sideBase = src.assets ? `${reqScheme(req)}://${new URL("http://" + req.headers.host).host}/artifact/${nonce}/` : undefined;
       return void serveSidePiece(req, res, entry, key, artifactHeaders(sideBase)).catch(() => res.destroy());
     }
     const c = checkArtifact(src.named);
     if ("code" in c || c.path !== src.path) return void res.writeHead(404).end();
     const f = openArtifact(c.path);
     if (!f) return void res.writeHead(404).end();
-    const base = (src.kind === "page" ? src.root !== undefined : src.assets.size > 0) ? `http://${new URL("http://" + req.headers.host).host}/artifact/${nonce}/` : undefined;
+    const base = (src.kind === "page" ? src.root !== undefined : src.assets.size > 0) ? `${reqScheme(req)}://${new URL("http://" + req.headers.host).host}/artifact/${nonce}/` : undefined;
     streamFile(req, res, f.fd, f.size, artifactHeaders(base));
   };
   /** A theme's CSS file rewritten under its theme root (addon-css.ts). A file that does not scan (broken CSS) or is over the cap is replaced by an empty stylesheet, so a defect costs the theme its rules and never leaks them to other themes (the lint reports it). Cached per file content (a hash, so an edit that keeps size and mtime is seen). */
@@ -2057,7 +2147,7 @@ export function createDaemon(opts: {
     if (req.method !== "GET" && req.method !== "HEAD") return void res.writeHead(405, { allow: "GET, HEAD" }).end();
     const theme = /^[a-z0-9]+(-[a-z0-9]+)*$/.exec(new URL(req.url ?? "/", "http://x").searchParams.get("theme") ?? "")?.[0];
     const as = new URL(req.url ?? "/", "http://x").searchParams.get("as") ?? undefined;
-    const f = addons && nonce === addons.nonce ? addons.serve(name, rest, theme, as) : undefined;
+    const f = addons && timingSafeEqual(digest(nonce), digest(addons.nonce)) ? addons.serve(name, rest, theme, as) : undefined;
     if (!f) return void res.writeHead(404).end();
     const h = req.headers;
     const dest = h["sec-fetch-dest"] as string | undefined;
@@ -2067,7 +2157,8 @@ export function createDaemon(opts: {
     const o = openArtifact(f.path, !f.html);
     if (!o) return void res.writeHead(404).end();
     if (f.scope) return serveScopedCss(req, res, o, f.path, f.scope, f.names, f.baseCss);
-    const base = `http://${new URL("http://" + h.host).host}/addon/${nonce}/${name}/`;
+    const scheme = String(h["x-forwarded-proto"] ?? "").split(",")[0]?.trim().toLowerCase() === "https" ? "https" : "http";
+    const base = `${scheme}://${new URL("http://" + h.host).host}/addon/${nonce}/${name}/`;
     streamFile(req, res, o.fd, o.size, f.html ? addonHeaders(base, f.net) : { ...addonAssetHeaders, "content-type": f.type, ...(f.type === "image/svg+xml" && { "content-disposition": "attachment" }) });
   };
   /** GET /media/<nonce>/<name>: the file comes only from the nonce entry; <name> is cosmetic. */
@@ -2085,8 +2176,10 @@ export function createDaemon(opts: {
       return void serveBytes(req, res, entry.src).catch(() => res.destroy());
     }
     const path = entry.src.path;
-    const type = mediaType(path);
-    if (!type || allowed(path) !== path) return void res.writeHead(404).end();
+    const download = entry.src.download === true;
+    const type = download ? "application/octet-stream" : mediaType(path);
+    const permitted = download ? (allowed(path) === path || visualizeReadable(path, uploads.parent) === path) : allowed(path) === path;
+    if (!type || !permitted) return void res.writeHead(404).end();
     let fd: number;
     let size: number;
     try {
@@ -2108,7 +2201,7 @@ export function createDaemon(opts: {
     }
     const start = r?.start ?? 0;
     const end = r?.end ?? size - 1;
-    res.writeHead(r ? 206 : 200, mediaHead(type, basename(path), size, start, end, !!r));
+    res.writeHead(r ? 206 : 200, mediaHead(type, basename(path), size, start, end, !!r, download));
     if (req.method === "HEAD" || size === 0) {
       closeSync(fd);
       return void res.end();
@@ -2147,7 +2240,27 @@ export function createDaemon(opts: {
       return void res.writeHead(400).end("malformed URL");
     }
     // Pairing probe: a browser cannot read the 401 of a rejected WebSocket upgrade, so it asks here (client.ts).
-    if (path === "/auth") return void res.writeHead(isToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1]) ? 204 : 401).end();
+    if (path === "/auth") {
+      if (!hostOk(req)) return void res.writeHead(403).end();
+      const ip = req.socket.remoteAddress ?? "unknown";
+      const now = Date.now();
+      const bucket = authFails.get(ip);
+      if (bucket && now - bucket.since < AUTH_FAIL_WINDOW_MS && bucket.count >= AUTH_FAIL_MAX) {
+        return void res.writeHead(429, { "Retry-After": String(Math.ceil((AUTH_FAIL_WINDOW_MS - (now - bucket.since)) / 1000)) }).end();
+      }
+      if (isToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1])) {
+        authFails.delete(ip);
+        return void res.writeHead(204).end();
+      }
+      if (!bucket || now - bucket.since >= AUTH_FAIL_WINDOW_MS) {
+        authFails.delete(ip);
+        authFails.set(ip, { count: 1, since: now });
+        if (authFails.size > AUTH_FAIL_MAX_IPS) authFails.delete(authFails.keys().next().value!);
+      } else {
+        bucket.count++;
+      }
+      return void res.writeHead(401).end();
+    }
     if (serveAppIcon(req, res, root, path, () => appSettings.get().app)) return;
     serveStatic(req, res, root, path);
   });
@@ -2450,6 +2563,27 @@ export function createDaemon(opts: {
       media.set(nonce, { src: { kind: "bytes", read, mime: "application/octet-stream", name, download: true }, ws, used: Date.now() });
       return { type: "reply", reqId: msg.reqId, result: { url: `/media/${nonce}/${encodeURIComponent(name)}`, name } };
     };
+    /** fs.download of a side's file: the side checks it (fs.downloadRead, length 0); the hub issues its own attachment URL and streams pieces per GET. */
+    const sideDownload = async (id: string, msg: Extract<ClientMessage, { type: "fs.download" }>, call: (m: ClientMessage) => Promise<ServerMessage>): Promise<ServerMessage> => {
+      const ask = (offset: number, length: number) => call({ type: "fs.downloadRead", reqId: "", path: msg.path, offset, length });
+      const head = await ask(0, 0);
+      if (head.type !== "reply") return { ...head, reqId: msg.reqId } as ServerMessage;
+      const file = head.result as FsDownloadReadResult | undefined;
+      if (!file || typeof file.name !== "string" || !file.name || file.name.length > 255 || /[\\/]/.test(file.name)
+        || !Number.isSafeInteger(file.size) || file.size < 0 || !Number.isFinite(file.mtime)) {
+        return { type: "error", reqId: msg.reqId, code: "bad_side_reply", message: "The side sent invalid file download details." };
+      }
+      const name = Buffer.from(file.name, "utf8").toString("utf8");
+      const nonce = nonceFor(`download\0${id}\0${msg.path}`);
+      const read: MediaRead = async (offset, length) => {
+        const piece = await ask(offset, length);
+        if (piece.type !== "reply") return undefined;
+        const r = piece.result as FsDownloadReadResult;
+        return { data: r.data, size: r.size, mtime: r.mtime, mime: "application/octet-stream" };
+      };
+      media.set(nonce, { src: { kind: "bytes", read, mime: "application/octet-stream", name, download: true }, ws, used: Date.now() });
+      return { type: "reply", reqId: msg.reqId, result: { url: `/media/${nonce}/${encodeURIComponent(name)}`, name, size: file.size } };
+    };
     /** artifact.preview of a side's session: the side builds the preview and checks every file; the hub validates its reply (untrusted), issues its own URL and reads the bytes from the side per GET (preview.read). */
     const sidePage = async (id: string, msg: ClientMessage, call: (m: ClientMessage) => Promise<ServerMessage>): Promise<ServerMessage> => {
       const r = await call({ ...msg, reqId: "" } as ClientMessage);
@@ -2486,6 +2620,7 @@ export function createDaemon(opts: {
         localSessionIds: async () => new Set([...(await sessionIds()), ...sessions.keys()]),
         media: sideMedia,
         attachment: sideAttachment,
+        download: sideDownload,
         page: sidePage,
         mediaTimeoutMs: opts.sideCallTimeoutMs,
         onCreated: (side, msg, engine) => typeof msg.cwd === "string" && rememberLastUsed(side, msg.cwd, engine, msg.model, msg.effort),
@@ -2557,7 +2692,29 @@ export function createDaemon(opts: {
     profileFlags.clear();
   });
   if (sweepMs > 0) http.once("listening", sweepWorkspaceUploads);
-  http.on("close", () => (clearInterval(sleepTimer), addons?.close(), backReminders?.stop(), opts.keepAwake?.close(), orchestration.shutdown(), [...mcpRoutes.keys()].forEach(dropMcp), void Promise.all(catalogues.all.map((c) => c.close())), clearInterval(reaper), clearInterval(asideSweeper), clearTimeout(firstSweep), clearInterval(sweeper), clearInterval(workspaceSweeper), perfMon.close(), warmCommit.stop()));
+  http.on("close", () => {
+    updater?.stop();
+    for (const m of mirrors.values()) unwatchFile(m.file, m.listener);
+    mirrors.clear();
+    config.dropAll();
+    try { wss.close(); } catch {}
+    clearInterval(sleepTimer);
+    addons?.close();
+    backReminders?.stop();
+    opts.keepAwake?.close();
+    orchestration.shutdown();
+    [...mcpRoutes.keys()].forEach(dropMcp);
+    void Promise.all(catalogues.all.map((c) => c.close()));
+    clearInterval(reaper);
+    clearInterval(asideSweeper);
+    clearTimeout(firstSweep);
+    clearInterval(sweeper);
+    clearInterval(workspaceSweeper);
+    perfMon.close();
+    warmCommit.stop();
+    localFilesCache.clear();
+    authFails.clear();
+  });
   // transcriptCaches: sessions whose parsed transcript the daemon holds (tests). orchestration: its tools (tests).
   return Object.assign(http, {
     accept,

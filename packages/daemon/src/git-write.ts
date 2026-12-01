@@ -769,7 +769,7 @@ const MAX_REMOTES = 20;
 
 /** Reads one boolean or string git setting; "" when unset or unreadable. */
 async function setting(top: string, key: string, env: NodeJS.ProcessEnv, type?: "bool"): Promise<string> {
-  return (await run(top, ["config", ...(type ? ["--type=bool"] : []), "--get", key], env, { soft: true }).catch(() => ({ out: "" }))).out.split("\n")[0]!.trim();
+  return (await run(top, ["config", ...(type ? ["--type=bool"] : []), "--get", key], env, { soft: true, raw: true }).catch(() => ({ out: "" }))).out.split("\n")[0]!.trim();
 }
 
 /** The signing config `git tag` reads (no signer is run). Null outside a work tree. */
@@ -929,7 +929,7 @@ export async function gitCheckout(cwd: string, o: { ref: unknown; smart?: unknow
       if ((await run(top, ["rev-parse", "--verify", "-q", `${ref}^{commit}`], env, { soft: true })).code !== 0) throw bad("Not a remote branch");
       return switchTo(top, ["--track", ref], smart, env, o.allowed, o.snapshot);
     }
-    return switchTo(top, ["--no-guess", ref.slice("refs/heads/".length)], smart, env, o.allowed, o.snapshot);
+    return switchTo(top, ["--no-guess", "--", ref.slice("refs/heads/".length)], smart, env, o.allowed, o.snapshot);
   });
 }
 

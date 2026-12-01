@@ -426,16 +426,8 @@ export function createSessionFollow(host: FollowHost) {
         if (!(e.sessionId in next) && !requested.has(e.sessionId) && !fromCache.has(e.sessionId)) continue;
         next[e.sessionId] = applyEventDraft(next[e.sessionId] ?? emptySession(), e, drafts[e.sessionId] ?? (drafts[e.sessionId] = {}));
       }
-      // The batch's final views get fresh identities for what the draft mutated in place: consumers key caches by the
-      // parts map (awaitingPermission, the pending scans) and memo on it, so a mid-batch replaced part must not reach
-      // them under the batch's first map identity. One copy per batch, still not one per event. A cleared draft
-      // (rewind, retract rebuilt them, or no part-add happened) left the view's own fresh identities.
-      for (const id of Object.keys(drafts)) {
-        const d = drafts[id]!;
-        const v = next[id];
-        if (!d.parts || !v) continue;
-        next[id] = { ...v, parts: new Map(v.parts), order: [...v.order] };
-      }
+      // applyEventDraft already allocated fresh batch-scoped parts/order copies on the first event that touched them,
+      // and intermediate views are never observed before commit(next) below.
       commit(next);
       return out;
     },

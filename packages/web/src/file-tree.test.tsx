@@ -238,7 +238,7 @@ it("GH-360 right click opens the menu of the row under it: file, folder, empty s
   const t = setup();
   await t.render();
   await ctxMenu(t.row("/p/README.md"));
-  expect(menuIds()).toEqual(["open", "viewer", "cut", "copy", "mention", "copyPath", "copyRel", "rename", "duplicate", "delete"]);
+  expect(menuIds()).toEqual(["open", "viewer", "cut", "copy", "mention", "copyPath", "copyRel", "download", "rename", "duplicate", "delete"]);
   expect(menuItem("rename").getAttribute("aria-keyshortcuts")).toBe("F2");
   expect(menuItem("delete").className).toContain("text-destructive");
   await closeMenu();
@@ -249,6 +249,29 @@ it("GH-360 right click opens the menu of the row under it: file, folder, empty s
   expect(menuIds()).toEqual(["newFile", "newFolder", "paste", "refresh"]);
   await closeMenu();
   t.unmount();
+});
+
+it("file tree Download menu item requests fs.download and triggers a browser download", async () => {
+  const nonce = "a".repeat(32);
+  const clicks: { href: string; download: string }[] = [];
+  const origClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    clicks.push({ href: this.getAttribute("href") ?? "", download: this.download });
+  };
+  const t = setup({}, {
+    "fs.download": () => ({ url: `/media/${nonce}/README.md`, name: "README.md", size: 42 }),
+  });
+  try {
+    await t.render();
+    await ctxMenu(t.row("/p/README.md"));
+    await act(async () => menuItem("download").click());
+    await act(async () => {});
+    expect(t.request).toHaveBeenCalledWith({ type: "fs.download", path: "/p/README.md" }, { timeoutMs: 20_000 });
+    expect(clicks).toEqual([{ href: `/media/${nonce}/README.md`, download: "README.md" }]);
+  } finally {
+    HTMLAnchorElement.prototype.click = origClick;
+    t.unmount();
+  }
 });
 
 it("GH-360 menu commands: Open pins and focuses the editor, copy, mention, viewer, collapse, refresh", async () => {
@@ -584,7 +607,7 @@ it("GH-394 the file dialog's own tree (no onViewer) has no Open in file dialog i
   const t = setup();
   await t.render({ onViewer: undefined });
   await ctxMenu(t.row("/p/README.md"));
-  expect(menuIds()).toEqual(["open", "cut", "copy", "mention", "copyPath", "copyRel", "rename", "duplicate", "delete"]);
+  expect(menuIds()).toEqual(["open", "cut", "copy", "mention", "copyPath", "copyRel", "download", "rename", "duplicate", "delete"]);
   await closeMenu();
   t.unmount();
 });

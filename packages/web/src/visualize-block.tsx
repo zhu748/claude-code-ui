@@ -1,7 +1,7 @@
 // Inline visualizations (GH-690, docs/spec.md "Inline visualizations"): a ```visualize fence drawn in a sandboxed frame of the daemon's /visualize shell page.
 // The frame mounts only while the block is near the viewport (its last height stays as the placeholder); "Show code" returns the source.
 import { DownloadIcon, Maximize2Icon, XIcon } from "lucide-react";
-import { createContext, use, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { use, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CodeBlock } from "@/components/ai-elements/code-block";
 import { clampHeight } from "./addons.ts";
@@ -10,16 +10,9 @@ import { useT } from "./i18n.ts";
 import { useNear } from "./lib/use-near.ts";
 import { CwdContext } from "./tool-card.tsx";
 import { useColorTheme, useDark } from "./theme.ts";
+import { ANSWER_MAX, VisualizeAnswerContext, VisualizeContext, VisualizeReadContext } from "./visualize-context.ts";
 
-/** Settings › Chat › Inline visualizations: off (or an older daemon without the setting) shows the fence as code. */
-export const VisualizeContext = createContext(false);
-/** Reads a visualization file's text (fs.read) from the side of the session `cwd`; undefined outside the app. */
-export const VisualizeReadContext = createContext<((path: string, cwd: string) => Promise<string>) | undefined>(undefined);
-/** A fence that is only an absolute .html path: the skill wrote the HTML with the Write tool, so the reply streams no HTML. */
-/** Set inside a question card: a frame there may post `answer {text}` to fill the Other field (never submits). */
-export const VisualizeAnswerContext = createContext<((text: string) => void) | undefined>(undefined);
-/** Longest `answer` text a frame may hand over. */
-export const ANSWER_MAX = 2000;
+export { ANSWER_MAX, VisualizeAnswerContext, VisualizeContext, VisualizeReadContext };
 const FILE = /^(?:\/|[A-Za-z]:[\\/])[^\n]*\.html?$/;
 
 /** The host tokens handed to the frame (a fixed list: the frame never reads the app). */
@@ -35,13 +28,19 @@ const themeVars = () => {
   return { ...Object.fromEntries(pairs.filter(([, x]) => x)), "--scheme": scheme };
 };
 
+const SAFE_CSS_VAL = /^[^;{}<>\\"]+$/;
+const STANDALONE_CSP = "default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+
 /** A standalone page of the fragment: the current theme tokens are written in, so the file draws the same outside the app. */
 export const standaloneHtml = (code: string, title: string): string => {
   const { "--scheme": scheme, ...vars } = themeVars();
-  const root = Object.entries(vars).map(([k, v]) => `${k}:${v};`).join("");
+  const root = Object.entries(vars)
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string" && SAFE_CSS_VAL.test(entry[1]))
+    .map(([k, v]) => `${k}:${v};`)
+    .join("");
   const esc = title.replace(/[<&]/g, (c) => (c === "<" ? "&lt;" : "&amp;"));
   return `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc}</title>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${STANDALONE_CSP}"><title>${esc}</title>
 <style>:root{${root}color-scheme:${scheme}}body{margin:16px;background:var(--background);color:var(--foreground);font:13px var(--font-sans,system-ui)}</style>
 </head><body>
 ${code}
@@ -106,6 +105,7 @@ export function VisualizeBlock({ code, name = "visualization.html" }: { code: st
   useLayoutEffect(() => {
     if (!live) return;
     const on = (e: MessageEvent) => {
+      if (e.origin && e.origin !== "null") return;
       const inline = frame.current?.contentWindow;
       const w = [inline, big.current?.contentWindow].find((x) => x && e.source === x);
       const d = e.data as { v?: unknown; type?: unknown; height?: unknown; text?: unknown } | null;

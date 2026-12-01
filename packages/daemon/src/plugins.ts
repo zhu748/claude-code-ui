@@ -12,7 +12,8 @@ import type {
   PluginUpdateResult,
   ReloadResult,
 } from "@claude-ui/protocol";
-import { ConfigError, type CliRunner } from "./config.ts";
+import { ConfigError } from "./config-error.ts";
+import type { CliRunner } from "./config.ts";
 
 export type PluginsRequest = Extract<ClientMessage, { type: `plugins.${string}` | `marketplace.${string}` }>;
 

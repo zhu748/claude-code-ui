@@ -4,7 +4,7 @@ import { t as tr } from "./i18n.ts";
 import type { ExternalEntry, ExternalId } from "./open-external-menu.ts";
 
 export type TreeTarget = { kind: "file"; entry: FsEntry; changed: boolean } | { kind: "dir"; entry: FsEntry; expanded: boolean; /** A listed, readable repository whose folder this is. */ repo?: GitRepo } | { kind: "root" };
-export type TreeCommand = "open" | "openTab" | "viewer" | "changes" | "repoChanges" | "repoGraph" | "mention" | "copyPath" | "copyRel" | "cut" | "copy" | "paste" | "rename" | "duplicate" | "delete" | "newFile" | "newFolder" | "upload" | "collapse" | "refresh";
+export type TreeCommand = "open" | "openTab" | "viewer" | "changes" | "repoChanges" | "repoGraph" | "mention" | "copyPath" | "copyRel" | "download" | "cut" | "copy" | "paste" | "rename" | "duplicate" | "delete" | "newFile" | "newFolder" | "upload" | "collapse" | "refresh";
 export type TreeMenuEntry = { id: TreeCommand | ExternalId; label: string; title?: string; disabled?: boolean; destructive?: boolean; /** Shown right-aligned. */ shortcut?: string; /** `aria-keyshortcuts`. */ keys?: string; testId: string };
 
 const item = (id: TreeCommand, label: string, extra: Partial<TreeMenuEntry> = {}): TreeMenuEntry => ({ id, label, testId: `tree-menu-${id}`, ...extra });
@@ -24,7 +24,7 @@ export function treeMenuSections(t: TreeTarget, mac: boolean, viewer = true, gra
     return [
       [item("open", tr("files.menu.open")), ...(tab ? [item("openTab", tr("files.openInTab"))] : []), ...(viewer ? [item("viewer", tr("files.openInDialog"))] : []), ...(t.changed ? [item("changes", tr("files.menu.showChanges"))] : [])],
       [cut, copyIt],
-      [item("mention", tr("files.menu.mention")), ...copy],
+      [item("mention", tr("files.menu.mention")), ...copy, item("download", tr("files.menu.download"))],
       ...ext,
       [rename, item("duplicate", tr("files.menu.duplicate")), del],
     ];

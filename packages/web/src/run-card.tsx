@@ -1,10 +1,9 @@
 // Run card (docs/spec.md "Inline tasks (GH-734)"): one collapsible card for a nested agent run, shared by inline tasks and later Fork runs (GH-718).
 // Header: status, label, summary, `model · turns · tokens`, Stop while running. Body: a collapsed "N steps" disclosure (the run's child parts), the result, the changed files.
 import type { ToolStatus } from "@claude-ui/protocol";
-import type { ToolUIPart } from "ai";
 import { SquareArrowOutUpRightIcon, SquareIcon } from "lucide-react";
 import { createContext, use, useState, type ReactNode } from "react";
-import { ToolChevron, ToolContent, ToolHeader, Tool } from "@/components/ai-elements/tool";
+import { ToolChevron, ToolContent, ToolHeader, Tool, type ToolPartState } from "@/components/ai-elements/tool";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { tokens } from "./status-bar.tsx";
@@ -17,7 +16,7 @@ import { t as tr, useT } from "./i18n.ts";
 import { useExpanded } from "./tool-card.tsx";
 import { duration } from "./agents.tsx";
 
-const STATE: Record<ToolStatus, ToolUIPart["state"]> = {
+const STATE: Record<ToolStatus, ToolPartState> = {
   pending: "input-streaming",
   running: "input-available",
   done: "output-available",

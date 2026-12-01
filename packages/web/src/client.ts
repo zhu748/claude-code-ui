@@ -195,7 +195,8 @@ export function connect(opts: {
       guard("event handler", () => (opts.onEvents ? opts.onEvents(batch) : batch.forEach((e) => opts.onEvent?.(e))));
     };
     while (head < queue.length) {
-      const { sock, data } = queue[head++]!;
+      const { sock, data } = queue[head]!;
+      (queue as unknown[])[head++] = undefined;
       // A socket that closed or was replaced: its resync is void, the next one resubscribes from the last applied seq.
       if (sock !== ws || sockDown) continue;
       const t0 = clock();
@@ -328,6 +329,7 @@ export function connect(opts: {
 
   async function send<T>(msg: Request, reqId: string, interrupted?: Promise<never>, onSent?: () => void, stopped?: () => Error | undefined): Promise<T> {
     await (interrupted ? Promise.race([ready, interrupted]) : ready);
+    if (closed) throw new Error("disconnected");
     const error = stopped?.();
     if (error) throw error;
     const socket = ws;
@@ -395,8 +397,15 @@ export function connect(opts: {
     close() {
       closed = true;
       clearTimeout(timer);
+      clearTimeout(helloTimer);
       stopWakeEvents();
-      channel?.port1.close();
+      channel?.port1?.close?.();
+      channel?.port2?.close?.();
+      queue = [];
+      head = 0;
+      streams.clear();
+      markDown();
+      markOpen();
       ws?.close();
     },
   };

@@ -411,7 +411,7 @@ export function PluginsDialog({
                     {t("session.pluginsDialog.from", { name: p.marketplaceName })}
                     {p.official && <Official />}
                   </p>
-                  {p.sourceUrl && (
+                  {p.sourceUrl && /^https?:\/\//i.test(p.sourceUrl) && (
                     <p className="min-w-0 break-all text-muted-foreground text-xs">
                       {t("session.pluginsDialog.source")}{" "}
                       <a href={p.sourceUrl} target="_blank" rel="noopener noreferrer" className="underline-offset-4 hover:text-foreground hover:underline">

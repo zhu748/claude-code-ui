@@ -6,6 +6,7 @@ import { ChevronRightIcon, FolderIcon, FolderOpenIcon, XIcon } from "lucide-reac
 import { tipMiddleClick, count, offer, tipOpenInFileManager } from "./recommendations.ts";
 import { reopenMenu } from "./rec-highlight.ts";
 import type { connect, RequestError } from "./client.ts";
+import { downloadFile } from "./download.ts";
 import { FileIcon } from "./file-icon.tsx";
 import { ancestors, dropPaths, gitMarks, moveFocus, movePaths, pathKey, repoFolders, repoIconText, repoMarks, repoOfPath, searchRows, sortEntries, typeAhead, visibleRows, type DirMark, type DirState, type Editing, type Mark, type RepoRead, type Row } from "./file-tree-model.ts";
 import { nameSelection, opErrorText, treeMenuSections, type TreeCommand, type TreeMenuEntry, type TreeTarget } from "./file-tree-menu.ts";
@@ -766,6 +767,24 @@ function FileTreeBase({
     // Right click and long press focus the row (VS Code).
     if (path !== undefined) setFocused(path);
   };
+  async function downloadEntries(entry: FsEntry) {
+    const targets = dragEntries(entry.path, picked, visibleEntries).filter((e) => !e.isDir);
+    if (!targets.length) return;
+    setOpError(undefined);
+    const errors: string[] = [];
+    for (const target of targets) {
+      setBusyPath(target.path);
+      try {
+        await downloadFile(client.request, target.path);
+      } catch (e) {
+        const err = e as RequestError;
+        errors.push(opErrorText(err.code ?? "", err.message, baseName(target.path)));
+      }
+    }
+    setBusyPath(undefined);
+    if (errors.length === 1) setOpError(errors[0]);
+    else if (errors.length > 1) setOpErr({ text: tr("files.download.error"), list: errors });
+  }
   const choose = (rel: string) => repos && setRepoChoice(repos.projectKey, rel);
   function run(id: TreeMenuEntry["id"], t: TreeTarget) {
     const path = t.kind === "root" ? cwd : t.entry.path;
@@ -792,6 +811,8 @@ function FileTreeBase({
         return void startNew(path, true);
       case "upload":
         return onChooseUpload?.(path);
+      case "download":
+        return entry && !entry.isDir && void downloadEntries(entry);
       case "open":
         return onOpen(path, { pinned: true, focusEditor: true });
       case "openTab":

@@ -13,7 +13,7 @@ import { runGit } from "../src/git-runner.ts";
 import { SideGone } from "../src/wsl-git.ts";
 import { createProjects } from "../src/projects.ts";
 import { createSettings, DEFAULTS } from "../src/settings.ts";
-import { ROUTES } from "../src/side-routes.ts";
+import { ROUTES, routeOf } from "../src/side-routes.ts";
 import { createDaemon } from "../src/server.ts";
 import { checkMessage, checkScript, createRouter, createSides, dockerExecArgs, dockerSide, parseDistros, runSide, setupMessage, setupScript, wslArgs, wslSide, type SavedSide, type SideProcess } from "../src/sides.ts";
 import { fakeQuery } from "./fake-query.ts";
@@ -1014,6 +1014,28 @@ describe.skipIf(process.platform === "win32")("docker sides", () => {
     c.ws.close();
   });
 
+  it("fs.download streams any allowed file from a side via fs.downloadRead and refuses browser fs.downloadRead", async () => {
+    const c = await client(await dport());
+    expect(await c.request({ type: "side.start", side: "docker:dev" })).toMatchObject({ type: "reply" });
+    expect(await c.request({ type: "project.open", cwd: dockRoot, side: "docker:dev" })).toMatchObject({ type: "reply" });
+    await c.request({ type: "session.list" });
+    const artifact = join(dockRoot, "report 01.bin");
+    const payload = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x41, 0x42]);
+    writeFileSync(artifact, payload);
+    expect(await c.request({ type: "fs.downloadRead", path: artifact, offset: 0, length: 4 })).toMatchObject({ type: "error", code: "bad_request" });
+    const dl = await c.request({ type: "fs.download", path: artifact });
+    expect(dl).toMatchObject({ type: "reply", result: { url: expect.stringMatching(/^\/media\/[0-9a-f]{32}\//), name: "report 01.bin", size: payload.length } });
+    const res = await fetch(`http://127.0.0.1:${await dport()}${dl.result.url}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/octet-stream");
+    expect(res.headers.get("content-disposition")).toBe(`attachment; filename*=UTF-8''${encodeURIComponent("report 01.bin")}`);
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(payload);
+    const ranged = await fetch(`http://127.0.0.1:${await dport()}${dl.result.url}`, { headers: { range: "bytes=2-5" } });
+    expect(ranged.status).toBe(206);
+    expect(Buffer.from(await ranged.arrayBuffer())).toEqual(payload.subarray(2, 6));
+    c.ws.close();
+  });
+
   it("a host project and a container project each route to their own side on a POSIX hub", async () => {
     const c = await client(await dport());
     await c.request({ type: "project.open", cwd: localRoot, side: "local" });
@@ -1409,5 +1431,14 @@ describe("git frames", () => {
     await s.start("wsl:Ubuntu");
     await expect(s.git("wsl:Ubuntu", { cwd: "/", args: [], env: {} })).rejects.toThrow("no git");
     s.close();
+  });
+
+  it("every ClientMessage type has a routing class and unknown/malformed types route by side only", () => {
+    const src = readFileSync(new URL("../../protocol/src/wire.ts", import.meta.url), "utf8");
+    const start = src.indexOf("export type ClientMessage =");
+    const body = src.slice(start, src.indexOf("\n);", start)).replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    const types = [...body.matchAll(/\{\s*type:\s*((?:"[^"]+"\s*\|?\s*)+)[;}]/g)].flatMap((m) => [...m[1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!));
+    expect(types.sort()).toEqual(Object.keys(ROUTES).sort());
+    for (const t of ["nope", undefined, 7, "__proto__", "constructor", "toString"]) expect(routeOf(t)).toEqual({ by: "named" });
   });
 });

@@ -1,9 +1,14 @@
 // What the OpenCode 1 and OpenCode 2 adapters share (ADR 0015): the daemon's MCP servers a session attaches to OpenCode (their names, which apply, their
 // timeouts), the permission cards of their tools and the wait for a running call. Only code that is the same for both versions lives here.
+import type { PermissionMode } from "@claude-ui/protocol";
 import { ASIDE_NO_WORKERS } from "./aside.ts";
 import { DAEMON_SERVER } from "./daemon-mcp.ts";
-import { MAX_WAIT_MS } from "./orchestration.ts";
 import type { SessionOpts } from "./session.ts";
+
+/** Hard ceiling for orchestration `worker_wait` (30 min); also sizes OpenCode's MCP client timeout. */
+export const MAX_WAIT_MS = 30 * 60_000;
+/** Modes the OpenCode engine accepts (re-exported by opencode-engine.ts). */
+export const OPENCODE_MODES: PermissionMode[] = ["config", "default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 
 /** The daemon's MCP servers a session attaches to OpenCode: orchestration, and `claude-ui` (daemon-mcp.ts). */
 export type McpServerKey = "orchestration" | typeof DAEMON_SERVER;

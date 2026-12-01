@@ -49,7 +49,7 @@ export function RetryRow({ retry, className }: { retry: { attempt: number; messa
       <div aria-hidden="true" data-testid="retry-countdown" className="pl-5 text-muted-foreground text-xs tabular-nums">
         {countdown}
       </div>
-      {retry.action && (
+      {retry.action && /^https?:\/\//i.test(retry.action.link) && (
         <div className="pl-5">
           <a
             href={retry.action.link}

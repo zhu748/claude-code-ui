@@ -9,7 +9,7 @@ import { syntaxHighlighting } from "@codemirror/language";
 import { LOCAL_SIDE, type FsMediaResult, type GitBlameResult, type GitRepo } from "@claude-ui/protocol";
 import { canOpenSide, externalEntries, useOpenExternal } from "./open-external-menu.ts";
 import { ContextMenu } from "@base-ui/react/context-menu";
-import { ChevronDownIcon, ChevronRightIcon, ChevronsDownUpIcon, ExternalLinkIcon, FolderInputIcon, LocateFixedIcon, Maximize2Icon, MessageSquarePlusIcon, RotateCwIcon, SquareArrowOutUpRightIcon, TextQuoteIcon, UploadIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, ChevronsDownUpIcon, DownloadIcon, ExternalLinkIcon, FolderInputIcon, LocateFixedIcon, Maximize2Icon, MessageSquarePlusIcon, RotateCwIcon, SquareArrowOutUpRightIcon, TextQuoteIcon, UploadIcon } from "lucide-react";
 import { SelectionMenu, useMenuGate } from "./selection-menu.tsx";
 import { count, tipMiddleClick } from "./recommendations.ts";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,7 @@ import { trapTab } from "./focus-trap.ts";
 import { ITEM, POPUP } from "./session-actions.tsx";
 import { openContextMenuFromKey } from "./tab-menu.ts";
 import type { connect, ConnectionStatus, RequestError } from "./client.ts";
+import { downloadFile } from "./download.ts";
 import { useT } from "./i18n.ts";
 import { matchesKey } from "./shortcuts.ts";
 import { useDark } from "./theme.ts";
@@ -36,7 +37,7 @@ import { useStableProps } from "@/lib/utils";
 import { blameBase, blameEffects } from "./blame-gutter.ts";
 import { blameEntries, type BlameEntry } from "./blame.ts";
 import { TimelinePanel } from "./timeline-panel.tsx";
-import { ListResizer, loadListWidth, saveListWidth } from "./changes-panel.tsx";
+import { ListResizer, loadListWidth, saveListWidth } from "./panel-primitives.tsx";
 import { usePanelAsk } from "./panel-ask.ts";
 import { FilePageFrame } from "./artifact-preview.tsx";
 import { fileSize, isDirty, isHtml, isMarkdown, loadMdView, mediaKind, pin, entryMention, saveMdView, type MdView } from "./files.ts";
@@ -164,8 +165,10 @@ export function FilesPanel({
   const openExt = useOpenExternal();
   const external = !side || canOpenSide(side) ? openExt : undefined;
   const [own] = useState(() => (editors ? undefined : createEditorStore(() => client)));
+  useEffect(() => () => own?.dispose(), [own]);
   const store = (editors ?? own)!;
   const { tabs, activePath, recent, gitNudge, error, loading } = useEditorStore(store);
+  const [downloadErr, setDownloadErr] = useState<string>();
   const [treeKey, setTreeKey] = useState(0);
   const [filtering, setFiltering] = useState(false);
   const tree = useRef<FileTreeHandle>(undefined);
@@ -277,13 +280,25 @@ export function FilesPanel({
   const toggleTree = () => (wide ? onToggleTree() : setDrawer((d) => !d));
 
   /** Breadcrumb folder: show the tree, then reveal the folder in it. */
+  const pendingReveal = useRef<{ dir: string; isDir: boolean }>(undefined);
   function revealFolder(dir: string, isDir = true) {
     if (!wide) {
       folderReveal.current = true;
       setDrawer(true);
     } else if (!showTree) onToggleTree();
-    requestAnimationFrame(() => void tree.current?.reveal(dir, true, isDir));
+    if (treeShown && tree.current) {
+      pendingReveal.current = undefined;
+      requestAnimationFrame(() => void tree.current?.reveal(dir, true, isDir));
+    } else {
+      pendingReveal.current = { dir, isDir };
+    }
   }
+  useEffect(() => {
+    const p = pendingReveal.current;
+    if (!p || !treeShown || !tree.current) return;
+    pendingReveal.current = undefined;
+    requestAnimationFrame(() => void tree.current?.reveal(p.dir, true, p.isDir));
+  }, [treeShown]);
   // Reveal in Files (GH-399): the tree shows the file of a tab.
   useEffect(() => {
     if (!revealPath) return;
@@ -405,7 +420,7 @@ export function FilesPanel({
         {headerEnd}
       </div>
       {queue && visible && <WorkspaceUploadProgress queue={queue} cwd={cwd} side={side ?? LOCAL_SIDE} connected={status === "connected"} onReveal={(path) => revealFolder(path, false)} />}
-      {error && <p className="px-2 py-1 text-destructive text-xs">{error}</p>}
+      {(downloadErr ?? error) && <p className="px-2 py-1 text-destructive text-xs">{downloadErr ?? error}</p>}
       <div className={cn("relative flex min-h-0 flex-1", empty && treeShown ? "flex-col" : "flex-row")}>
       {wide && treeShown && (
         <div
@@ -503,6 +518,16 @@ export function FilesPanel({
                           </ContextMenu.Item>
                         </>
                       )}
+                      <ContextMenu.Item
+                        className={ITEM}
+                        data-testid="editor-tab-menu-download"
+                        onClick={() => {
+                          setDownloadErr(undefined);
+                          void downloadFile(client.request, p).catch((e: Error) => setDownloadErr(e.message));
+                        }}
+                      >
+                        {tr("files.menu.download")}
+                      </ContextMenu.Item>
                       {external &&
                         externalEntries({ isDir: false, editors: external.editors, local: !side || side === LOCAL_SIDE }).map((x) => (
                           <ContextMenu.Item key={x.id} className={ITEM} data-testid={`editor-tab-menu-${x.testId}`} title={x.title} onClick={() => external.run(p, x.how, cwd)}>
@@ -606,6 +631,8 @@ export function FileEditor({
   const [annotate, setAnnotate] = useState(false);
   const [blame, setBlame] = useState<{ path: string; entries: BlameEntry[] }>();
   const [annotateNotice, setAnnotateNotice] = useState<string>();
+  const [downloadErr, setDownloadErr] = useState<string>();
+  useEffect(() => setDownloadErr(undefined), [path]);
   const repo = onOpenCommit && repos?.list ? repoOfPath(path, repos.list, cwd) : undefined;
   // GH-722: the palette's Annotate (Blame) toggles it for the file the asking editor shows.
   usePanelAsk("annotate", (a) => {
@@ -639,6 +666,15 @@ export function FileEditor({
   }, [annotate, path, active?.mtime, top, rel, text]);
   if (!active) return null;
   const { save, update } = store;
+  const handleDownload = () => {
+    setDownloadErr(undefined);
+    void downloadFile(client.request, path).catch((e: Error) => setDownloadErr(e.message));
+  };
+  const downloadButton = (
+    <Button size="icon-sm" variant="ghost" onClick={handleDownload} title={tr("files.download.button")} aria-label={tr("files.download.button")} className="max-md:size-11 pointer-coarse:size-11" data-testid="editor-download">
+      <DownloadIcon />
+    </Button>
+  );
   const placeHeader = place && (
     <div className="flex min-h-10 shrink-0 items-center justify-end border-b px-3 py-1" data-testid="file-path-header">
       {place}
@@ -673,11 +709,16 @@ export function FileEditor({
           <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1 text-xs" data-testid="file-path-header">
             {htmlToggle}
             <span className="flex-1" />
+            {downloadButton}
             {place}
           </div>
         ) : (
-          placeHeader
+          <div className="flex min-h-10 shrink-0 items-center justify-end gap-1 border-b px-3 py-1" data-testid="file-path-header">
+            {downloadButton}
+            {place}
+          </div>
         )}
+        {downloadErr && <p role="alert" className="border-b px-2 py-1 text-destructive text-xs" data-testid="editor-download-error">{downloadErr}</p>}
         {htmlFrame}
         {!htmlPreview && (
           <div className="m-auto flex max-w-full flex-col items-center gap-1 p-4 text-center" data-testid="file-notice" role="status">
@@ -687,6 +728,9 @@ export function FileEditor({
             </div>
             <span className="text-foreground text-sm">{active.notice}</span>
             {active.noticeHint && <span className="text-muted-foreground text-xs">{active.noticeHint}</span>}
+            <Button size="xs" variant="outline" className="mt-2 max-md:h-11 pointer-coarse:h-11" onClick={handleDownload} data-testid="file-notice-download">
+              <DownloadIcon /> {tr("files.download.button")}
+            </Button>
           </div>
         )}
       </>
@@ -705,11 +749,12 @@ export function FileEditor({
         </div>
       )}
       {active.error && <p className="border-b px-2 py-1 text-destructive text-xs">{active.error}</p>}
+      {downloadErr && <p role="alert" className="border-b px-2 py-1 text-destructive text-xs" data-testid="editor-download-error">{downloadErr}</p>}
       {draftsNotKept && <p className="border-b px-2 py-1 text-destructive text-xs">{tr("files.panel.draftsNotKept")}</p>}
       {active.media ? (
         <>
           {placeHeader}
-          <MediaView key={active.media.url} path={path} media={active.media} onShowSource={mediaKind(path) === "svg" ? () => void store.switchView(path, true) : undefined} />
+          <MediaView key={active.media.url} path={path} media={active.media} onShowSource={mediaKind(path) === "svg" ? () => void store.switchView(path, true) : undefined} onDownload={handleDownload} />
         </>
       ) : (
         <>
@@ -746,6 +791,7 @@ export function FileEditor({
             <Button size="xs" className="max-md:h-11 pointer-coarse:h-11" disabled={!isDirty(active) || !!active.conflict} onClick={() => void save(path)} data-testid="editor-save">
               {tr("files.panel.save")}
             </Button>
+            {downloadButton}
             {place}
           </div>
           {annotateNotice && (

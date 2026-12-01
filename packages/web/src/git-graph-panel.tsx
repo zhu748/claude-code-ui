@@ -7,7 +7,7 @@ import { ArchiveIcon, ArrowLeftIcon, CloudDownloadIcon, GitCommitHorizontalIcon,
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { connect, RequestError } from "./client.ts";
-import { KindBadge, ListResizer, loadListWidth, saveListWidth, StatsText, useNarrow } from "./changes-panel.tsx";
+import { KindBadge, ListResizer, loadListWidth, saveListWidth, StatsText, useNarrow } from "./panel-primitives.tsx";
 import { FileIcon } from "./file-icon.tsx";
 import { pathKey } from "./file-tree-model.ts";
 import { repoRoot } from "./diff-mode.ts";

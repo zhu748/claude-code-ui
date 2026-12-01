@@ -1,10 +1,13 @@
 // The permission tier of a request (docs/spec.md "Permission tiers"): the Focus page offers Always allow and a notification card
 // offers Allow once / Deny inline only for `low`. No coordinator settles a request (GH-835). Unknown -> high. Any error -> high.
-import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { foreignPointer } from "./remote-path.ts";
 import { gitReadOnly, repoSafety, repoSafetyAsync, type RepoSafety } from "./git-readonly.ts";
+import { denied, deniedName, deniedRead, dotdot, gitControl, mainCheckoutOf, readPathLow } from "./risk-paths.ts";
 import { sharedLinks, under } from "./shared-dirs.ts";
+
+export { denied, deniedName, deniedRead, gitControl, mainCheckoutOf };
 
 export type Tier = "low" | "high";
 export type TierContext = {
@@ -23,56 +26,6 @@ export type TierContext = {
 /** Read-only tools and the input field holding their path (absent field = the cwd for Glob; Grep needs one). */
 const READ_FIELD: Record<string, string> = { Read: "file_path", NotebookRead: "notebook_path", LS: "path", Glob: "path", Grep: "path" };
 const WRITE_FIELD: Record<string, string> = { Edit: "file_path", Write: "file_path", NotebookEdit: "notebook_path" };
-/** Agent config, git internals (hooks, core.fsmonitor), editor tasks, secrets: high at any depth, any case. */
-const DENY_DIRS = new Set([".git", ".claude", ".vscode", ".idea"]);
-// HEAD, packed-refs, commondir, gitdir: git repo control files; with objects/ and refs/ they make a folder a repo for a later git command.
-const DENY_NAMES = new Set([".mcp.json", "claude.md", "claude.local.md", "agents.md", ".envrc", ".npmrc", "head", "packed-refs", "commondir", "gitdir", "token", "vapid.json", "push-subscriptions.json"]);
-// token, vapid.json, push-subscriptions.json: the daemon config folder (a test daemon with XDG_CONFIG_HOME in a scratch folder): its token controls the daemon, and WebSearch (low) could carry a read secret out.
-const GIT_LAYOUT = new Set(["head", "packed-refs", "commondir", "gitdir"]);
-/** Agent docs: readable although `.claude` and `claude.md` / `agents.md` are denied (reads only, GH-163). */
-const AGENT_DOCS = new Set(["claude.md", "agents.md"]);
-/** Windows/macOS aliasing: NTFS streams (a:b), 8.3 names (PROGRA~1), trailing dot or space, HFS+ ignorable code points. */
-const aliased = (seg: string) => /[:~]|[. ]$|\p{Default_Ignorable_Code_Point}/u.test(seg.toLowerCase());
-/** The name rules without the aliasing ones. */
-export const deniedName = (seg: string, revision = false) => {
-  const s = seg.toLowerCase();
-  // `revision`: a git revision token, where HEAD is the usual name (those four names matter for writes: a bare repo layout).
-  return DENY_DIRS.has(s) || (DENY_NAMES.has(s) && !(revision && GIT_LAYOUT.has(s))) || s.startsWith(".env") || s.endsWith(".pem") || s.endsWith(".key");
-};
-export const denied = (seg: string) => deniedName(seg) || aliased(seg);
-/**
- * Reads: `.claude/skills/**` below a root (those first two segments) and CLAUDE.md / AGENTS.md as the last segment are agent
- * docs; every other segment, and the aliasing rules for every segment, hold as for writes. `nameOnly`: skip the aliasing
- * rules (a git revision such as HEAD~1 is not a path).
- */
-export function deniedRead(segs: string[], nameOnly = false): boolean {
-  const skills = segs[0]?.toLowerCase() === ".claude" && segs[1]?.toLowerCase() === "skills";
-  return segs.some((seg, i) => {
-    const exempt = (skills && i < 2) || (i === segs.length - 1 && AGENT_DOCS.has(seg.toLowerCase()));
-    return exempt ? !nameOnly && aliased(seg) : nameOnly ? deniedName(seg, true) : denied(seg);
-  });
-}
-
-/**
- * `<main>` when the real cwd is `<main>/.claude/worktrees/<name>`, `<main>/.git` is a directory and the cwd's `.git` file points
- * into `<main>/.git/worktrees/` (the layout the daemon creates). The `.git` file is not low-writable, so a worker cannot forge it.
- * Any throw is the caller's: tier() turns it into high.
- */
-export function mainCheckoutOf(cwd: string): string | undefined {
-  const real = realpathSync(cwd);
-  const wt = dirname(real);
-  if (basename(wt).toLowerCase() !== "worktrees" || basename(dirname(wt)).toLowerCase() !== ".claude") return;
-  const main = dirname(dirname(wt));
-  if (!lstatSync(join(main, ".git"), { throwIfNoEntry: false })?.isDirectory()) return;
-  const dotGit = lstatSync(join(real, ".git"), { throwIfNoEntry: false });
-  if (!dotGit?.isFile() || dotGit.size > 4096) return;
-  const m = /^gitdir: (.+?)\s*$/m.exec(readFileSync(join(real, ".git"), "utf8"));
-  if (!m) return;
-  if (foreignPointer(m[1]!, real)) return;
-  const rel = relative(realpathSync(join(main, ".git", "worktrees")), realpathSync(resolve(real, m[1]!)));
-  return rel && !rel.startsWith("..") && !isAbsolute(rel) && !rel.includes(sep) ? main : undefined;
-}
-const dotdot = (p: string) => p.split(/[/\\]/).includes("..");
 
 /**
  * Inside the real cwd (symlinks resolved, a missing tail resolved through its nearest existing ancestor) and not denied.
@@ -81,6 +34,7 @@ const dotdot = (p: string) => p.split(/[/\\]/).includes("..");
  * A `~` path is never expanded here: its first segment holds `~`, which the deny rule refuses.
  */
 export function pathLow(p: unknown, cwd: string, write: boolean, cwdOk = !write, roots: string[] = [cwd], safety?: RepoSafety): boolean {
+  if (!write) return readPathLow(p, cwd, cwdOk, roots);
   if (typeof p !== "string" || !p || p.includes("\0") || dotdot(p)) return false;
   // A UNC or device path would reach the network (NTLM) in the lstat below: high without a file call.
   if (foreignPointer(p, cwd)) return false;
@@ -94,11 +48,10 @@ export function pathLow(p: unknown, cwd: string, write: boolean, cwdOk = !write,
   }
   // Throws on a dangling symlink: caught by tier() -> high.
   const real = join(realpathSync(base), ...rest);
-  // Reads may lie in more than one root (the cwd, then the main checkout); the first root that holds the path decides. Writes: the
-  // cwd, then the shared folders of a worker (shared-dirs.ts): its scratch files in the main checkout, never a tracked folder.
+  // Writes: the cwd, then the shared folders of a worker (shared-dirs.ts): its scratch files in the main checkout, never a tracked folder.
   let facts = safety;
-  const links = write ? sharedLinks(cwd) : [];
-  for (const root of write ? [cwd, ...links.map((d) => d.real)] : roots) {
+  const links = sharedLinks(cwd);
+  for (const root of [cwd, ...links.map((d) => d.real)]) {
     const realRoot = realpathSync(root);
     const link = links.find((d) => d.real === root);
     if (link) {
@@ -113,8 +66,7 @@ export function pathLow(p: unknown, cwd: string, write: boolean, cwdOk = !write,
     const raw = relative(root, target);
     const rawSegs = raw.startsWith("..") || isAbsolute(raw) ? [] : raw.split(sep);
     const segs0 = rel.split(sep);
-    if (write ? [...rel.split(sep), ...rawSegs].some(denied) : deniedRead(rel.split(sep)) || (rawSegs.length > 0 && deniedRead(rawSegs))) return false;
-    if (!write) return !(isDir(real) && treeHasDenied(real));
+    if ([...segs0, ...rawSegs].some(denied)) return false;
     // A repo layout: `config` next to HEAD, objects or refs, or objects/refs next to a `config` (in either order the config
     // would be repo config: core.fsmonitor, diff.external run on a later git command the user approves).
     // Git's control files and hook folders by name, at any depth (a submodule's `sub/.husky/_` too); then no Write is low in a
@@ -135,29 +87,6 @@ export function pathLow(p: unknown, cwd: string, write: boolean, cwdOk = !write,
   }
   return false;
 }
-
-const isDir = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
-const TREE_LIMIT = 3000;
-/** Whether the folder holds (below it) an entry on the deny list, or too many to look: a Grep of it would read those files. */
-function treeHasDenied(dir: string): boolean {
-  let seen = 0;
-  const walk = (d: string): boolean => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
-      if (++seen > TREE_LIMIT || deniedName(e.name, true) && !AGENT_DOCS.has(e.name.toLowerCase())) return true;
-      if (e.isDirectory() && walk(join(d, e.name))) return true;
-    }
-    return false;
-  };
-  return walk(dir);
-}
-/**
- * Git's own control files and hook folders, by name at any depth: .gitmodules, .gitattributes, .gitconfig, .gitignore, .githooks*,
- * .husky*, hooks, .lfsconfig. `.github` and `.gitlab*` hold CI files, not git's: a push (high) is what runs them.
- */
-export const gitControl = (seg: string) => {
-  const g = seg.toLowerCase();
-  return g === "hooks" || g.startsWith(".husky") || g === ".lfsconfig" || (g.startsWith(".git") && g !== ".github" && !g.startsWith(".gitlab"));
-};
 /** Whether a Write must be high because git could run it: the repository is not plain (repoSafety), or its config names the path. */
 function gitRunsIt(real: string, cwd: string, safety?: RepoSafety): boolean {
   const s = safety ?? repoSafety(cwd);

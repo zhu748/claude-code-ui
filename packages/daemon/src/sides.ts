@@ -291,7 +291,7 @@ function bundleScript(source: string, key: string, mode: SideSetup, b: SideBundl
     '  rm -rf "$new/b"',
     ...finishLines(!b.nodeDir),
     "fi",
-    'rm -f "$src" 2>/dev/null',
+    'rm -f "$src" 2>/dev/null; case "$src" in */claude-ui-side.*/*) rmdir "$(dirname "$src")" 2>/dev/null || true ;; esac',
     ...runDocker(runArgs),
   ].join("\n");
 }
@@ -1224,6 +1224,9 @@ export function createSides(opts: {
               sides.delete(id);
               dynamic.delete(id);
               autoTried.delete(id);
+              for (const [sid, owner] of sessionSide) if (owner === id) sessionSide.delete(sid);
+              for (const [tid, owner] of terminalSide) if (owner === id) terminalSide.delete(tid);
+              for (const [cwd, owner] of cwdSide) if (owner === id) cwdSide.delete(cwd);
               diff = true;
             }
           if (diff) changed();
@@ -1395,6 +1398,7 @@ export function createRouter(opts: {
   lookupTimeoutMs?: number;
   media?: (id: string, msg: Extract<ClientMessage, { type: "fs.media" }>, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
   attachment?: (id: string, msg: Extract<ClientMessage, { type: "attachments.download" }>, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
+  download?: (id: string, msg: Extract<ClientMessage, { type: "fs.download" }>, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
   /** artifact.preview of a side's session: the hub forwards it, issues its own URL for the side's page and streams the bytes (server.ts sidePage); `call` asks that side. Absent: refused with side_unsupported. */
   page?: (id: string, msg: ClientMessage, call: (m: ClientMessage) => Promise<ServerMessage>) => Promise<ServerMessage>;
   /** The browser's list reply: a delta against the `since` version when the daemon holds it (server.ts listVersions, GH-767). Absent: the whole list. Only for a request with `since` (a string, empty for the first one). The lists the router asks of the sides and of the local daemon carry no `since`. */
@@ -1485,8 +1489,12 @@ export function createRouter(opts: {
     // The browser's connection has the Hub's identity and epoch (GH-771); a side's hello would replace it.
     if (m.type === "daemon_hello") return;
     if (m.type === "opencode.providersChanged" || (m.type === "config.changed" && m.kind === "models")) return send({ ...m, side: id });
+    if (m.type === "terminal.exit" && sides.terminalSide.get(m.terminalId) === id) sides.terminalSide.delete(m.terminalId);
     // A side deletes its own sessions from the list only.
-    if (m.type === "sessions.changed" && m.deleted !== undefined && sides.sessionSide.get(m.deleted) !== id) return send({ type: "sessions.changed" });
+    if (m.type === "sessions.changed" && m.deleted !== undefined) {
+      if (sides.sessionSide.get(m.deleted) !== id) return send({ type: "sessions.changed" });
+      sides.sessionSide.delete(m.deleted);
+    }
     send(m);
   };
   const router: Router = {
@@ -1817,6 +1825,9 @@ export function createRouter(opts: {
           case "attachment":
             if (!opts.attachment) return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: "Attachment downloads are unavailable on this connection." });
             return send(await opts.attachment(id, rest as Extract<ClientMessage, { type: "attachments.download" }>, (m) => sideCall(id, m, opts.mediaTimeoutMs ?? MEDIA_PIECE_TIMEOUT_MS)));
+          case "download":
+            if (!opts.download) return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: `File downloads are not available for files in ${kindName(id)}` });
+            return send(await opts.download(id, rest as Extract<ClientMessage, { type: "fs.download" }>, (m) => sideCall(id, m, opts.mediaTimeoutMs ?? MEDIA_PIECE_TIMEOUT_MS)));
           case "page":
             if (!opts.page) return send({ type: "error", reqId: msg.reqId, code: "side_unsupported", message: `Preview is not available for sessions in ${kindName(id)}` });
             return send(await opts.page(id, rest as ClientMessage, (m) => sideCall(id, m, opts.mediaTimeoutMs ?? MEDIA_PIECE_TIMEOUT_MS)));

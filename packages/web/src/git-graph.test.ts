@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import { emptyGraph, layoutPage } from "./git-graph.ts";
+import { noteRefs, refsOf, subscribeRefs } from "./git-refs.ts";
+import { blameEntries } from "./blame.ts";
+import type { connect } from "./client.ts";
+import { dismissRemoteResult, forgetRemoteOps, remoteOpOf, runRemoteOp } from "./git-remote-ops.ts";
 
 const c = (hash: string, ...parents: string[]) => ({ hash, parents });
 const shape = (commits: ReturnType<typeof c>[]) => layoutPage(commits, emptyGraph()).rows.map((r) => ({ col: r.col, color: r.color, input: r.input.map((l) => l.hash), output: r.output.map((l) => l.hash) }));
@@ -94,5 +98,103 @@ describe("layoutPage", () => {
         row.input.forEach((l, i) => expect(row.through[i]).toBe(l.hash === commits[n]!.hash ? -1 : row.output.indexOf(l)));
       });
     }
+  });
+});
+
+describe("git-refs", () => {
+  describe("git-refs", () => {
+    it("noteRefs notifies subscribers only when the stamp of that folder changes; undefined is ignored", () => {
+      const cwd = "/refs-test";
+      let n = 0;
+      const off = subscribeRefs(() => n++);
+      noteRefs(cwd, undefined);
+      expect([refsOf(cwd), n]).toEqual([undefined, 0]);
+      noteRefs(cwd, "a");
+      expect([refsOf(cwd), n]).toEqual(["a", 1]);
+      noteRefs(cwd, "a");
+      noteRefs(cwd, undefined);
+      expect([refsOf(cwd), n]).toEqual(["a", 1]);
+      noteRefs(cwd, "b");
+      expect([refsOf(cwd), n]).toEqual(["b", 2]);
+      off();
+      noteRefs(cwd, "c");
+      expect(n).toBe(2);
+    });
+  });
+});
+
+describe("blame", () => {
+  const A = "a".repeat(40);
+  const B = "b".repeat(40);
+  const blame = { commits: { [A]: { author: "Ann", time: 1700000000, summary: "first" }, [B]: { author: "Bob", time: 1700100000, summary: "second" } }, lines: [A, A, null, B] };
+
+  describe("blameEntries", () => {
+    it("labels the first line of each run only", () => {
+      const e = blameEntries(blame, 4);
+      expect(e.map((x) => x.hash)).toEqual([A, A, null, B]);
+      expect(e[0]!.label).toMatch(/^aaaaaaa .+ Ann$/);
+      expect(e[1]!.label).toBe("");
+      expect(e[2]!.label).toBe("not committed");
+      expect(e[3]!.label).toMatch(/^bbbbbbb .+ Bob$/);
+      expect(e[0]!.aria).toMatch(/^Commit aaaaaaa by Ann, /);
+      expect(e[2]!.aria).toBe("Not committed");
+    });
+    it("lines past the blame (the empty last line, lines typed after it) have no entry", () => {
+      expect(blameEntries(blame, 6).map((x) => x.hash)).toEqual([A, A, null, B]);
+      expect(blameEntries(blame, 2)).toHaveLength(2);
+    });
+    it("untracked: every line not committed", () => {
+      const e = blameEntries({ commits: {}, lines: [], untracked: true }, 3);
+      expect(e.map((x) => x.hash)).toEqual([null, null, null]);
+      expect(e.map((x) => x.label)).toEqual(["not committed", "", ""]);
+    });
+  });
+});
+
+describe("git-remote-ops", () => {
+  afterEach(forgetRemoteOps);
+  type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+  function fake() {
+    const sent: { type: string; cwd: string }[] = [];
+    const pending: Pending[] = [];
+    const request = vi.fn((m: { type: string; cwd: string }) => {
+      sent.push(m);
+      return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    });
+    return { client: { request } as unknown as ReturnType<typeof connect>, sent, pending };
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const read = remoteOpOf;
+
+  it("runRemoteOp refuses a second op for the same repository and allows another repository", () => {
+    const f = fake();
+    expect(runRemoteOp(f.client, { type: "git.fetch", cwd: "/p" }, "done", "run")).toBe(true);
+    expect(runRemoteOp(f.client, { type: "git.fetch", cwd: "/p" }, "done", "run")).toBe(false);
+    expect(runRemoteOp(f.client, { type: "git.fetch", cwd: "/p/lib" }, "done", "run")).toBe(true);
+    expect(f.sent.map((m) => m.cwd)).toEqual(["/p", "/p/lib"]);
+    expect(read("/p").running).toBe("run");
+  });
+
+  it("a success notes the refs stamp under the repository path and sets the result", async () => {
+    const f = fake();
+    runRemoteOp(f.client, { type: "git.fetch", cwd: "/ops-a" }, "Fetched", "Fetching");
+    f.pending[0]!.resolve({ remote: { output: "out", refs: "s9" } });
+    await flush();
+    expect(refsOf("/ops-a")).toBe("s9");
+    expect(refsOf("/ops-b")).toBeUndefined();
+    expect(read("/ops-a")).toEqual({ running: undefined, result: { ok: true, text: "Fetched", output: "out" }, settled: 1 });
+  });
+
+  it("a failure keeps git's message; Dismiss clears only that repository", async () => {
+    const f = fake();
+    runRemoteOp(f.client, { type: "git.fetch", cwd: "/a" }, "d", "r");
+    runRemoteOp(f.client, { type: "git.fetch", cwd: "/b" }, "d", "r");
+    f.pending[0]!.reject({ message: "boom" });
+    f.pending[1]!.resolve({ remote: { output: "", refs: null } });
+    await flush();
+    expect(read("/a").result).toEqual({ ok: false, text: "boom" });
+    dismissRemoteResult("/a");
+    expect(read("/a").result).toBeUndefined();
+    expect(read("/b").result?.ok).toBe(true);
   });
 });

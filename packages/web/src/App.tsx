@@ -55,9 +55,9 @@ import type {
 } from "@claude-ui/protocol";
 import { rawItems } from "./transfer.ts";
 import { ALL_CAPABILITIES, capabilitiesOf, DEFAULT_ENGINE, engineCapabilities, engineOf, ENGINES, LOCAL_SIDE, isAttention, isPromptImage, MAX_PROMPT_IMAGE_BYTES, MAX_UPLOAD_BYTES, MEDIA_INLINE_MAX, ORCHESTRATION_KEEPWARM, ORCHESTRATION_NOTICE, PERMISSION_MODES, permissionModesFor, quickCompactOf, SESSION_MODES, type AsideOpenResult, type QuickCompactResult, type FsReadResult, type SearchHit, type SettingsResult, type ShellOutputResult, type UpdateCheckResult } from "@claude-ui/protocol";
-import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorBoundary } from "./error-boundary.tsx";
 import { SessionSkeleton, SkeletonComposer, SkeletonHeader } from "./session-skeleton.tsx";
 import { showsSkeleton } from "./session-loading.ts";
 import { usePhone } from "./lib/use-narrow.ts";
@@ -92,12 +92,10 @@ import { checkError, nextUpdate, undismissUpdate, UpdateToast, type UpdateInfo }
 import { StaleToast } from "./stale-toast.tsx";
 import { NotificationStack, useNotifications, type CardItem } from "./notifications.tsx";
 import { cardText, describeCard, IN_APP_EVENT, loadInApp, type Card } from "./notify.ts";
-import { VisualizeContext, VisualizeReadContext } from "./visualize-block.tsx";
-import { addonCommandOf, commandRows, AddonApiContext, AddonCommandContext, AddonStatusContext, AddonsContext, EMPTY_ADDONS, enabledAddons, logAllowed, useAddonLog, paneIdsOf, paneTitlesOf, addonViewOf, type AddonApi, type AddonsListResult, type AddonsState } from "./addons.ts";
-import { AddonBands, AddonFrame, type AddonHandle } from "./addon-frame.tsx";
+import { VisualizeContext, VisualizeReadContext } from "./visualize-context.ts";
+import { addonCommandOf, commandRows, AddonApiContext, AddonCommandContext, AddonStatusContext, AddonsContext, EMPTY_ADDONS, enabledAddons, logAllowed, useAddonLog, paneIdsOf, paneTitlesOf, addonViewOf, type AddonApi, type AddonHandle, type AddonsListResult, type AddonsState } from "./addons.ts";
 import { addonThemes } from "./themes.ts";
 import { Backdrop } from "./backdrop.tsx";
-import { AddonEffects } from "./addon-effects.tsx";
 import { reopenMenu, sessionRow } from "./rec-highlight.ts";
 import { QuickCompactCard, QuickCompactSourceContext } from "./quick-compact-card.tsx";
 import { SlotsProvider, useThinkingPhrase } from "./slots.tsx";
@@ -145,10 +143,8 @@ import { VirtualTimeline } from "./virtual-timeline.tsx";
 import { useSendMode } from "./send-mode.ts";
 import { loadSignalOnly, saveSignalOnly, signalItems, useSignalOnly, type SignalItem } from "./signal.ts";
 import { FoldRow } from "./signal-fold.tsx";
-import { FocusPage, FocusRow, useNow } from "./focus-page.tsx";
+import { FocusRow, useNow } from "./focus-row.tsx";
 import { RetryRow } from "./retry-row.tsx";
-import { AsideAsk } from "./aside-ask.tsx";
-import { AsidePopup } from "./aside-popup.tsx";
 import { isClearCommand } from "./clear.ts";
 import { asideItem, clampRect, defaultRect, raise, setMinimized, type AsideState } from "./aside.ts";
 import { phaseOf, useJustFinished, useRootLifecycle } from "./lifecycle.ts";
@@ -167,30 +163,25 @@ import { repoProjectKey, setRepoChoice, type RepoList } from "./repo-choice.ts";
 import { focusCommit } from "./graph-focus.ts";
 import { sessionDiffChoice } from "./diff-mode.ts";
 import { sessionChanges } from "./changes.ts";
-import { QuickOpen, quickOpenLabel } from "./quick-open.tsx";
 import type { FindQuery, FindReplace } from "./find-in-files.tsx";
 import { selectionQuery } from "./find-in-files.ts";
-import { CommandPalette } from "./palette.tsx";
 import { appCommands, shortcutFor } from "./app-commands.ts";
-import { shownPrompt } from "./config-dialog.tsx";
+import { shownPrompt } from "./shown-prompt.ts";
 import { autoChapter, decideFirstUse, finishRun, GUIDE_KEY, isVisible, loadGuide, parseGuide, restartGuide, saveGuide, settled, skipGuide, wasFreshBrowser, withStep, type ChapterId, type GuideHost, type GuideState } from "./guide.ts";
 import { chaptersOf, stepById, stepsFor } from "./guide-steps.ts";
-import { GuideTour } from "./guide-tour.tsx";
-import { keyText, matchesKey, withKey } from "./shortcuts.ts";
+import { IS_MAC, keyText, matchesKey, withKey } from "./shortcuts.ts";
 import { specOf, useKeymap } from "./keymap.ts";
 import { LEADER_MS, PREFIX_KEYS, leaderStep } from "./leader.ts";
 import { KeyTips } from "./key-tip.tsx";
 import { markKeyUsed, resetAllKeyTips } from "./key-tips.ts";
-import { ShortcutsDialog } from "./shortcuts-dialog.tsx";
 import { isImeKey } from "./ime.ts";
 import { WorkspaceUploads } from "./workspace-uploads.tsx";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger } from "@/components/ui/select";
-import { LabelDialog } from "./label-dialog.tsx";
 import { accountScopeOf, draftStart, lastUsedOf, overridesOf, overridesRequest, sideOfCwd } from "./project-settings.ts";
 import { applySettingsChanged, fromSettingsGet, publishSettings, type SettingsView } from "./settings-projection.ts";
 import { projectLabel, saveLabel, useLabels } from "./labels.ts";
 import { ENGINE_ICON, ENGINE_NAME, EngineTag } from "./engine-tag.tsx";
-import { BackButton, BackPanel, BackReminderCards, BriefRow } from "./back-panel.tsx";
+import { BackButton } from "./back-controls.tsx";
 import { briefTag, foldBriefTurns, markFields, markOf, staleTurns, useBack } from "./back-marks.ts";
 import { ProjectPicker } from "./project-picker.tsx";
 import { SideBadge, SideLabel, SideState, sideLookup } from "./sides.tsx";
@@ -202,7 +193,6 @@ import { loadTabCompact, loadTabGrouping, saveTabCompact, saveTabGrouping, tabGr
 import { type Area, type DockArea, type DockSide, PANE_IDS, canMain, type PaneId, activePane, areaOf, flipSide, isAddonPane, loadLayout, loadPaneTabs, movePane, paneLabel, paneTabText, rememberPane, resetLayout, saveLayout, saveTerminalDock, setAddonPaneTitles, useLayout, useMinWidth, withPane, withPanes } from "./layout.ts";
 import { DialogFallback, OnFirstOpen, PaneFallback } from "./lazy-dialog.tsx";
 import type { AttachmentManagerActions } from "./attachment-manager.tsx";
-import { PlanPane } from "./plan-pane.tsx";
 import { PER_CWD, artifactRef, identityOf, isItem, isPaneRef, kindOf, ownerOf, paneTabFor, paneTabTitle, parseRef, partIdOf, pathOf, refOf } from "./pane-ref.ts";
 import { type DockedCommand, type DockedSession, DOCKED_DRAG_TYPE, DockHeader, DropStrip, useAreaDrop, type DropAt, droppedPane, isPaneDrag, PANE_DRAG_TYPE, PaneSlot, usePaneHosts } from "./dock-area.tsx";
 import { type Drag, type DropCtx, type MainDrop, dockDrop, mainDrop } from "./pane-drop.ts";
@@ -231,6 +221,7 @@ type PanelTarget = { key: string; cwd: string; sessionId?: string };
 // The active tab lives in the URL hash, so a reload reopens it.
 const hashTab = () => tabFromHash(location.hash);
 const card = "flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border bg-card shadow-raised";
+const quickOpenLabel = () => tt("app.quickOpen.searchKey", { key: `${IS_MAC ? "⌘" : "Ctrl+"}P` });
 // xterm (~300 KB) loads with the first opened terminal panel, not with the app.
 // Dialogs and panels load on first use: the entry chunk stays small (GH-775).
 const McpDialog = lazy(() => import("./mcp-dialog.tsx").then((x) => ({ default: x.McpDialog })));
@@ -256,6 +247,31 @@ const ChangesPanel = lazy(() => import("./changes-panel.tsx").then((x) => ({ def
 const GraphTab = lazy(() => import("./graph-tab.tsx").then((m) => ({ default: m.GraphTab })));
 const GraphPane = lazy(() => import("./git-graph-panel.tsx").then((m) => ({ default: m.GraphPane })));
 const TerminalPanel = lazy(() => import("./terminal-panel.tsx").then((m) => ({ default: m.TerminalPanel })));
+const SubagentConversation = lazy(() => import("./subagent-conversation.tsx").then((m) => ({ default: m.SubagentConversation })));
+const CommandPalette = lazy(() => import("./palette.tsx").then((m) => ({ default: m.CommandPalette })));
+const QuickOpen = lazy(() => import("./quick-open.tsx").then((m) => ({ default: m.QuickOpen })));
+const GuideTour = lazy(() => import("./guide-tour.tsx").then((m) => ({ default: m.GuideTour })));
+const ShortcutsDialog = lazy(() => import("./shortcuts-dialog.tsx").then((m) => ({ default: m.ShortcutsDialog })));
+const LabelDialog = lazy(() => import("./label-dialog.tsx").then((m) => ({ default: m.LabelDialog })));
+const FocusPage = lazy(() => import("./focus-page.tsx").then((m) => ({ default: m.FocusPage })));
+const BackPanel = lazy(() => import("./back-panel.tsx").then((m) => ({ default: m.BackPanel })));
+const BackReminderCards = lazy(() => import("./back-panel.tsx").then((m) => ({ default: m.BackReminderCards })));
+const BriefRow = lazy(() => import("./back-panel.tsx").then((m) => ({ default: m.BriefRow })));
+const AsidePopup = lazy(() => import("./aside-popup.tsx").then((m) => ({ default: m.AsidePopup })));
+const AsideAsk = lazy(() => import("./aside-ask.tsx").then((m) => ({ default: m.AsideAsk })));
+const PlanPane = lazy(() => import("./plan-pane.tsx").then((m) => ({ default: m.PlanPane })));
+const AddonFrame = lazy(() => import("./addon-frame.tsx").then((m) => ({ default: m.AddonFrame })));
+const AddonBands = lazy(() => import("./addon-frame.tsx").then((m) => ({ default: m.AddonBands })));
+const AddonEffects = lazy(() => import("./addon-effects.tsx").then((m) => ({ default: m.AddonEffects })));
+function LazyAddonBands({ sessionId, session }: { sessionId: string; session?: SessionView }) {
+  const { addons } = use(AddonsContext);
+  if (!enabledAddons(addons).length) return null;
+  return (
+    <Suspense fallback={null}>
+      <AddonBands sessionId={sessionId} session={session} />
+    </Suspense>
+  );
+}
 const TERMINAL_KEY = "claude-ui.terminalOpen";
 const PANEL_HIDDEN_KEY = "claude-ui.sidePanelHidden";
 const FILE_TREE_HIDDEN_KEY = "claude-ui.fileTreeHidden";
@@ -1439,9 +1455,18 @@ export function App() {
   }
 
   /** GH-612, GH-1021: for every paired browser (the app starts on the daemon machine), against a daemon that lists editors (older ones lack the request). */
-  const openExternal: OpenExternal | undefined = appEditors
-    ? { editors: appEditors, canOpen: (cwd) => canOpenSide(sideOf.sideOf(cwd)), isLocal: (cwd) => sideOf.sideOf(cwd) === LOCAL_SIDE, run: (path, how, cwd) => void client.current?.request({ type: "fs.openExternal", path, cwd, with: how }).catch((e: RequestError) => setToast(e.code === "open_failed" && appEditors.find((x) => x.id === how) ? tr("files.menu.openFailed", { app: appEditors.find((x) => x.id === how)!.label, reason: e.message }) : e.message)) }
-    : undefined;
+  const openExternal = useMemo<OpenExternal | undefined>(
+    () =>
+      appEditors
+        ? {
+            editors: appEditors,
+            canOpen: (cwd) => canOpenSide(sideOf.sideOf(cwd)),
+            isLocal: (cwd) => sideOf.sideOf(cwd) === LOCAL_SIDE,
+            run: (path, how, cwd) => void client.current?.request({ type: "fs.openExternal", path, cwd, with: how }).catch((e: RequestError) => setToast(e.code === "open_failed" && appEditors.find((x) => x.id === how) ? tr("files.menu.openFailed", { app: appEditors.find((x) => x.id === how)!.label, reason: e.message }) : e.message)),
+          }
+        : undefined,
+    [appEditors, sideOf, setToast, tr],
+  );
 
   /** Copies to the clipboard, which the browser offers on HTTPS and localhost only. */
   function copyText(text: string | undefined, what: string) {
@@ -3087,7 +3112,7 @@ export function App() {
       return (
         <Activity key={ref} mode={here ? "visible" : "hidden"}>
           <div {...box("flex flex-col")} data-pane-tab-body={ref} tabIndex={-1}>
-            <PlanPane view={views[ownerOf(ref)]} failed={failedTabs.has(ownerOf(ref))} label={tabLabel(ref)} onGoToRequest={() => goToRequest(ownerOf(ref))} />
+            <Suspense fallback={<PaneFallback />}><PlanPane view={views[ownerOf(ref)]} failed={failedTabs.has(ownerOf(ref))} label={tabLabel(ref)} onGoToRequest={() => goToRequest(ownerOf(ref))} /></Suspense>
           </div>
         </Activity>
       );
@@ -3105,7 +3130,7 @@ export function App() {
       const v = addonViewOf(enabledAddons(addons.addons), kind);
       return (
         <div key={ref} {...box("flex flex-col")} data-pane-tab-body={ref} tabIndex={-1}>
-          {v && <AddonFrame addon={v.addon} entry={v.view.entry} role="pane" view={v.view.id} sessionId={ownerOf(ref)} session={views[ownerOf(ref)]} />}
+          {v && <Suspense fallback={<PaneFallback />}><AddonFrame addon={v.addon} entry={v.view.entry} role="pane" view={v.view.id} sessionId={ownerOf(ref)} session={views[ownerOf(ref)]} /></Suspense>}
         </div>
       );
     }
@@ -3417,7 +3442,8 @@ export function App() {
   };
   // Wide: the terminal pane wherever it lives (VS Code: Ctrl+` reveals the view); it shows -> its area hides. Narrow: the terminal pane.
   /** Log in to Claude: reveals the terminal pane and starts `claude auth login` in it (the daemon of the shown project runs it). */
-  const openLogin = () => {
+  const openLoginRef = useRef<() => void>(() => {});
+  openLoginRef.current = () => {
     if (!panelCwd) return setToast(tr("app.login.noProject"));
     setLoginAsk(true);
     if (termHome === "main") return showTerminal();
@@ -3426,8 +3452,10 @@ export function App() {
     if (shows("terminal")) setTermFocusReq((n) => n + 1);
     reveal("terminal");
   };
+  const openLogin = useCallback(() => openLoginRef.current(), []);
   /** Run a command in the shown project's terminal: reveals the pane like the login does, the panel types the command. */
-  const runInTerminal = (command: string) => {
+  const runInTerminalRef = useRef<(command: string) => void>(() => {});
+  runInTerminalRef.current = (command: string) => {
     if (!panelCwd) return setToast(tr("app.run.noProject"));
     setRunAsk((r) => ({ command, n: (r?.n ?? 0) + 1 }));
     if (termHome === "main") return showTerminal();
@@ -3436,6 +3464,7 @@ export function App() {
     if (shows("terminal")) setTermFocusReq((n) => n + 1);
     reveal("terminal");
   };
+  const runInTerminal = useCallback((command: string) => runInTerminalRef.current(command), []);
   const toggleTerminal = () => {
     if (termHome === "main") return showTerminal();
     if (!wide(1024)) return pane === "terminal" ? setPane("session") : (askTerminal(), setPane("terminal"));
@@ -3941,7 +3970,7 @@ export function App() {
     ) : (
     <div className="flex h-dvh flex-col bg-background text-foreground">
       <Backdrop />
-      <AddonEffects />
+      <OnFirstOpen open={enabledAddons(addons.addons).length > 0} fallback={null}><AddonEffects /></OnFirstOpen>
       <header className="flex h-9 shrink-0 items-center gap-1.5 px-2 max-md:h-11 max-md:gap-2 md:pr-3 md:pl-4" data-testid="titlebar" data-part="titlebar">
         <IconButton className="md:hidden" label={tr("app.main.sessions")} onClick={() => setDrawer(true)} testId="open-drawer">
           <MenuIcon />
@@ -4064,14 +4093,14 @@ export function App() {
           onClose={() => setProjectSettings({ ...projectSettings, open: false })}
         /></OnFirstOpen>
       )}
-      <LabelDialog
+      <OnFirstOpen open={labeling !== undefined}><LabelDialog
         open={labeling !== undefined}
         title={tr("label.projectTitle", { name: labeling ? projectName(labeling) : "" })}
         fallbackName={labeling ? baseName(labeling) : ""}
         label={labeling ? projectLabel(labeling) : undefined}
         onSave={(l) => saveLabel(cleanupRequest, "projects", labeling!, l)}
         onClose={() => setLabeling(undefined)}
-      />
+      /></OnFirstOpen>
       <ConfirmDialog
         open={closingGroup !== undefined}
         title={tr("app.main.closeGroupTitle", { count: lastClosingGroup.current.ids.length, name: lastClosingGroup.current.name })}
@@ -4368,8 +4397,7 @@ export function App() {
                 const rect = a.rect ?? defaultRect(i, { w: window.innerWidth, h: window.innerHeight });
                 const notHere = () => Promise.reject(new Error("Not available inside an aside"));
                 return (
-                  <AsidePopup
-                    key={a.id}
+                  <Suspense key={a.id} fallback={null}><AsidePopup
                     id={a.id}
                     index={asides.filter((x, j) => j < i && x.minimized).length}
                     title={a.title}
@@ -4403,7 +4431,7 @@ export function App() {
                     ) : (
                       failedTabs.has(a.id) ? <p className="m-auto text-muted-foreground text-sm">{tr("app.main.loading")}</p> : <SessionSkeleton session={s} />
                     )}
-                  </AsidePopup>
+                  </AsidePopup></Suspense>
                 );
               })}
               {/* Mounted while the tab is open: hidden, it keeps its draft; replaced by the created session, it starts empty next time. */}
@@ -4448,7 +4476,7 @@ export function App() {
               )}
               {/* GH-367: before the side panel, so it keeps its place right of the work area on Focus. */}
               {activeId === FOCUS_TAB && (
-                <FocusPage
+                <Suspense fallback={<PaneFallback />}><FocusPage
                   list={focusList}
                   views={views}
                   worktrees={worktrees}
@@ -4464,7 +4492,7 @@ export function App() {
                   marks={backMarks}
                   onOpenBack={(sessionId, partId) => openBackMark(sessionId, partId)}
                   onBack={(m) => client.current!.request(m as never)}
-                />
+                /></Suspense>
               )}
               {!(layout.side === "left" && lg) && (
                 <>
@@ -4581,7 +4609,7 @@ export function App() {
                   {createPortal(
                     areaOf(layout, "plan") !== "main" && panelTarget.sessionId && (
                       <div className={shows("plan") ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-                        <PlanPane view={panelView} label={paneLabel("plan")} onGoToRequest={() => goToRequest(panelTarget.sessionId!)} />
+                        <Suspense fallback={<PaneFallback />}><PlanPane view={panelView} label={paneLabel("plan")} onGoToRequest={() => goToRequest(panelTarget.sessionId!)} /></Suspense>
                       </div>
                     ),
                     hosts.plan,
@@ -4602,7 +4630,7 @@ export function App() {
                       areaOf(layout, id) !== "main" &&
                       createPortal(
                         <div className={shows(id) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-                          <AddonFrame key={`${id}:${panelTarget.sessionId}`} addon={v.addon} entry={v.view.entry} role="pane" view={v.view.id} sessionId={panelTarget.sessionId} session={panelView} />
+                          <Suspense fallback={<PaneFallback />}><AddonFrame key={`${id}:${panelTarget.sessionId}`} addon={v.addon} entry={v.view.entry} role="pane" view={v.view.id} sessionId={panelTarget.sessionId} session={panelView} /></Suspense>
                         </div>,
                         hosts[id],
                         id,
@@ -4676,7 +4704,7 @@ export function App() {
         }}
       />
       {guideRun && (
-        <GuideTour
+        <Suspense fallback={null}><GuideTour
           key={guideRun.n}
           ids={guideRun.ids}
           start={guideRun.start}
@@ -4696,10 +4724,10 @@ export function App() {
                   }
                 : undefined
           }
-        />
+        /></Suspense>
       )}
       {quickOpen && shown && (
-        <QuickOpen
+        <Suspense fallback={null}><QuickOpen
           connected={status === "connected"}
           onSearch={search(quickOpenOwner?.cwd ?? shown.cwd)}
           initialQuery={quickOpenQuery}
@@ -4711,7 +4739,7 @@ export function App() {
             showSession();
           }}
           onClose={() => hideQuickOpen(true)}
-        />
+        /></Suspense>
       )}
       {findOpen && shown && (
         <Suspense fallback={null}><FindInFiles
@@ -4730,7 +4758,7 @@ export function App() {
         /></Suspense>
       )}
       {palette && (
-        <CommandPalette
+        <Suspense fallback={null}><CommandPalette
           items={commands}
           start={palette.start}
           files={shown && { search: search(shown.cwd), open: openInPanel }}
@@ -4746,7 +4774,7 @@ export function App() {
             // Before the chosen command runs, so a dialog it opens (quick open) returns focus here too.
             if (paletteOpener.current instanceof HTMLElement) paletteOpener.current.focus();
           }}
-        />
+        /></Suspense>
       )}
       <OnFirstOpen open={openingProject}><OpenProjectDialog
         open={openingProject}
@@ -4824,7 +4852,7 @@ export function App() {
           .map((a) => {
             const entry = a.manifest!.commandsEntry ?? a.manifest!.views[0]?.entry;
             const key = `${a.name}:${commandSession}`;
-            return entry && <AddonFrame key={key} handle={(h) => (h ? commandFrames.current.set(key, h) : commandFrames.current.delete(key), undefined)} addon={a} entry={entry} role="command" view="" sessionId={commandSession} hidden />;
+            return entry && <Suspense key={key} fallback={null}><AddonFrame handle={(h) => (h ? commandFrames.current.set(key, h) : commandFrames.current.delete(key), undefined)} addon={a} entry={entry} role="command" view="" sessionId={commandSession} hidden /></Suspense>;
           })}
       <OnFirstOpen open={addonsOpen}><AddonsDialog open={addonsOpen} changed={addonsRev} log={addonLog} onClearLog={(name) => changeAddonLog({ drop: name })} request={(m) => client.current!.request(m)} onClose={() => setAddonsOpen(false)} /></OnFirstOpen>
       {plugins && (
@@ -4882,7 +4910,7 @@ export function App() {
           onItem={focusFileTab}
         /></OnFirstOpen>
       )}
-      <ShortcutsDialog open={shortcutsOpen} edit={shortcutsEdit} onClose={() => (setShortcutsOpen(false), setShortcutsEdit(undefined))} />
+      <OnFirstOpen open={shortcutsOpen}><ShortcutsDialog open={shortcutsOpen} edit={shortcutsEdit} onClose={() => (setShortcutsOpen(false), setShortcutsEdit(undefined))} /></OnFirstOpen>
       {/* Always mounted so a screen reader announces the hint when it fills in. */}
       <div role="status" aria-live="polite" className="pointer-events-none fixed bottom-3 left-1/2 z-50 w-max max-w-[calc(100vw-24px)] -translate-x-1/2" data-testid="prefix-hint">
         {prefixOn && (
@@ -4917,14 +4945,14 @@ export function App() {
           onAssign={(id) => (setShortcutsEdit(id), setShortcutsOpen(true))}
           onTurnedOff={() => setToast(tr("app.main.tipsOff"))}
         />
-        <BackReminderCards
+        <OnFirstOpen open={Object.values(backMarks).some((l) => l.length > 0)} fallback={null}><BackReminderCards
           enabled={inApp}
           skip={(id) => !!list.find((x) => x.id === id)?.archived}
           marks={backMarks}
           title={(id) => displayTitle(list.find((x) => x.id === id)?.title || "") || tr("app.focusPage.untitled")}
           onOpen={(sessionId, partId) => openBackMark(sessionId, partId)}
           request={(m) => client.current!.request(m as never)}
-        />
+        /></OnFirstOpen>
         <NotificationStack
           items={cardItems}
           now={cardsNow}
@@ -5509,7 +5537,11 @@ const MemoSessionPane = memo(SessionPane);
  * every App render (a tab switch, another session's event). The callbacks it gets are stable and call the latest App closure.
  */
 function SessionTab(props: ComponentProps<typeof SessionPane>) {
-  return <MemoSessionPane {...useStableProps(props)} />;
+  return (
+    <ErrorBoundary inline resetKey={props.session.id}>
+      <MemoSessionPane {...useStableProps(props)} />
+    </ErrorBoundary>
+  );
 }
 
 const ZONE = "[data-aside-popup],[data-docked-session],[data-docked-tab]";
@@ -5843,6 +5875,149 @@ export function SessionPane({
     },
   };
 
+  const stickyItem = useCallback(
+    (item: SignalItem) => {
+      if (item.kind !== "part" || item.part.type !== "user_text" || briefTag(item.part.text) || (coordinator && noticeMarker(item.part.text))) return;
+      const { text } = splitUploads(summarizePasted(item.part.text));
+      const n = item.part.images.length;
+      const label = text || `${n} image${n === 1 ? "" : "s"}`;
+      return { label, content: n && text ? `${text} (${n} image${n === 1 ? "" : "s"})` : label };
+    },
+    [coordinator],
+  );
+  const handleJump = useCallback(() => {
+    if (window.matchMedia?.("(pointer: coarse)").matches) return;
+    // A permission or question panel replaces the prompt box: its first option or action is the target (a question's Dismiss stops the turn, so it is never first).
+    (prompt.current ?? dock.current?.querySelector<HTMLElement>("form input[type=radio], form input[type=checkbox], form button"))?.focus();
+  }, []);
+  const renderTimelineItem = useCallback(
+    (item: SignalItem, index: number) => {
+      // A finished turn (not running; the next top-level item is a prompt, or it is the last) ends with Copy response, with or without a usage footer: a restored transcript has none.
+      const next = shownItems[index + 1];
+      // The turn's text is built on click, not here: a long turn's copy text is kilobytes rebuilt on every event batch
+      // for every visible turn end, and needed only when Copy is pressed. hasTurnText is the scan without the join;
+      // a turn whose text would be empty (still streaming, no text) shows no button, as before.
+      const copyable = (next ? next.kind === "part" && (next.part.type === "user_text" || next.part.type === "bash") : !turnRunning && !view.externalTurn) && hasTurnText(shownItems, index);
+      const copyText = copyable ? () => turnText(shownItems, index) : "";
+      const row =
+        item.kind === "fold" ? (
+          <FoldRow id={item.id} calls={item.calls}>
+            <Timeline view={view} items={item.items} />
+          </FoldRow>
+        ) : item.kind === "context" ? (
+          <ContextGroup calls={item.calls} result={(c) => resultOf(view, c)} awaiting={(c) => awaitingPermission(view).has(c.toolUseId)} />
+        ) : item.part.type === "user_text" && coordinator && noticeMarker(item.part.text) ? (
+          <div className={`flex ${index ? "mt-3" : ""}`} data-testid="orchestration-notice">
+            <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-secondary px-2 py-0.5 text-muted-foreground text-xs">
+              <UsersIcon className="size-3.5 shrink-0" aria-hidden />
+              <span className="sr-only">{tr("app.prompt.orchestration")} </span>
+              <span className="min-w-0 [overflow-wrap:anywhere]">{item.part.text.slice(noticeMarker(item.part.text)!.length).trim()}</span>
+            </span>
+          </div>
+        ) : item.part.type === "user_text" && quickCompactOf(item.part.text) ? (
+          <QuickCompactCard text={item.part.text} />
+        ) : item.part.type === "user_text" && briefTag(item.part.text) ? (
+          <Suspense fallback={null}><BriefRow answer={folded.answers.get(item.part.id)} /></Suspense>
+        ) : item.part.type === "user_text" ? (
+          <UserMessage
+            part={item.part}
+            view={view}
+            index={index}
+            actions={
+              <>
+                <CopyAction text={stripPasted(item.part.text)} />
+                <QuoteAction text={splitUploads(stripPasted(item.part.text)).text} />
+                {/* No tooltip prop: its trigger renders a button around this button. */}
+                {capabilitiesOf(session).rewind ? (
+                  <MessageAction
+                    className="pointer-coarse:size-11"
+                    title={tr("app.prompt.rewind")}
+                    label={tr("app.prompt.rewindLabel")}
+                    disabled={turnRunning}
+                    onClick={() => setRewinding(rewinding === item.part.id ? undefined : item.part.id)}
+                  >
+                    <RotateCcwIcon />
+                  </MessageAction>
+                ) : (
+                  <UnsupportedAction label={tr("app.prompt.rewindLabel")} reason={tr("engine.unsupported")}>
+                    <RotateCcwIcon />
+                  </UnsupportedAction>
+                )}
+              </>
+            }
+          >
+            {/* Closed while a turn runs: the daemon rejects a rewind until the session is idle. */}
+            {rewinding === item.part.id && !turnRunning && (
+              <RewindPanel
+                cwd={session.cwd}
+                preview={() => onRewindPreview(item.part.id)}
+                rewind={async (mode) => {
+                  const prompt = item.part as Extract<Part, { type: "user_text" }>;
+                  // Images a snapshot or page left out load before the rewind (it drops the prompt from the daemon). One that fails to load
+                  // stops the rewind with a notice in the panel: the image would be lost for good.
+                  const images = mode === "code" ? [] : await restoreImages(prompt.images, prompt.id, onMedia);
+                  setRewindRunning(true);
+                  try {
+                    await onRewind(prompt.id, mode);
+                  } finally {
+                    setRewindRunning(false);
+                  }
+                  setRewinding(undefined);
+                  // Conversation modes: the original prompt goes back into the prompt box.
+                  if (mode !== "code") setDraft({ text: prompt.text, images });
+                }}
+                onCancel={() => setRewinding(undefined)}
+              />
+            )}
+          </UserMessage>
+        ) : (
+          <PartView view={view} {...partProps(view, item.part)} />
+        );
+      const part = item.kind === "part" ? item.part : undefined;
+      const mark = part?.type === "assistant_text" ? markOf(backMarks, session.id, part.id) : undefined;
+      const shownRow = mark ? (
+        <>
+          {row}
+          <Suspense fallback={null}><BackPanel
+            sessionId={session.id}
+            mark={mark}
+            stale={staleTurns(view.order.map((id) => view.parts.get(id)!), mark.partId)}
+            held={view.queue?.held}
+            request={(m) => onBack!(m)}
+            onNotice={onNotice}
+            onRemoved={() => requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-back-button="${CSS.escape(mark.partId)}"]`)?.focus())}
+          /></Suspense>
+        </>
+      ) : (
+        row
+      );
+      const reply = copyText && onBack ? markFields(shownItems, index) : undefined;
+      return copyText ? (
+        <>
+          {shownRow}
+          <MessageActions className="mt-1">
+            <CopyAction text={copyText} label={tr("app.prompt.copyResponse")} className="max-md:size-11" />
+            {reply && (
+              <BackButton
+                partId={reply.partId}
+                marked={!!markOf(backMarks, session.id, reply.partId)}
+                onMark={() => void onBack!({ type: "back.set", sessionId: session.id, ...reply }).catch((e: Error) => onNotice?.(tr("app.back.markFailed", { reason: e.message })))}
+                onGo={() => {
+                  const el = [...document.querySelectorAll<HTMLElement>("[data-back-panel]")].find((e) => e.dataset.backPanel === reply.partId);
+                  el?.scrollIntoView({ block: "nearest", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+                  el?.focus({ preventScroll: true });
+                }}
+              />
+            )}
+          </MessageActions>
+        </>
+      ) : (
+        shownRow
+      );
+    },
+    [shownItems, turnRunning, view, coordinator, folded, session, rewinding, backMarks, onBack, onNotice, onMedia, onRewindPreview, onRewind, tr],
+  );
+
   return (
     <MediaContext value={onMedia}>
     <FileImageContext value={onFileImage}>
@@ -5885,36 +6060,25 @@ export function SessionPane({
       )
       )}
       {current ? (
-        <Conversation key={`${scrollKey}:${current.id}`} className="flex-1">
-          <ConversationContent className="timeline mx-auto w-full max-w-[800px] 2xl:max-w-[1000px]">
+        <Suspense key={`${scrollKey}:${current.id}`} fallback={<PaneFallback />}>
+          <SubagentConversation>
             <Timeline view={view} parentId={current.id} />
             {thinking}
-          </ConversationContent>
-          <ConversationScrollButton />
-        </Conversation>
+          </SubagentConversation>
+        </Suspense>
       ) : (
         <VirtualTimeline
           key={scrollKey}
           items={shownItems}
           itemKey={timelineKey}
           reveal={reveal}
-          sticky={(item) => {
-            if (item.kind !== "part" || item.part.type !== "user_text" || briefTag(item.part.text) || (coordinator && noticeMarker(item.part.text))) return;
-            const { text } = splitUploads(summarizePasted(item.part.text));
-            const n = item.part.images.length;
-            const label = text || `${n} image${n === 1 ? "" : "s"}`;
-            return { label, content: n && text ? `${text} (${n} image${n === 1 ? "" : "s"})` : label };
-          }}
-          onJump={() => {
-            if (window.matchMedia?.("(pointer: coarse)").matches) return;
-            // A permission or question panel replaces the prompt box: its first option or action is the target (a question's Dismiss stops the turn, so it is never first).
-            (prompt.current ?? dock.current?.querySelector<HTMLElement>("form input[type=radio], form input[type=checkbox], form button"))?.focus();
-          }}
+          sticky={stickyItem}
+          onJump={handleJump}
           footer={
             (shownPending.length > 0 || thinking || orphans.length > 0) && (
               <>
                 {orphans.map((m) => (
-                  <BackPanel key={m.partId} sessionId={session.id} mark={m} gone stale={0} held={view.queue?.held} request={(m2) => onBack!(m2)} onNotice={onNotice} />
+                  <Suspense key={m.partId} fallback={null}><BackPanel sessionId={session.id} mark={m} gone stale={0} held={view.queue?.held} request={(m2) => onBack!(m2)} onNotice={onNotice} /></Suspense>
                 ))}
                 {shownPending.map((p, i) => (
                   <PendingMessage key={p.key} p={p} view={view} index={shownItems.length + i} />
@@ -5925,131 +6089,7 @@ export function SessionPane({
           }
           onReachTop={view.older && onLoadOlder ? (user) => onLoadOlder({ user }) : undefined}
           loadingOlder={loadingOlder}
-          renderItem={(item, index) => {
-            // A finished turn (not running; the next top-level item is a prompt, or it is the last) ends with Copy response, with or without a usage footer: a restored transcript has none.
-            const next = shownItems[index + 1];
-            // The turn's text is built on click, not here: a long turn's copy text is kilobytes rebuilt on every event batch
-            // for every visible turn end, and needed only when Copy is pressed. hasTurnText is the scan without the join;
-            // a turn whose text would be empty (still streaming, no text) shows no button, as before.
-            const copyable = (next ? next.kind === "part" && (next.part.type === "user_text" || next.part.type === "bash") : !turnRunning && !view.externalTurn) && hasTurnText(shownItems, index);
-            const copyText = copyable ? () => turnText(shownItems, index) : "";
-            const row = (
-            item.kind === "fold" ? (
-              <FoldRow id={item.id} calls={item.calls}>
-                <Timeline view={view} items={item.items} />
-              </FoldRow>
-            ) : item.kind === "context" ? (
-              <ContextGroup calls={item.calls} result={(c) => resultOf(view, c)} awaiting={(c) => awaitingPermission(view).has(c.toolUseId)} />
-            ) : item.part.type === "user_text" && coordinator && noticeMarker(item.part.text) ? (
-              <div className={`flex ${index ? "mt-3" : ""}`} data-testid="orchestration-notice">
-                <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-secondary px-2 py-0.5 text-muted-foreground text-xs">
-                  <UsersIcon className="size-3.5 shrink-0" aria-hidden />
-                  <span className="sr-only">{tr("app.prompt.orchestration")} </span>
-                  <span className="min-w-0 [overflow-wrap:anywhere]">{item.part.text.slice(noticeMarker(item.part.text)!.length).trim()}</span>
-                </span>
-              </div>
-            ) : item.part.type === "user_text" && quickCompactOf(item.part.text) ? (
-              <QuickCompactCard text={item.part.text} />
-            ) : item.part.type === "user_text" && briefTag(item.part.text) ? (
-              <BriefRow answer={folded.answers.get(item.part.id)} />
-            ) : item.part.type === "user_text" ? (
-              <UserMessage
-                part={item.part}
-                view={view}
-                index={index}
-                actions={
-                  <>
-                    <CopyAction text={stripPasted(item.part.text)} />
-                    <QuoteAction text={splitUploads(stripPasted(item.part.text)).text} />
-                    {/* No tooltip prop: its trigger renders a button around this button. */}
-                    {capabilitiesOf(session).rewind ? (
-                      <MessageAction
-                        className="pointer-coarse:size-11"
-                        title={tr("app.prompt.rewind")}
-                        label={tr("app.prompt.rewindLabel")}
-                        disabled={turnRunning}
-                        onClick={() => setRewinding(rewinding === item.part.id ? undefined : item.part.id)}
-                      >
-                        <RotateCcwIcon />
-                      </MessageAction>
-                    ) : (
-                      <UnsupportedAction label={tr("app.prompt.rewindLabel")} reason={tr("engine.unsupported")}>
-                        <RotateCcwIcon />
-                      </UnsupportedAction>
-                    )}
-                  </>
-                }
-              >
-                {/* Closed while a turn runs: the daemon rejects a rewind until the session is idle. */}
-                {rewinding === item.part.id && !turnRunning && (
-                  <RewindPanel
-                    cwd={session.cwd}
-                    preview={() => onRewindPreview(item.part.id)}
-                    rewind={async (mode) => {
-                      const prompt = item.part as Extract<Part, { type: "user_text" }>;
-                      // Images a snapshot or page left out load before the rewind (it drops the prompt from the daemon). One that fails to load
-                      // stops the rewind with a notice in the panel: the image would be lost for good.
-                      const images = mode === "code" ? [] : await restoreImages(prompt.images, prompt.id, onMedia);
-                      setRewindRunning(true);
-                      try {
-                        await onRewind(prompt.id, mode);
-                      } finally {
-                        setRewindRunning(false);
-                      }
-                      setRewinding(undefined);
-                      // Conversation modes: the original prompt goes back into the prompt box.
-                      if (mode !== "code") setDraft({ text: prompt.text, images });
-                    }}
-                    onCancel={() => setRewinding(undefined)}
-                  />
-                )}
-              </UserMessage>
-            ) : (
-              <PartView view={view} {...partProps(view, item.part)} />
-            )
-            );
-            const part = item.kind === "part" ? item.part : undefined;
-            const mark = part?.type === "assistant_text" ? markOf(backMarks, session.id, part.id) : undefined;
-            const shownRow = mark ? (
-              <>
-                {row}
-                <BackPanel
-                  sessionId={session.id}
-                  mark={mark}
-                  stale={staleTurns(view.order.map((id) => view.parts.get(id)!), mark.partId)}
-                  held={view.queue?.held}
-                  request={(m) => onBack!(m)}
-                  onNotice={onNotice}
-                  onRemoved={() => requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-back-button="${CSS.escape(mark.partId)}"]`)?.focus())}
-                />
-              </>
-            ) : (
-              row
-            );
-            const reply = copyText && onBack ? markFields(shownItems, index) : undefined;
-            return copyText ? (
-              <>
-                {shownRow}
-                <MessageActions className="mt-1">
-                  <CopyAction text={copyText} label={tr("app.prompt.copyResponse")} className="max-md:size-11" />
-                  {reply && (
-                    <BackButton
-                      partId={reply.partId}
-                      marked={!!markOf(backMarks, session.id, reply.partId)}
-                      onMark={() => void onBack!({ type: "back.set", sessionId: session.id, ...reply }).catch((e: Error) => onNotice?.(tr("app.back.markFailed", { reason: e.message })))}
-                      onGo={() => {
-                        const el = [...document.querySelectorAll<HTMLElement>("[data-back-panel]")].find((e) => e.dataset.backPanel === reply.partId);
-                        el?.scrollIntoView({ block: "nearest", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-                        el?.focus({ preventScroll: true });
-                      }}
-                    />
-                  )}
-                </MessageActions>
-              </>
-            ) : (
-              shownRow
-            );
-          }}
+          renderItem={renderTimelineItem}
         />
       )}
       <div
@@ -6080,7 +6120,7 @@ export function SessionPane({
             onEmpty={() => prompt.current?.focus()}
           />
         )}
-        {(permission || question) && onAside && !aside && <AsideAsk onAside={onAside} insert={insert} onInserted={onInserted} />}
+        {(permission || question) && onAside && !aside && <Suspense fallback={null}><AsideAsk onAside={onAside} insert={insert} onInserted={onInserted} /></Suspense>}
         {permission ? (
           <PermissionPanel key={permission.id} part={permission} onRespond={(a) => onRespond(permission.requestId, a)} mode={modePicker} onStop={onInterrupt} />
         ) : question ? (
@@ -6090,7 +6130,7 @@ export function SessionPane({
         ) : (
           <>
             {view.continueAt !== undefined && <ContinueDock at={view.continueAt} onCancel={() => onCancelContinue?.()} />}
-            <AddonBands sessionId={session.id} session={view} />
+            <LazyAddonBands sessionId={session.id} session={view} />
             <PromptBox
               draftKey={session.id}
               pasteTag={pasteTagId(session.id)}

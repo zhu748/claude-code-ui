@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type DefaultTheme, type HeadConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 
-const repo = "https://github.com/cuonghuunguyen/claude-code-ui";
-const site = "https://claudecodeui.cuonghuunguyen.app/";
+const repo = "https://github.com/zhu748/claude-code-ui";
+const site = process.env.DOCS_SITE || "https://zhu748.github.io/claude-code-ui/";
 const ogImage = `${site}og.png`;
 // The promo video (public/promo.mp4) and its poster; the watch page (`video: true` in its frontmatter) describes it as a VideoObject.
 const promoVideo = { contentUrl: `${site}promo.mp4`, thumbnailUrl: `${site}promo-poster.jpg`, uploadDate: "2026-10-19T22:41:59+07:00", duration: "PT40S" };
@@ -140,7 +140,7 @@ function llmsToc(): string {
 export default defineConfig({
   title: "claude-code-ui",
   description: "Run, watch and steer Claude Code sessions from your browser or phone.",
-  base: "/",
+  base: process.env.DOCS_BASE || "/",
   // English at /, Vietnamese at /vi/ (same relative paths); the navbar language menu links to the same page in the other one.
   locales: {
     root: { label: "English", lang: "en-US", themeConfig: { nav: nav("", {}), sidebar: sidebar("", {}) } },

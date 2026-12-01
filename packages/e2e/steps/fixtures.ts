@@ -10,8 +10,8 @@ export type Project = { path: string; name: string };
 /** Counter shared by the evidence step: names stay unique and sort in capture order. */
 export type Evidence = { next(): number };
 
-/** Per-scenario scratch for "I note ..." / "... is unchanged" step pairs. */
-export type Memo = { texts?: number; layout?: unknown; creates?: () => number; worktree?: string; envValue?: string; branch?: string; owner?: string };
+/** Per-scenario scratch shared between step pairs. */
+export type Memo = { worktree?: string };
 
 /** The throwaway sshd of the SSH Side features: started by the first scenario that asks, removed with the worker. */
 export type SshHostBox = { get(): Promise<SshHost> };

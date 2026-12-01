@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { DEFAULT_LOCALE, resolveLocale, browserLocale, getLocale, LOCALES, setLocalePref, translate, type Key } from "./i18n.ts";
+import { DEFAULT_LOCALE, resolveLocale, browserLocale, getLocale, loadLocale, LOCALES, setLocalePref, translate, type Key } from "./i18n.ts";
 
+await Promise.all(Object.keys(LOCALES).map(loadLocale));
 const en = LOCALES.en.messages;
 const placeholders = (m: unknown) => [...new Set(JSON.stringify(m).match(/\{\w+\}/g) ?? [])].sort();
 
@@ -63,11 +64,11 @@ describe("language choice", () => {
     expect(getLocale()).toBe("zh-CN");
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(translate(DEFAULT_LOCALE, "language.label")).toBe("语言");
-    setLocalePref("vi");
+    await setLocalePref("vi");
     expect(getLocale()).toBe("vi");
     expect(document.documentElement.lang).toBe("vi");
     expect(localStorage.getItem("claude-ui.locale")).toBe("vi");
-    setLocalePref("system");
+    await setLocalePref("system");
     expect(getLocale()).toBe("en");
     expect(document.documentElement.lang).toBe("en");
   });

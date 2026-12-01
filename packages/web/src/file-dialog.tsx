@@ -8,7 +8,7 @@ import { shownPrompt } from "./config-dialog.tsx";
 import { FilesPanel } from "./files-panel.tsx";
 import { trapTab } from "./focus-trap.ts";
 import { useT } from "./i18n.ts";
-import { DialogClose } from "./viewer-dialog.tsx";
+import { DialogClose } from "./panel-primitives.tsx";
 import type { RepoList } from "./repo-choice.ts";
 import type { GitRepo } from "@claude-ui/protocol";
 

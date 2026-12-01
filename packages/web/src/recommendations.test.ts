@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GAP_MS, offerAfterTurn, tipRunInTerminal, KEY, PER_DAY, RULES, gate, localDay, markShown, nextStreak, offer, parseRec, promptBusy, resetPageForTests, scrolledFar, seen, setRecommendationHost, setRecommendationsOn, streak, count, bump, type RecState } from "./recommendations.ts";
+import { sessionRow } from "./rec-highlight.ts";
 
 const fresh = (): RecState => ({ v: 1, shown: [], dayCount: 0, counts: {} });
 const shown = vi.fn();
@@ -300,5 +301,28 @@ describe("GH-722 rules", () => {
   });
   it("an old single streak parses into streaks.diffMode", () => {
     expect(parseRec('{"v":1,"shown":[],"dayCount":0,"counts":{},"streak":{"mode":"tree","n":2}}').streaks).toEqual({ diffMode: { mode: "tree", n: 2 } });
+  });
+});
+
+describe("rec-highlight", () => {
+  // GH-1015: the quick-compact tip needs a sidebar row the user can see.
+  const row = (rect: { left: number; right: number }, display?: boolean) => {
+    const el = document.createElement("button");
+    el.setAttribute("data-testid", "session-item");
+    el.setAttribute("data-session-id", "s1");
+    el.getBoundingClientRect = () => ({ ...rect, top: 0, bottom: 10, width: rect.right - rect.left, height: 10, x: rect.left, y: 0, toJSON: () => ({}) });
+    el.checkVisibility = () => display !== false;
+    document.body.append(el);
+    return el;
+  };
+  beforeEach(() => void (document.body.innerHTML = ""));
+
+  it("finds the row of the session only when it is inside the window and displayed, not in a closed phone drawer", () => {
+    row({ left: -400, right: -40 });
+    row({ left: 0, right: 300 }, false);
+    expect(sessionRow("s1")).toBeUndefined();
+    expect(sessionRow("s2")).toBeUndefined();
+    const el = row({ left: 0, right: 300 });
+    expect(sessionRow("s1")).toBe(el);
   });
 });

@@ -1,7 +1,7 @@
-// The OpenCode 2 part mapper: a turn read live and the same turn read from storage give the same part ids (a restore replaces the live parts instead of adding to them).
-import { expect, it } from "vitest";
+import { expect, it, describe } from "vitest";
 import type { Part } from "@claude-ui/protocol";
 import { OpenCode2Mapper, type OpenCode2Message } from "../src/opencode2-parts.ts";
+import { ChildRuns } from "../src/opencode2-children.ts";
 
 const A = "msg_a1";
 const base = { sessionID: "ses_1", assistantMessageID: A };
@@ -180,4 +180,29 @@ it("a subagent notice's state is its text's: the recorded notice of an idle chil
   const syn = (state: string, at: number): OpenCode2Message => ({ id: `msg_${state}`, type: "synthetic", text: notice(state).item.payload.text, metadata: notice(state).item.payload.metadata, time: { created: at } });
   expect(new OpenCode2Mapper().history([call, syn("running", 5)])[0]).toMatchObject({ status: "running" });
   expect(new OpenCode2Mapper().history([call, syn("running", 5), syn("completed", 9)])[0]).toMatchObject({ status: "done", endedAt: 9 });
+});
+
+describe("opencode2-children", () => {
+it("shellExited gives the card of the owning child only and stores the exit nowhere else", () => {
+  const runs = new ChildRuns();
+  const owner = runs.link("ses_a", "call_a");
+  const other = runs.link("ses_b", "call_b");
+  owner.mapper.history([{ id: "m1", type: "assistant", agent: "g", model: { id: "m", providerID: "p" }, time: { created: 1 }, content: [{ type: "tool", id: "c1", name: "shell", state: { status: "completed", input: { command: "x", background: true }, content: [{ type: "text", text: "Command moved to the background (shell ID: sh_1)." }] }, time: { created: 1, completed: 2 } }] } as never]);
+  const parts = runs.shellExited("sh_1", "exited", 3);
+  expect(parts).toMatchObject([{ id: "c1", status: "error", exitCode: 3, parentId: "call_a" }]);
+  expect(owner.mapper.shellEnd("sh_1")).toBeDefined();
+  expect(other.mapper.shellEnd("sh_1")).toBeUndefined();
+  expect(runs.shellExited("sh_unknown", "killed", undefined)).toEqual([]);
+  expect(other.mapper.shellEnd("sh_unknown")).toBeUndefined();
+});
+
+it("an exit that comes before its call reports the shell id is kept and applied once the owner knows it", () => {
+  const runs = new ChildRuns();
+  const owner = runs.link("ses_a", "call_a");
+  expect(runs.shellExited("sh_1", "exited", 3)).toEqual([]);
+  expect(runs.flushShellExits()).toEqual([]);
+  owner.mapper.history([{ id: "m1", type: "assistant", agent: "g", model: { id: "m", providerID: "p" }, time: { created: 1 }, content: [{ type: "tool", id: "c1", name: "shell", state: { status: "completed", input: { command: "x", background: true }, content: [{ type: "text", text: "Command moved to the background (shell ID: sh_1)." }] }, time: { created: 1, completed: 2 } }] } as never]);
+  expect(runs.flushShellExits()).toMatchObject([{ id: "c1", status: "error", exitCode: 3, parentId: "call_a" }]);
+  expect(runs.flushShellExits()).toEqual([]);
+});
 });

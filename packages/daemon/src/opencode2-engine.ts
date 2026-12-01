@@ -1808,7 +1808,9 @@ class OpenCode2Session implements EngineSession {
       const r = await client.shell.output({ id: sh, location: { directory: this.cwd } });
       out = r.data.output;
       truncated = r.data.truncated;
-      this.shellTails.set(sh, out);
+      this.shellTails.delete(sh);
+      this.shellTails.set(sh, out.length > SHELL_TAIL ? out.slice(-SHELL_TAIL) : out);
+      if (this.shellTails.size > 64) this.shellTails.delete(this.shellTails.keys().next().value!);
     }
     return out.length > SHELL_TAIL ? { output: out.slice(-SHELL_TAIL), truncated: true } : { output: out, truncated };
   };
@@ -2165,7 +2167,7 @@ class OpenCode2EngineImpl implements Engine {
         const [list, def] = await Promise.all([c.model.list({ ...location, types: ["chat"] }), c.model.default(location)]);
         return { list: list.data as unknown as ModelRow[], def: (def.data ?? undefined) as unknown as ModelRow | undefined };
       })();
-      this.modelLists.set(key, (hit = read));
+      rememberBounded(this.modelLists, key, (hit = read));
       read.catch(() => this.modelLists.get(key) === read && this.modelLists.delete(key));
     }
     return hit;

@@ -1,6 +1,6 @@
 // The project config file of OpenCode 1 (opencode.json / opencode.jsonc): located and edited by the daemon, because `PATCH /config` writes a file OpenCode does not read.
 // Edits keep the user's comments and layout (jsonc-parser). A file that does not parse is never written.
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { applyEdits, modify, parse, printParseErrorCode, type ParseError } from "jsonc-parser";
@@ -118,14 +118,23 @@ const has = (data: Record<string, unknown>, path: (string | number)[]) => {
 };
 
 function write(link: string, path: (string | number)[], value: unknown, insert = false) {
-  // A symlinked config file (dotfiles) stays a link: the real file is replaced, with its mode.
+  // A symlinked config file (dotfiles) stays a link, provided its target is a regular JSON/JSONC file.
   const file = existsSync(link) ? realpathSync(link) : link;
+  if (file !== link) {
+    const st = statSync(file);
+    if (!st.isFile() || !/\.jsonc?$/i.test(file)) throw new ConfigFileError("path_not_allowed", `refused symlinked config target: ${link}`);
+  }
   const { text } = read(file);
   const next = applyEdits(text, modify(text, path, value, { isArrayInsertion: insert, formattingOptions: { insertSpaces: true, tabSize: 2, eol: text.includes("\r\n") ? "\r\n" : "\n" } }));
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, next, existsSync(file) ? { mode: statSync(file).mode & 0o777 } : undefined);
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, next, existsSync(file) ? { mode: statSync(file).mode & 0o777 } : undefined);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
 }
 
 /**

@@ -4,7 +4,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { worktreeSettings } from "./git.ts";
-import { denied, gitControl, mainCheckoutOf } from "./risk-tier.ts";
+import { denied, gitControl, mainCheckoutOf } from "./risk-paths.ts";
 
 export type SharedDir = {
   /** The entry as the settings name it, `/` separated: the link is `<cwd>/<rel>`. */

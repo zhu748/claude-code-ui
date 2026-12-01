@@ -23,6 +23,7 @@ import type {
 import { ADDON_GRAPH_SIZE, ASSET_EXT, claudeUiError, EFFECT_ATTR, MAX_EFFECT_BLEED, MAX_EFFECTS, claudeUiMessage, extendsChain, MAX_ADDON_ASSETS, MAX_THEME_OPTIONS, MAX_THEME_VARS, numberOk, optionError, parseExtends, phrasesError, satisfiesClaudeUi, SLOT_ASSETS, varNameError, varValueError } from "@claude-ui/protocol";
 import { ConfigError } from "./config.ts";
 import { assetKey, assetType, ARTIFACT_ASSET_HEADERS } from "./artifact-preview.ts";
+import { winPathKind } from "./remote-path.ts";
 import { BATCH_SSH, runGit, type GitRunner } from "./git-runner.ts";
 import { redactUrls, tidy } from "./git-remote.ts";
 import { createJsonFile } from "./json-file.ts";
@@ -624,24 +625,27 @@ export function createAddons(opts: { dir: string; file: string; git?: GitRunner;
     for (const n of want) if (!watchers.has(n)) startWatch(n, store.get().addons[n]!);
   }
   syncWatch();
-  const gitSource = (s: AddonSource) => {
+  const REMOTE_GIT_URL = /^(?:https?:\/\/|ssh:\/\/|git@[\w.-]+:)/i;
+  const gitSource = (s: AddonSource, sameHost: boolean) => {
     if (s.kind === "git") {
-      if (typeof s.url !== "string" || s.url.trim() === "" || s.url.startsWith("-")) throw err("bad_request", "invalid git URL");
+      if (typeof s.url !== "string" || s.url.trim() === "" || s.url.startsWith("-") || s.url.includes("\0") || winPathKind(s.url) !== "other") throw err("bad_request", "invalid git URL");
+      if (!sameHost && !REMOTE_GIT_URL.test(s.url.trim())) throw err("not_local", "Only a browser on the daemon machine can install addons from a local git repository");
       if (s.ref !== undefined && (typeof s.ref !== "string" || s.ref.startsWith("-"))) throw err("bad_request", "invalid ref");
       if (s.path !== undefined && !subpathOk(s.path)) throw err("bad_request", "invalid addon path");
     }
   };
 
-  async function install(source: AddonSource): Promise<AddonInfo> {
+  async function install(source: AddonSource, sameHost = true): Promise<AddonInfo> {
     if (!isObj(source) || (source.kind !== "git" && source.kind !== "local")) throw err("bad_request", "source must be git or local");
-    gitSource(source);
+    gitSource(source, sameHost);
     let name: string;
     let sha: string | undefined;
     let tmp: string | undefined;
     try {
       let manifest: AddonManifest;
       if (source.kind === "local") {
-        if (typeof source.path !== "string" || !isAbsolute(source.path)) throw err("bad_request", "the folder must be an absolute path");
+        if (!sameHost) throw err("not_local", "Only a browser on the daemon machine can install a local addon folder");
+        if (typeof source.path !== "string" || !isAbsolute(source.path) || source.path.includes("\0") || winPathKind(source.path) !== "other") throw err("bad_request", "the folder must be an absolute local path");
         const path = (() => {
           try {
             return realpathSync(source.path);
@@ -657,7 +661,7 @@ export function createAddons(opts: { dir: string; file: string; git?: GitRunner;
       } else {
         mkdirSync(join(dir, "addons"), { recursive: true });
         tmp = join(dir, "addons", `.tmp-${randomBytes(6).toString("hex")}`);
-        await git(dir, ["clone", "--no-checkout", "--", source.url, tmp]);
+        await git(dir, [...(!sameHost ? ["-c", "protocol.file.allow=never"] : []), "clone", "--no-checkout", "--", source.url, tmp]);
         sha = await resolveRef(tmp, source.ref);
         await git(tmp, ["checkout", "--detach", sha]);
         const root = join(tmp, source.path ?? "");
@@ -710,6 +714,8 @@ export function createAddons(opts: { dir: string; file: string; git?: GitRunner;
     if (typeof sha !== "string" || sha !== checked.get(name)) throw err("bad_request", "update the version the last check showed");
     const checkout = join(dir, "addons", name);
     const root = rootOf(dir, name, r);
+    // Drop cached validation before switching files on disk so unvalidated assets cannot be served mid-update.
+    valid.delete(name);
     await git(checkout, ["checkout", "--detach", sha]);
     const l = load(root, name);
     if ("error" in l) {
@@ -728,14 +734,14 @@ export function createAddons(opts: { dir: string; file: string; git?: GitRunner;
   }
 
   /** The addon.json files of a repository (no install): one candidate per file, sorted by path. Files that are links, deeper than 3 folders, or under `.git` or `node_modules` are ignored. */
-  async function discover(source: unknown): Promise<AddonCandidate[]> {
+  async function discover(source: unknown, sameHost = true): Promise<AddonCandidate[]> {
     if (!isObj(source) || source.kind !== "git") throw err("bad_request", "source must be git");
-    gitSource(source as AddonSource);
+    gitSource(source as AddonSource, sameHost);
     const s = source as { url: string; ref?: string };
     mkdirSync(join(dir, "addons"), { recursive: true });
     const tmp = join(dir, "addons", `.tmp-${randomBytes(6).toString("hex")}`);
     try {
-      await git(dir, ["clone", "--no-checkout", "--", s.url, tmp]);
+      await git(dir, [...(!sameHost ? ["-c", "protocol.file.allow=never"] : []), "clone", "--no-checkout", "--", s.url, tmp]);
       const sha = await resolveRef(tmp, s.ref);
       const tree = await git(tmp, ["ls-tree", "-r", "-z", "--full-tree", sha]);
       const files: string[] = [];
@@ -800,7 +806,8 @@ export function createAddons(opts: { dir: string; file: string; git?: GitRunner;
 
   function uninstall(name: string): Record<string, never> {
     const r = get(name);
-    if (r.source.kind === "git") rmSync(rootOf(dir, name, r), { recursive: true, force: true });
+    // Remove the whole cloned checkout (including .git when installed from a subpath).
+    if (r.source.kind === "git") rmSync(join(dir, "addons", name), { recursive: true, force: true });
     checked.delete(name);
     lastGood.delete(name);
     revs.delete(name);
@@ -820,16 +827,17 @@ export function createAddons(opts: { dir: string; file: string; git?: GitRunner;
     return {};
   }
 
-  async function handle(msg: AddonsRequest): Promise<unknown> {
+  async function handle(msg: AddonsRequest, ctx: { sameHost?: boolean } = {}): Promise<unknown> {
+    const sameHost = ctx.sameHost ?? true;
     switch (msg.type) {
       case "addons.list": {
         const s = store.get();
         return { addons: Object.keys(s.addons).sort().map(info), picks: s.picks } satisfies AddonsListResult;
       }
       case "addons.install":
-        return install(msg.source);
+        return install(msg.source, sameHost);
       case "addons.discover":
-        return discover(msg.source);
+        return discover(msg.source, sameHost);
       case "addons.checkUpdate":
         return checkUpdate(String(msg.name));
       case "addons.update":

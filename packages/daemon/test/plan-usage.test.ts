@@ -290,6 +290,44 @@ describe("plan usage", () => {
     expect(eventWindows({ five_hour: { ...ok, resetsAt: Infinity } }, 0)).toBeUndefined();
     expect(eventWindows({ five_hour: { ...ok, utilization: Infinity }, seven_day: ok }, 0)!.map((w) => w.kind)).toEqual(["weekly_all"]);
   });
+
+  it("stops polling get_usage on non-subscription accounts (rate_limits_available: false) until reset()", async () => {
+    const fn = vi.fn(async () => envTokenUsage);
+    const q = { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: fn } as never;
+    const t = createPlanTracker({ onChange: () => {}, read: () => t.refresh(q) });
+    await t.refresh(q);
+    await t.refresh(q);
+    await t.refresh(q);
+    expect(fn).toHaveBeenCalledTimes(1);
+    await t.reset();
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces concurrent refresh() calls on the same query and bounds hanging get_usage with timeoutMs", async () => {
+    vi.useFakeTimers();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let resolveSlow!: (v: unknown) => void;
+      const sameFn = vi.fn(() => new Promise((r) => (resolveSlow = r)));
+      const sameQ = { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: sameFn } as never;
+      const t = createPlanTracker({ onChange: () => {}, timeoutMs: 1_000 });
+      const p1 = t.refresh(sameQ);
+      const p2 = t.refresh(sameQ);
+      expect(sameFn).toHaveBeenCalledTimes(1);
+      resolveSlow(fakePlanUsage);
+      await Promise.all([p1, p2]);
+      expect(t.current()).toMatchObject({ plan: "team" });
+
+      const hungQ = { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: vi.fn(() => new Promise(() => {})) } as never;
+      const hung = t.refresh(hungQ);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hung;
+      expect(errSpy).toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("plan trackers per account", () => {

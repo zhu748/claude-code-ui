@@ -1,5 +1,6 @@
 // The `terminals` tool group of the claude-ui MCP server (docs/spec.md "Agent terminal access"): a session's agent lists, reads and runs
 // commands in the terminals of the Terminal panel that belong to its project.
+import { createHash } from "node:crypto";
 import { isAbsolute, relative } from "node:path";
 import { z } from "zod";
 import { ToolError, type DaemonTool, type DaemonToolCtx, type DaemonToolGroup } from "./daemon-mcp.ts";
@@ -113,8 +114,8 @@ export function createAgentTerminals(deps: AgentTerminalsDeps): DaemonToolGroup 
     const buffer = deps.terminals.buffer(id);
     if (buffer === undefined) return undefined;
     const known = deps.known();
-    // Count and total length: a token added to or removed from the store changes it, so its secrets are not answered stale.
-    const knownSig = `${known.length}:${known.reduce((n, k) => n + k.length, 0)}`;
+    // Hash actual secret values so rotating a token to another token of identical length invalidates the redaction cache.
+    const knownSig = known.length ? createHash("sha256").update(known.join("\0")).digest("hex") : "";
     const rev = deps.terminals.rev?.(id);
     if (rev !== undefined) {
       const c = wholeCache.get(id);
@@ -177,7 +178,7 @@ export function createAgentTerminals(deps: AgentTerminalsDeps): DaemonToolGroup 
     },
     async run({ cwd, signal }: DaemonToolCtx, a: { terminal: string; command: string; waitMs?: number }) {
       guard();
-      if (!a.command.trim() || /[\x00-\x08\x0a-\x1f\x7f]/.test(a.command) || Buffer.byteLength(a.command) > COMMAND_MAX_BYTES)
+      if (!a.command.trim() || /[\x00-\x08\x0a-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(a.command) || Buffer.byteLength(a.command) > COMMAND_MAX_BYTES)
         throw new ToolError(`The command must be one line of 1 to ${COMMAND_MAX_BYTES} bytes without control characters: one line only; join commands with && or ;.`);
       const { term } = await resolve(cwd, a.terminal);
       if (running.has(term.id)) throw new ToolError(`Another terminal_run is waiting on ${term.title}: wait for it, or use terminal_read.`);

@@ -101,8 +101,8 @@ export async function latestNewer(current: string, opts: { registry?: string; fe
 /** Runs a command; resolves with its exit code and combined output. */
 export type Runner = (cmd: string, args: string[]) => Promise<{ code: number | null; output: string }>;
 
-/** A Windows cmd.exe argument in double quotes; backslashes before the closing quote are doubled so `C:\dir\` cannot escape it. */
-export const winQuote = (arg: string) => `"${arg.replace(/(\\+)$/, "$1$1")}"`;
+/** A Windows cmd.exe argument in double quotes; internal quotes and trailing backslashes are escaped so neither can break out. */
+export const winQuote = (arg: string) => `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 
 export const runCommand: Runner = (cmd, args) =>
   new Promise((resolve) => {
@@ -186,6 +186,7 @@ export function createUpdater(opts: {
   let installing: Promise<string> | undefined;
   let state: UpdateState | undefined;
   let waiting: ReturnType<typeof setInterval> | undefined;
+  let checkTimer: ReturnType<typeof setInterval> | undefined;
   const setState = (s: UpdateState | undefined) => {
     state = s;
     if (s) opts.broadcast({ type: "update_state", ...s });
@@ -213,9 +214,16 @@ export function createUpdater(opts: {
     check,
     /** Checks now and every CHECK_INTERVAL_MS. */
     start() {
-      if (opts.retire) return;
+      if (opts.retire || checkTimer) return;
       void check();
-      setInterval(check, CHECK_INTERVAL_MS).unref();
+      checkTimer = setInterval(check, CHECK_INTERVAL_MS);
+      checkTimer.unref();
+    },
+    stop() {
+      clearInterval(checkTimer);
+      checkTimer = undefined;
+      clearInterval(waiting);
+      waiting = undefined;
     },
     /**
      * `update.check` (Settings > About, the palette): asks the registry now, unlike `check` failing loudly. A newer version also

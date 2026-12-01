@@ -25,9 +25,9 @@ export function waitForUploadRetry(ms: number, signal?: AbortSignal) {
 }
 
 export function chooseChunkSize() {
-  const connection = (navigator as Navigator & { connection?: { effectiveType?: string } }).connection;
+  const connection = typeof navigator === "undefined" ? undefined : (navigator as Navigator & { connection?: { effectiveType?: string } }).connection;
   if (connection?.effectiveType?.endsWith("2g")) return MIN_WORKSPACE_UPLOAD_CHUNK_BYTES;
-  return connection?.effectiveType === "3g" || window.matchMedia?.("(pointer: coarse)").matches ? CHUNK_BYTES / 4 : CHUNK_BYTES;
+  return connection?.effectiveType === "3g" || (typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches) ? CHUNK_BYTES / 4 : CHUNK_BYTES;
 }
 
 export type UploadSource = { name: string; size: number; read(offset: number, length: number): Promise<Uint8Array> };

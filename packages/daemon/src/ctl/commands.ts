@@ -173,6 +173,7 @@ export const isWsl = process.platform === "linux" && /microsoft/i.test(release()
 
 /** Opens `url` in the default browser: `open` on macOS, `cmd /c start` on Windows, `cmd.exe /c start` in WSL, else xdg-open. */
 export function openInBrowser(url: string): Promise<void> {
+  if (!/^https?:\/\//i.test(url) || /[\r\n\0"&|<>^%!]/.test(url)) return Promise.reject(new Error("refused unsafe browser URL"));
   const wsl = isWsl;
   const [cmd, args]: [string, string[]] =
     process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : wsl ? ["cmd.exe", ["/c", "start", "", url]] : ["xdg-open", [url]];

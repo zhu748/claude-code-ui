@@ -7,7 +7,14 @@ import { Then } from "./fixtures.ts";
 Then("I capture {string}", async ({ page, evidence, $testInfo }, name: string) => {
   const dir = evidenceDir(runDir());
   mkdirSync(dir, { recursive: true });
-  await page.waitForTimeout(500); // a toast or dialog that is still sliding in or fading would show half transparent
+  // Wait for running CSS transitions/animations (e.g. a toast or dialog sliding in) to finish, bounded to 500ms.
+  await page.evaluate(async () => {
+    const running = document.getAnimations().filter((a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming().endTime));
+    if (running.length) {
+      await Promise.race([Promise.allSettled(running.map((a) => a.finished)), new Promise((r) => setTimeout(r, 500))]);
+    }
+    await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+  });
   const size = page.viewportSize();
   const { feature, scenario } = testSlugs($testInfo);
   const retry = $testInfo.retry ? `-r${$testInfo.retry}` : "";

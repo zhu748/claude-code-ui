@@ -1,7 +1,9 @@
-// @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
+import { installMemoryStorage } from "./test-helpers.ts";
 import { FOCUS_TAB, NEW_TAB } from "./tabs.ts";
 import { type Split, isSession, switchRuns, clampRatio, dropZone, followSplit, loadSplit, nextAfterClose, nextSplit, parseSplit, placeIn, dropRefusal, REFUSAL_TEXT, ratioFor, saveSplit, splitTo } from "./split.ts";
+
+installMemoryStorage();
 
 const U = "0f8e7d6c-1234-4abc-8def-0123456789ab";
 const sp = (o: Partial<Split> = {}): Split => ({ dir: "row", ids: ["a", "b"], at: 1, ratio: 0.5, ...o });

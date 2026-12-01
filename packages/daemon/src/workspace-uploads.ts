@@ -149,6 +149,12 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
       const target = join(job.dir, name);
       const part = await stage(job, id);
       const fh = await open(part, OPEN_READ);
+      let closed = false;
+      const closeFh = async () => {
+        if (closed) return;
+        closed = true;
+        await fh.close();
+      };
       try {
         const st = await fh.stat({ bigint: true });
         if (!sameFile(fh.fd, part) || !st.isFile() || identity(st) !== job.stageIdentity || st.size !== BigInt(job.size)) {
@@ -162,14 +168,39 @@ export function createWorkspaceUploads(stateDir: string, fs: Pick<FsOpsContext, 
         if (msg.replace === true && existing?.isFile()) {
           if (fs.busy(target)) throw new UploadError("in_use", "The upload destination is in use.");
           beforeReplace(target);
+          // Close the stage handle before rename so Windows does not fail with EBUSY/EPERM.
+          await closeFh();
           renameSync(part, target);
         } else {
           // Exclusive and atomic. A concurrently created name (including a symlink) is preserved.
-          linkSync(part, target);
+          try {
+            linkSync(part, target);
+          } catch (err) {
+            const c = codeOf(err);
+            // Filesystems without hardlink support (exFAT, SMB, 9p): copy into an exclusively opened destination.
+            if (c !== "EXDEV" && c !== "EPERM" && c !== "ENOTSUP" && c !== "EINVAL") throw err;
+            const out = await open(target, OPEN_WRITE | constants.O_CREAT | constants.O_EXCL, 0o600);
+            try {
+              const buf = Buffer.allocUnsafe(Math.min(Math.max(job.size, 1), 256 * 1024));
+              let pos = 0;
+              while (pos < job.size) {
+                const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, job.size - pos), pos);
+                if (!bytesRead) throw new UploadError("upload_changed", "The upload's temporary file changed.");
+                let off = 0;
+                while (off < bytesRead) off += (await out.write(buf, off, bytesRead - off, pos + off)).bytesWritten;
+                pos += bytesRead;
+              }
+            } catch (copyErr) {
+              await out.close().catch(() => {});
+              await unlink(target).catch(() => {});
+              throw copyErr;
+            }
+            await out.close();
+          }
         }
         job.result = target;
       } finally {
-        await fh.close();
+        await closeFh();
       }
     }
     await save(id, job);

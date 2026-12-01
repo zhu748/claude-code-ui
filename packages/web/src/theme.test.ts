@@ -157,10 +157,10 @@ for (const { name, mode, t } of PAIRS) {
 
 // Cascade contract (GH-868): addon CSS lives in later layers (`addon.<name>`); an unlayered host rule would beat every addon rule, so no host rule may stay outside a layer.
 describe("index.css cascade layers", () => {
+  const neonCss = readFileSync(new URL("./neon-theme.css", import.meta.url), "utf8");
   /** Top-level statements: at-rule name + prelude, or "rule" for a style rule; comments and block bodies skipped. */
   const noComments = (t: string) => t.replace(/\/\*[\s\S]*?\*\//g, "").trim();
-  const topLevel = (() => {
-    const src = css;
+  const parseTopLevel = (src: string) => {
     const out: { kind: string; prelude: string }[] = [];
     let depth = 0;
     let start = 0;
@@ -187,21 +187,23 @@ describe("index.css cascade layers", () => {
       }
     }
     return out;
-  })();
+  };
+  const topLevel = parseTopLevel(css);
+  const neonTopLevel = parseTopLevel(neonCss);
 
   it("declares the layer order first, host after utilities and addon last", () => {
     expect(topLevel[0]!.prelude).toBe("@layer theme, base, components, utilities, host, addon");
   });
 
   it("keeps no host rule outside a layer", () => {
-    const loose = topLevel.filter((s) => !["@layer", "@import", "@source", "@custom-variant", "@theme", "@property"].includes(s.kind));
+    const loose = [...topLevel, ...neonTopLevel].filter((s) => !["@layer", "@import", "@source", "@custom-variant", "@theme", "@property"].includes(s.kind));
     expect(loose.map((s) => s.prelude.slice(0, 60))).toEqual([]);
-    const blocks = topLevel.filter((s) => s.kind === "@layer" && !s.prelude.includes(","));
+    const blocks = [...topLevel, ...neonTopLevel].filter((s) => s.kind === "@layer" && !s.prelude.includes(","));
     expect([...new Set(blocks.map((s) => s.prelude))].sort()).toEqual(["@layer base", "@layer host"]);
   });
 
   it("a host rule on CodeMirror (.cm-*) or xterm (.xterm*) is !important: their styles are unlayered and beat every layer", () => {
-    const rules = styleRules(css).filter((r) => LIBRARY.test(r.selector));
+    const rules = styleRules(`${css}\n${neonCss}`).filter((r) => LIBRARY.test(r.selector));
     expect(rules.length).toBeGreaterThan(0);
     expect(rules.flatMap(missingImportant)).toEqual([]);
   });

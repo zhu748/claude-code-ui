@@ -340,6 +340,10 @@ export type ClientMessage = { reqId: string; side?: string } & (
   | { type: "fs.media"; path: string; cwd?: string; hash?: string; exact?: true }
   /** Bytes of a media file, or of the file at a commit (`cwd` + `hash`, as fs.media): `length` at most 1 MiB, 0 for only size, mtime and type. The hub reads a side's media with it for GET /media. Reply MediaReadResult. */
   | { type: "media.read"; path: string; cwd?: string; hash?: string; offset: number; length: number; exact?: true }
+  /** Any regular file inside the allowlisted roots (or a session visualize file): issues a same-origin `/media/<nonce>/<name>` attachment download URL for this connection. A side's file is streamed by the hub via `fs.downloadRead`. Reply FsDownloadResult. */
+  | { type: "fs.download"; path: string }
+  /** Bytes of a regular file inside the allowlisted roots for hub-to-side download proxying (`length` at most 1 MiB, 0 for metadata only). Hub to side only: from a browser, `bad_request`. Reply FsDownloadReadResult. */
+  | { type: "fs.downloadRead"; path: string; offset: number; length: number }
   /** Bytes of a preview file (the page or a supporting file `key`) of a nonce this connection got from artifact.preview; `length` at most 1 MiB, 0 for only size and mtime. Hub to side only: from a browser, `bad_request`. The side checks the file with the rules of /artifact on every piece. Reply MediaReadResult; errors `unknown_nonce`, `not_found`. */
   | { type: "preview.read"; nonce: string; key: string; offset: number; length: number }
   /** Overwrites an existing file. Fails with `conflict` when `baseMtime` is given and the disk version differs. */
@@ -923,6 +927,10 @@ export type HtmlPreviewResult = { url: string; size: number; mtime: number; outs
 export type FsMediaResult = { url: string; mime: string; size: number; mtime: number };
 /** `data`: base64 of the bytes at the offset (shorter at the end of the file); `size` of the whole file; `mtime` 0 for a file at a commit. */
 export type MediaReadResult = { data: string; size: number; mtime: number; mime: string };
+/** `url`: same-origin `/media/<nonce>/<name>` attachment download URL for this connection. */
+export type FsDownloadResult = { url: string; name: string; size: number };
+/** Piece of a regular file read by the hub from a side for GET /media download proxying. */
+export type FsDownloadReadResult = { data: string; name: string; size: number; mtime: number };
 export type FsWriteResult = { mtime: number };
 /** The path an fs.create / fs.rename / fs.duplicate made (parent as fs.list gives it, plus the name). */
 export type FsPathResult = { path: string };

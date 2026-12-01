@@ -1,21 +1,21 @@
 // Popup viewer: a modal dialog showing a file, a diff, a plan or the Changes view opened from the timeline or the palette
 // (docs/spec.md "Session view UX"). Esc or Close closes it; focus is trapped and returns to the control that opened it.
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { MultiFileDiff } from "./diffs.tsx";
 import { Dialog } from "@base-ui/react/dialog";
 import type { EditorView } from "@codemirror/view";
 import type { FsMediaResult, FsReadResult } from "@claude-ui/protocol";
-import { Columns2Icon, ExternalLinkIcon, RotateCwIcon, Rows2Icon, SquareArrowOutUpRightIcon, XIcon } from "lucide-react";
+import { Columns2Icon, DownloadIcon, ExternalLinkIcon, RotateCwIcon, Rows2Icon, SquareArrowOutUpRightIcon } from "lucide-react";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
 import { useNarrow } from "@/lib/use-narrow.ts";
 import { cn } from "@/lib/utils";
 import type { RepoList } from "./repo-choice.ts";
-import { ChangesPanel, loadStyle, saveStyle, type DiffStyle } from "./changes-panel.tsx";
+import { DialogClose, loadStyle, saveStyle, type DiffStyle } from "./panel-primitives.tsx";
 import type { connect, RequestError } from "./client.ts";
 import { sessionDiffChoice } from "./diff-mode.ts";
+import { downloadFile } from "./download.ts";
 import { readFailure, mediaKind } from "./files.ts";
-import { CodeEditor } from "./files-panel.tsx";
 import { shownPrompt } from "./config-dialog.tsx";
 import { trapTab } from "./focus-trap.ts";
 import { t, useT } from "./i18n.ts";
@@ -26,6 +26,11 @@ import { CwdContext, DIFF_OPTIONS, InputDiff } from "./tool-card.tsx";
 import { diffThemes } from "./code-palette.ts";
 import { useColorTheme, useDark } from "./theme.ts";
 import { callPath, type CompareSide, type ViewerTarget } from "./viewer.ts";
+
+export { DialogClose };
+
+const LazyChangesPanel = lazy(() => import("./changes-panel.tsx").then((m) => ({ default: m.ChangesPanel })));
+const LazyCodeEditor = lazy(() => import("./files-panel.tsx").then((m) => ({ default: m.CodeEditor })));
 
 /** What this dialog shows: a file opens in the file dialog (file-dialog.tsx). */
 type PopupTarget = Exclude<ViewerTarget, { kind: "file" }>;
@@ -116,20 +121,6 @@ function Header({ text, children }: { text: string; children?: React.ReactNode }
   );
 }
 
-/** The X of a dialog header. */
-export function DialogClose() {
-  const t = useT();
-  return (
-    <Dialog.Close
-      aria-label={t("files.close")}
-      data-testid="viewer-close"
-      className="grid size-7 shrink-0 place-items-center rounded-md text-faint outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring max-md:size-11 pointer-coarse:size-11"
-    >
-      <XIcon className="size-4" />
-    </Dialog.Close>
-  );
-}
-
 function Content({ target, client, cwd, view, sessionId, repos, ignoreSubmodules, project, onOpenInEditor, onOpenInTab }: { target: PopupTarget; client: Client; cwd: string; view?: SessionView; sessionId?: string; repos?: RepoList; ignoreSubmodules?: boolean; project?: string; onOpenInEditor: (path: string, line?: number) => void; onOpenInTab?: (path: string) => void }) {
   const t = useT();
   const text = title(target, cwd);
@@ -158,7 +149,9 @@ function Content({ target, client, cwd, view, sessionId, repos, ignoreSubmodules
           <Header text={text} />
           {view ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              <ChangesPanel client={client} view={view} cwd={cwd} repos={repos} ignoreSubmodules={ignoreSubmodules} project={project} onOpen={onOpenInEditor} initialChoice={sessionId ? sessionDiffChoice.get(sessionId) : undefined} />
+              <Suspense fallback={null}>
+                <LazyChangesPanel client={client} view={view} cwd={cwd} repos={repos} ignoreSubmodules={ignoreSubmodules} project={project} onOpen={onOpenInEditor} initialChoice={sessionId ? sessionDiffChoice.get(sessionId) : undefined} />
+              </Suspense>
             </div>
           ) : (
             <p className="p-4 text-muted-foreground text-sm">{t("files.viewer.noSession")}</p>
@@ -230,7 +223,9 @@ function FileBody({ client, cwd, path, line, header, controls, onOpenInEditor, o
   const t = useT();
   const [reload, setReload] = useState(0);
   const [loaded, setLoaded] = useState<Loaded>();
+  const [downloadErr, setDownloadErr] = useState<string>();
   const viewRef = useRef<EditorView | undefined>(undefined);
+  useEffect(() => setDownloadErr(undefined), [path]);
   useEffect(() => {
     let live = true;
     (async () => {
@@ -250,6 +245,15 @@ function FileBody({ client, cwd, path, line, header, controls, onOpenInEditor, o
       live = false;
     };
   }, [client, path, reload]);
+  const handleDownload = () => {
+    setDownloadErr(undefined);
+    void downloadFile(client.request, path).catch((e: Error) => setDownloadErr(e.message));
+  };
+  const downloadButton = (
+    <Button size="icon-sm" variant="ghost" className="max-md:size-11" onClick={handleDownload} title={t("files.download.button")} aria-label={t("files.download.button")} data-testid="viewer-download">
+      <DownloadIcon />
+    </Button>
+  );
   const reloadButton = (
     <Button size="icon-sm" variant="ghost" className="max-md:size-11" onClick={() => setReload((n) => n + 1)} title={t("files.reloadFromDisk")} aria-label={t("files.reloadFromDisk")}>
       <RotateCwIcon />
@@ -260,22 +264,37 @@ function FileBody({ client, cwd, path, line, header, controls, onOpenInEditor, o
       {header(
         <>
           {controls}
+          {downloadButton}
           <OpenInFiles path={path} line={line} onOpen={onOpenInEditor} onTab={onOpenInTab} cwd={cwd} />
           {reloadButton}
         </>,
+      )}
+      {downloadErr && (
+        <p role="alert" className="border-b px-4 py-1.5 text-destructive text-xs" data-testid="viewer-download-error">
+          {downloadErr}
+        </p>
       )}
       {!loaded ? (
         <p className="p-4 text-muted-foreground text-sm" role="status" data-testid="viewer-loading">
           {t("files.loadingFile")}
         </p>
       ) : loaded.kind === "error" ? (
-        <p role={loaded.notice ? "status" : "alert"} className="p-4 text-muted-foreground text-sm" data-testid="viewer-error">
-          {loaded.text}
-        </p>
+        <div className="flex flex-col items-start gap-2 p-4">
+          <p role={loaded.notice ? "status" : "alert"} className="text-muted-foreground text-sm" data-testid="viewer-error">
+            {loaded.text}
+          </p>
+          {loaded.notice && (
+            <Button size="xs" variant="outline" className="max-md:h-11 pointer-coarse:h-11" onClick={handleDownload} data-testid="viewer-notice-download">
+              <DownloadIcon /> {t("files.download.button")}
+            </Button>
+          )}
+        </div>
       ) : loaded.kind === "media" ? (
-        <MediaView key={loaded.media.url} path={path} media={loaded.media} />
+        <MediaView key={loaded.media.url} path={path} media={loaded.media} onDownload={handleDownload} />
       ) : (
-        <CodeEditor path={path} doc={loaded.doc} readOnly tabbable line={line} viewRef={viewRef} onChange={noop} onSave={noop} onSend={noop} />
+        <Suspense fallback={null}>
+          <LazyCodeEditor path={path} doc={loaded.doc} readOnly tabbable line={line} viewRef={viewRef} onChange={noop} onSave={noop} onSend={noop} />
+        </Suspense>
       )}
     </>
   );
@@ -286,8 +305,11 @@ function DiffBody({ client, cwd, call, header, onOpenInEditor, onOpenInTab }: { 
   const t = useT();
   const [show, setShow] = useState<"diff" | "file">("diff");
   const [chosen, setChosen] = useState<DiffStyle>(loadStyle);
+  const [downloadErr, setDownloadErr] = useState<string>();
   const narrow = useNarrow();
   const style: DiffStyle = narrow ? "unified" : chosen;
+  const path = callPath(call);
+  useEffect(() => setDownloadErr(undefined), [path]);
   const switcher = (
     <div className="flex rounded-md bg-secondary p-0.5" role="group" aria-label={t("files.viewer.view")}>
       {(["diff", "file"] as const).map((s) => (
@@ -324,15 +346,34 @@ function DiffBody({ client, cwd, call, header, onOpenInEditor, onOpenInTab }: { 
       ))}
     </div>
   );
-  if (show === "file") return <FileBody client={client} cwd={cwd} path={callPath(call)} header={header} controls={switcher} onOpenInEditor={onOpenInEditor} onOpenInTab={onOpenInTab} />;
+  if (show === "file") return <FileBody client={client} cwd={cwd} path={path} header={header} controls={switcher} onOpenInEditor={onOpenInEditor} onOpenInTab={onOpenInTab} />;
   return (
     <>
       {header(
         <>
           {switcher}
           {styles}
-          <OpenInFiles path={callPath(call)} onOpen={onOpenInEditor} onTab={onOpenInTab} cwd={cwd} />
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="max-md:size-11"
+            onClick={() => {
+              setDownloadErr(undefined);
+              void downloadFile(client.request, path).catch((e: Error) => setDownloadErr(e.message));
+            }}
+            title={t("files.download.button")}
+            aria-label={t("files.download.button")}
+            data-testid="viewer-download"
+          >
+            <DownloadIcon />
+          </Button>
+          <OpenInFiles path={path} onOpen={onOpenInEditor} onTab={onOpenInTab} cwd={cwd} />
         </>,
+      )}
+      {downloadErr && (
+        <p role="alert" className="border-b px-4 py-1.5 text-destructive text-xs" data-testid="viewer-download-error">
+          {downloadErr}
+        </p>
       )}
       <div tabIndex={0} aria-label={t("files.viewer.diff")} className="min-h-0 flex-1 overflow-auto p-2 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
         <InputDiff tool={call.tool} input={call.input} diffStyle={style} />

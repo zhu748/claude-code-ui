@@ -34,3 +34,7 @@ Then("the stash {string} is listed", async ({ page }, message: string) => {
 Then("no stash is listed", async ({ page }) => {
   await expect(page.getByTestId("stash-section")).toContainText("No stashes", { timeout: 30_000 });
 });
+
+Then("the project has {int} stash entry/entries", async ({ project }, n: number) => {
+  expect(git(project.path, "stash", "list").split("\n").filter(Boolean)).toHaveLength(n);
+});

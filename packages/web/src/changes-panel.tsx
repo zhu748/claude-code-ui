@@ -1,6 +1,5 @@
 // Changes tab (docs/spec.md "Layout"): files changed in the session, or in the working tree against HEAD or a branch, each with its diff, like OpenCode's review panel.
-import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from "react";
-import { useNarrow } from "@/lib/use-narrow.ts";
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type { FsMediaResult, FsReadResult, GitDiff, GitDiffResult, GitLogResult, GitOperation, GitOperationResult, GitRepo, GitStatusResult } from "@claude-ui/protocol";
 import type { DiffLineAnnotation, SelectedLineRange } from "@pierre/diffs";
 import { PierreFileDiff, usePierre } from "./diffs.tsx";
@@ -39,9 +38,27 @@ import { SelectionMenu, useMenuGate } from "./selection-menu.tsx";
 import { RollbackDialog, RollbackMenu, type RowMenuItem } from "./rollback-dialog.tsx";
 import { externalEntries, useOpenExternal } from "./open-external-menu.ts";
 import { repoLabel, selectorVisible, useSelectedRepo, type RepoList } from "./repo-choice.ts";
+import {
+  badgeOf,
+  KIND_COLOR,
+  KindBadge,
+  kindTitle,
+  ListResizer,
+  loadListWidth,
+  loadStyle,
+  RepoBadge,
+  saveListWidth,
+  saveStyle,
+  StatsText,
+  SubmoduleBadge,
+  useNarrow,
+  type DiffStyle,
+  type Kind,
+} from "./panel-primitives.tsx";
+
+export { KindBadge, ListResizer, loadListWidth, loadStyle, RepoBadge, saveListWidth, saveStyle, StatsText, SubmoduleBadge, useNarrow, type DiffStyle, type Kind };
 
 type Client = ReturnType<typeof connect>;
-export type DiffStyle = "unified" | "split";
 /** Disk content of a changed file: "" once deleted. */
 type Disk = { content?: string; deleted?: boolean; error?: string; notice?: boolean };
 /** `kind`: OpenCode's file badge, A(dded) / D(eleted) / M(odified). */
@@ -59,34 +76,11 @@ type Row = { path: string; /** Relative to the repository top, as git names it (
   /** A changed image (git modes): shown as images, not a text diff. */
   image?: { before?: ImagePane; after?: ImagePane };
 };
-export type Kind = "A" | "D" | "M" | "R";
 type HunkMeta = { index: number; first: number; last: number };
 const OP_RESULT_IDS = { testId: "changes-op-result", errorId: "changes-op-error" };
 const SUB_PROBES = 10;
 const SUB_PARALLEL = 4;
-const KIND_KEY = { A: "files.changes.added", D: "files.changes.deleted", M: "files.changes.modified", R: "files.changes.renamed", U: "files.changes.untracked" } as const;
-const kindTitle = (k: keyof typeof KIND_KEY) => t(KIND_KEY[k]);
-/** The badge letter of a row: untracked additions show `U`. */
-const badgeOf = (r: { kind: Kind; untracked?: boolean }) => (r.kind === "A" && r.untracked ? "U" : r.kind);
 const MODE_KEY = { session: "files.changes.modeSession", uncommitted: "files.changes.modeUncommitted", branch: "files.changes.modeBranch" } as const;
-const KIND_COLOR = { A: "text-success", D: "text-destructive", M: "text-info", R: "text-warning", U: "text-destructive" } as const;
-
-// Diff style like OpenCode's review panel: split by default, the choice kept per browser; below md always unified.
-const STYLE_KEY = "claude-ui.diffStyle";
-export function loadStyle(): DiffStyle {
-  try {
-    return localStorage.getItem(STYLE_KEY) === "unified" ? "unified" : "split";
-  } catch {
-    return "split";
-  }
-}
-export function saveStyle(s: DiffStyle) {
-  try {
-    localStorage.setItem(STYLE_KEY, s);
-  } catch {
-    // Storage blocked: the choice lasts while the panel is open.
-  }
-}
 
 // Wide file sidebar as a folder tree (default) or a flat list by path, per browser.
 const LIST_VIEW_KEY = "claude-ui.changesListView";
@@ -105,67 +99,6 @@ function saveListView(v: ListView) {
     // Storage blocked: the choice lasts while the panel is open.
   }
 }
-
-// File sidebar width after a drag, per browser; unset: OpenCode's 240px (200px in a narrow panel).
-const LIST_WIDTH_KEY = "claude-ui.changesListWidth";
-export function loadListWidth(key = LIST_WIDTH_KEY): number | undefined {
-  try {
-    const n = Number(localStorage.getItem(key));
-    return n > 0 ? n : undefined;
-  } catch {
-    return undefined;
-  }
-}
-export function saveListWidth(w: number | undefined, key = LIST_WIDTH_KEY) {
-  try {
-    if (w) localStorage.setItem(key, String(w));
-    else localStorage.removeItem(key);
-  } catch {
-    // Storage blocked: the width lasts while the panel is open.
-  }
-}
-
-/** Drag handle (or arrow keys) between the file sidebar and the diff; double click restores the default width. */
-export function ListResizer({
-  list,
-  width,
-  onResize,
-  label,
-  testId = "changes-list-resizer",
-}: {
-  list: RefObject<HTMLDivElement | null>;
-  width: number | undefined;
-  onResize: (w: number | undefined) => void;
-  label?: string;
-  testId?: string;
-}) {
-  useT();
-  // 160px up to the panel width less 240px for the diff.
-  const clamp = (w: number) => {
-    const room = list.current?.parentElement?.clientWidth || Infinity;
-    return Math.round(Math.max(160, Math.min(w, room - 240)));
-  };
-  const now = () => width ?? (list.current?.offsetWidth || 240);
-  return (
-    <div
-      role="separator"
-      aria-orientation="vertical"
-      aria-label={label ?? t("files.changes.resizeList")}
-      aria-valuenow={now()}
-      tabIndex={0}
-      className="-ml-1 w-1 shrink-0 cursor-col-resize touch-none hover:bg-primary/30 focus-visible:bg-primary/30"
-      data-testid={testId}
-      onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
-      onPointerMove={(e) => e.currentTarget.hasPointerCapture(e.pointerId) && list.current && onResize(clamp(e.clientX - list.current.getBoundingClientRect().left))}
-      onDoubleClick={() => onResize(undefined)}
-      onKeyDown={(e) => {
-        const d = { ArrowLeft: -32, ArrowRight: 32 }[e.key];
-        if (d) (e.preventDefault(), onResize(clamp(now() + d)));
-      }}
-    />
-  );
-}
-export { useNarrow };
 // List view and its sort: one separator whatever the daemon's OS (the tree view joins with "/" too).
 const slashed = (s: string) => s.replaceAll("\\", "/");
 
@@ -1079,43 +1012,6 @@ export function ChangesPanel({
         </div>
       )}
     </div>
-  );
-}
-
-export function StatsText({ stats }: { stats: Stats }) {
-  return (
-    <span className="shrink-0 font-mono text-xs" data-testid="change-stats">
-      <span className="text-success">+{stats.added}</span>
-      <span className="ml-1 text-destructive">-{stats.removed}</span>
-    </span>
-  );
-}
-
-export function SubmoduleBadge() {
-  useT();
-  return (
-    <span className="shrink-0 rounded bg-secondary px-1 text-[11px] text-muted-foreground" data-testid="submodule-badge">
-      {t("files.changes.submodule")}
-    </span>
-  );
-}
-
-export function RepoBadge() {
-  useT();
-  return (
-    <span className="shrink-0 rounded bg-secondary px-1 text-[11px] text-muted-foreground" data-testid="repo-badge">
-      {t("files.changes.repository")}
-    </span>
-  );
-}
-
-export function KindBadge({ kind, untracked }: { kind: Kind; untracked?: boolean }) {
-  useT();
-  const k = badgeOf({ kind, untracked });
-  return (
-    <span className={cn("w-4 shrink-0 text-center font-[530] font-mono text-[11px]", KIND_COLOR[k])} title={kindTitle(k)} data-testid="change-badge">
-      {k}
-    </span>
   );
 }
 

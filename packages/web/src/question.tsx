@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { useT } from "./i18n.ts";
 import { DOCK, TRAY } from "./permission.tsx";
 import type { QuestionRequest } from "./store.ts";
-import { VisualizeAnswerContext } from "./visualize-block.tsx";
+import { VisualizeAnswerContext } from "./visualize-context.ts";
 
 /** `other`: the Other free text, undefined while Other is not chosen. */
 export type Choice = { chosen: string[]; other?: string };

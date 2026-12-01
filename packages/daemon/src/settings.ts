@@ -3,6 +3,7 @@
 import { isAbsolute } from "node:path";
 import { createJsonFile } from "./json-file.ts";
 import { marksOk } from "./back-marks.ts";
+import { winPathKind } from "./remote-path.ts";
 import { EFFORTS, ENGINES, parseEditorCommand, PROJECT_OVERRIDES_SIDES_MAX, APP_ICON_MAX, COMMIT_INSTRUCTION_MAX, AUTO_REPOSITORY_DETECTION, DEFAULT_BRANCH_TEMPLATE, jiraUrlProblem, JIRA_HTTPS_RULE, LABEL_EMOJI_MAX, LABEL_ENTRIES_MAX, LABEL_ICON_MAX, LABEL_NAME_MAX, PARENT_FOLDER_MODES, SESSION_MODES, WORKER_MODES, type BackMark, type LastUsed, type ProjectOverrides, type Settings, type SettingsPatch } from "@claude-ui/protocol";
 
 export const DEFAULTS: Settings = { orchestration: { enabled: false, workerCap: 4, workerCapTotal: 0, maxDepth: 2, maxChildren: 4, stallMinutes: 20, keepWarmMinutes: 55, workerMode: "coordinator", workerNotifications: true, closeFinished: true }, sessions: { defaultMode: "auto", engine: "claude" }, opencode: { path: "" }, usageLimit: { autoContinue: true }, focus: { nextForYou: false }, notifications: { desktop: true }, power: { keepAwake: false }, performance: { monitor: true }, chrome: { enabled: false }, chat: { visualize: true }, terminalAccess: { enabled: true }, inlineTask: { enabled: true, model: "haiku", openCodeModel: "", maxTurns: 10 }, fork: { enabled: true }, claude: { account: "" }, history: { enabled: true, exclude: ["**/node_modules/**", "**/.git/**"] }, jira: { url: "", email: "", template: DEFAULT_BRANCH_TEMPLATE, jql: "" }, git: { autoRepositoryDetection: true, repositoryScanMaxDepth: 1, repositoryScanIgnoredFolders: ["node_modules"], scanRepositories: [], ignoredRepositories: [], detectSubmodules: true, detectSubmodulesLimit: 10, ignoreSubmodules: false, openRepositoryInParentFolders: "always", commitMessageInstruction: "", commitMessageInstructions: {}, commitMessageWarm: false, commitMessageEngine: "claude", commitMessageModel: "haiku", commitMessageOpenCodeModel: "" }, launcher: { port: 4280, roots: [], tailscale: false, lan: false, allowBypass: false, updateCheck: true, osNotify: true, open: true }, labels: { projects: {}, sides: {} }, projects: { overrides: {}, lastUsed: {} }, editor: { command: "", name: "" }, back: { marks: {} }, app: { icon: "", name: "" } };
@@ -155,7 +156,7 @@ const CHECKS: { [S in keyof Settings]: { [K in keyof Settings[S]]: Check } } = {
     defaultMode: { valid: (v) => (SESSION_MODES as readonly unknown[]).includes(v), label: "Default permission mode", rule: `one of ${SESSION_MODES.join(", ")}` },
     engine: { valid: (v) => (ENGINES as readonly unknown[]).includes(v), label: "Engine", rule: `one of ${ENGINES.join(", ")}` },
   },
-  opencode: { path: { valid: (v) => typeof v === "string" && v.length <= 1000 && !v.includes("\0") && (v === "" || isAbsolute(v)), label: "OpenCode binary path", rule: "empty (find opencode on PATH) or an absolute path" } },
+  opencode: { path: { valid: (v) => typeof v === "string" && v.length <= 1000 && !v.includes("\0") && (v === "" || (isAbsolute(v) && winPathKind(v) === "other")), label: "OpenCode binary path", rule: "empty (find opencode on PATH) or an absolute local path" } },
   usageLimit: { autoContinue: bool("Continue automatically after a usage limit resets") },
   focus: { nextForYou: bool("Next for you suggestions on the Focus page") },
   notifications: { desktop: bool("Desktop notifications") },
@@ -227,7 +228,8 @@ const CHECKS: { [S in keyof Settings]: { [K in keyof Settings[S]]: Check } } = {
 export const SETTINGS_SCOPE: { [S in keyof Settings]: "synced" | "hub" } = {
   orchestration: "synced",
   sessions: "synced",
-  opencode: "synced",
+  // The binary path is OS/machine-specific: never sync a Hub's local path onto a Side.
+  opencode: "hub",
   usageLimit: "synced",
   focus: "synced",
   notifications: "synced",

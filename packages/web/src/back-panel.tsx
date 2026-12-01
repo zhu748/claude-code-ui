@@ -1,31 +1,21 @@
 // "I'll be back" UI (docs/spec.md, plan section 6): the mark panel of a reply, the button, the collapsed brief row of the timeline and the reminder cards.
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { AlarmClockIcon, BookmarkCheckIcon, BookmarkIcon, CheckIcon, ChevronDownIcon, ClockIcon, LoaderCircleIcon, RefreshCwIcon, TriangleAlertIcon, XIcon } from "lucide-react";
+import { AlarmClockIcon, BookmarkIcon, CheckIcon, ChevronDownIcon, ClockIcon, LoaderCircleIcon, RefreshCwIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { BACK_NOTE_MAX, type BackMark } from "@claude-ui/protocol";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { MessageAction, MessageResponse } from "@/components/ai-elements/message";
+import { MessageResponse } from "@/components/ai-elements/message";
+import { BackButton, RING } from "./back-controls.tsx";
 import { aboutOf, fallbackBrief, formatInterval, intervalWords, onFired, parseBrief, parseInterval, type Fired } from "./back-marks.ts";
 import { useT, type Key } from "./i18n.ts";
 import { TOAST_CARD } from "./toast.tsx";
 
+export { BackButton, RING };
+
 const clock = (at: number) => new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(at);
 /** Panel and row targets: 28 px from md up, 44 px below. */
-/** The 2px --ring outline (plan 6.0 Focus); the shared Button only draws a halo. */
-export const RING = "focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[2.5px] focus-visible:outline-ring";
 const BTN = `max-md:h-11 max-md:px-3 ${RING}`;
 const INPUT = "h-7 min-w-0 rounded-md border-[0.5px] border-border bg-background px-2 text-base text-foreground outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[2.5px] focus-visible:outline-ring max-md:h-11 md:text-[13px]";
-
-/** The "I'll be back" button of a reply's action row. Marked: a plain button that goes to the panel (never a toggle: Done is only in the panel). */
-export function BackButton({ partId, marked, onMark, onGo }: { partId: string; marked: boolean; onMark: () => void; onGo: () => void }) {
-  const tr = useT();
-  const text = tr(marked ? "app.back.marked" : "app.back.mark");
-  return (
-    <MessageAction data-back-button={partId} className={`max-md:size-11 max-md:ml-1 ${RING}`} title={text} label={text} onClick={marked ? onGo : onMark}>
-      {marked ? <BookmarkCheckIcon className="text-foreground" /> : <BookmarkIcon />}
-    </MessageAction>
-  );
-}
 
 const Spin = () => <LoaderCircleIcon aria-hidden className="size-4 shrink-0 animate-spin motion-reduce:animate-none" />;
 

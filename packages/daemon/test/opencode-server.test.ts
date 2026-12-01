@@ -1,6 +1,5 @@
-// The OpenCode engine over the daemon's WebSocket: a real daemon, the fake `opencode` binary and its fake server (fixtures/opencode).
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,12 +8,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { ALL_CAPABILITIES, TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type ServerMessage } from "@claude-ui/protocol";
 import { createProjects } from "../src/projects.ts";
-import { createOpenCodeServer } from "../src/opencode-server.ts";
+import { createOpenCodeServer, lookup, invocation } from "../src/opencode-server.ts";
 import { createSettings } from "../src/settings.ts";
 import { createDaemon } from "../src/server.ts";
 import { OPENCODE_CAPABILITIES } from "../src/opencode-engine.ts";
 import { fakeQuery } from "./fake-query.ts";
 
+describe("opencode-server", () => {
 const BIN = fileURLToPath(new URL("./fixtures/opencode/fake-opencode-bin.mjs", import.meta.url));
 const BIN2 = fileURLToPath(new URL("./fixtures/opencode2/fake-opencode2-bin.mjs", import.meta.url));
 const history = JSON.parse(readFileSync(new URL("./fixtures/opencode/history.json", import.meta.url), "utf8"));
@@ -558,3 +558,187 @@ const d_listOpenCode = async (d: Awaited<ReturnType<typeof boot>>) => {
   await until(() => d.inbox.some((m) => m.type === "sessions.changed"));
   return d_list(d);
 };
+});
+
+describe("opencode-lookup", () => {
+const files = (...list: string[]) => (f: string) => list.includes(f);
+const WIN_SHIM = "/mnt/c/Program Files/nodejs/opencode";
+const PATH = "/usr/local/bin:/usr/bin:/mnt/c/WINDOWS:/mnt/c/Program Files/nodejs:/snap/bin";
+const linux = { platform: "linux" as const, home: "/home/alice" };
+
+describe("OpenCode lookup (GH-716)", () => {
+  it.each<[string, boolean, string[], object]>([
+    ["in WSL a binary on a Windows drive is skipped; a later Linux one on PATH is used", true, [WIN_SHIM, "/snap/bin/opencode"], { cmd: ["/snap/bin/opencode"] }],
+    ["in WSL the installer's ~/.opencode/bin is used when PATH holds only the Windows one", true, [WIN_SHIM, "/home/alice/.opencode/bin/opencode"], { cmd: ["/home/alice/.opencode/bin/opencode"] }],
+    ["in WSL with only the Windows one: no command, the Windows file is named", true, [WIN_SHIM], { windows: WIN_SHIM }],
+    ["outside WSL /mnt is an ordinary folder", false, [WIN_SHIM, "/home/alice/.opencode/bin/opencode"], { cmd: [WIN_SHIM] }],
+    ["outside WSL PATH wins over ~/.opencode/bin", false, ["/usr/bin/opencode", "/home/alice/.opencode/bin/opencode"], { cmd: ["/usr/bin/opencode"] }],
+    ["nothing anywhere: neither a command nor a Windows file", true, [], {}],
+  ])("lookup finds the OpenCode binary: %s", (_name, wsl, present, expected) => {
+    expect(lookup({ PATH }, { ...linux, wsl, exists: files(...present) })).toEqual(expected);
+  });
+
+  it("status names the Windows OpenCode and the fix when only that one is found", async () => {
+    const server = createOpenCodeServer({ path: () => "", env: () => ({ PATH }), lookup: { ...linux, wsl: true, exists: files(WIN_SHIM) } });
+    const s = await server.status();
+    expect(s.state).toBe("missing");
+    expect(s.message).toContain(WIN_SHIM);
+    expect(s.message).toMatch(/Install OpenCode inside the distro.*Settings › OpenCode/);
+  });
+});
+});
+
+describe("opencode-cmd-path", () => {
+const BIN = fileURLToPath(new URL("./fixtures/opencode/fake-opencode-bin.mjs", import.meta.url));
+
+describe("OpenCode .cmd launcher", () => {
+  it("invocation: a .cmd on Windows is one quoted cmd.exe line passed verbatim; anything else runs directly", () => {
+    expect(invocation("C:\\Program Files\\nodejs\\opencode.cmd", ["--version"], "win32")).toEqual({
+      file: "cmd.exe",
+      args: ["/d", "/s", "/c", '""C:\\Program Files\\nodejs\\opencode.cmd" "--version""'],
+      verbatim: true,
+    });
+    expect(invocation("C:\\bin\\opencode.exe", ["--version"], "win32")).toEqual({ file: "C:\\bin\\opencode.exe", args: ["--version"], verbatim: false });
+    expect(invocation("/usr/bin/opencode.cmd", ["serve"], "linux")).toEqual({ file: "/usr/bin/opencode.cmd", args: ["serve"], verbatim: false });
+  });
+
+  it.runIf(process.platform === "win32")("a .cmd in a folder with spaces and parentheses answers --version and serves", async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "oc-")), "Program Files (x86)", "node js");
+    mkdirSync(dir, { recursive: true });
+    const cmd = join(dir, "opencode.cmd");
+    writeFileSync(cmd, `@"${process.execPath}" "${BIN}" %*\r\n`);
+    const server = createOpenCodeServer({ path: () => cmd, env: () => ({ FAKE_OPENCODE_LOG: join(dir, "log.jsonl") }) });
+    try {
+      const up = await server.ensure();
+      expect(up.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+    } finally {
+      await server.stop();
+    }
+  }, 30_000);
+});
+});
+
+describe("opencode-server-restart", () => {
+const BIN = fileURLToPath(new URL("./fixtures/opencode/fake-opencode-bin.mjs", import.meta.url));
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0)) await c();
+});
+
+// On Windows the pid is gone before the sockets of the dead server close, so a pooled keep-alive connection still looks open: the request
+// was written into it and met a reset after the connect (`fetch failed`, read ECONNRESET), which request() must not take for a delivered request.
+it("a server that died with its connections still open is restarted by the next request, which is answered", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-"));
+  const log = join(dir, "log.jsonl");
+  const server = createOpenCodeServer({ path: () => "", command: [process.execPath, BIN], env: () => ({ FAKE_OPENCODE_LOG: log }) });
+  try {
+    const first = await server.ensure();
+    await server.request("/session");
+    // `connection: close`: the test's own connection must not stay in the shared pool.
+    await fetch(`${first.url}/__zombie`, { method: "POST", headers: { connection: "close" } });
+    expect(await server.request("/session")).toEqual([]);
+    const starts = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.type === "start");
+    expect(starts).toHaveLength(2);
+  } finally {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+// Windows, seen in a full suite: the pid of the killed server is gone and its exit not seen yet, and its listening socket still completes the
+// handshake and then resets (read or write ECONNRESET after the connect, never a refused connect). The fake's /__dying holds that window open.
+describe("a dead server whose listening socket still accepts and resets", () => {
+  const boot = async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-"));
+    const log = join(dir, "log.jsonl");
+    const server = createOpenCodeServer({ path: () => "", command: [process.execPath, BIN], env: () => ({ FAKE_OPENCODE_LOG: log }) });
+    cleanups.push(async () => (await server.stop(), rmSync(dir, { recursive: true, force: true })));
+    const first = await server.ensure();
+    await fetch(`${first.url}/__dying`, { method: "POST", headers: { connection: "close" } });
+    const starts = () => readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.type === "start");
+    return { server, starts };
+  };
+
+  it("a GET is sent to a new server and answered", async () => {
+    const { server, starts } = await boot();
+    expect(await server.request("/session")).toEqual([]);
+    expect(starts()).toHaveLength(2);
+  }, 30_000);
+
+  it("a create (POST /session, safe to send again) is sent to a new server and answered", async () => {
+    const { server, starts } = await boot();
+    const row = await server.request<{ id: string }>("/session", { method: "POST", body: {}, resend: true });
+    expect(row.id).toMatch(/^ses_/);
+    expect(starts()).toHaveLength(2);
+  }, 30_000);
+
+  it("a POST that is not safe to send again fails; the dead server is dropped and the next request starts a new one", async () => {
+    const { server, starts } = await boot();
+    await expect(server.request("/session/ses_x/prompt_async", { method: "POST", body: {} })).rejects.toThrow("fetch failed");
+    expect(server.running()).toBe(false);
+    expect(await server.request("/session")).toEqual([]);
+    expect(starts()).toHaveLength(2);
+  }, 30_000);
+});
+});
+
+describe("opencode-request", () => {
+const BIN = fileURLToPath(new URL("./fixtures/opencode/fake-opencode-bin.mjs", import.meta.url));
+const cleanups: (() => void)[] = [];
+afterEach(() => cleanups.splice(0).forEach((c) => c()));
+
+it("a request that times out is left running: the caller gets a TimeoutError, the folder is not broken, a later read gets its answer", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ocr-")));
+  const logFile = join(root, "fake.log");
+  const server = createOpenCodeServer({ path: () => "", command: [process.execPath, BIN], env: () => ({ FAKE_OPENCODE_LOG: logFile, FAKE_OPENCODE_MCP_LOAD_MS: "1500" }) });
+  cleanups.push(() => server.close());
+  const cut = await server.request("/command", { directory: root, timeoutMs: 300 }).catch((err: Error) => err);
+  expect(cut).toMatchObject({ name: "TimeoutError", message: expect.stringMatching(/GET \/command did not answer in 300 ms/) });
+  // The fake breaks a folder whose waiting request is cut off (like OpenCode 1.19.5): this one is still waiting, so the read works.
+  expect(await server.request<{ name: string }[]>("/command", { directory: root })).toEqual(expect.arrayContaining([expect.objectContaining({ name: "init" })]));
+  expect(await server.request("/mcp", { directory: root })).toEqual({});
+  const paths = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.type === "request").map((l) => l.path);
+  expect(paths.filter((p: string) => p === "/command")).toHaveLength(2);
+}, 20_000);
+
+it("two concurrent requests to a server that died restart it once; the one that times out still runs to its answer on the new server (GH-682 merged with GH-685)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ocr-")));
+  const logFile = join(root, "fake.log");
+  const server = createOpenCodeServer({ path: () => "", command: [process.execPath, BIN], env: () => ({ FAKE_OPENCODE_LOG: logFile, FAKE_OPENCODE_MCP_LOAD_MS: "1500" }) });
+  cleanups.push(() => server.close());
+  const log = () => readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
+  const srv = await server.ensure();
+  // The server stops answering and its process stays (no exit event): both requests meet it, each probes it, only the first drops it, both are sent
+  // again to the one new server.
+  await fetch(`${srv.url}/__deaf`, { method: "POST", body: "{}" });
+  await new Promise((r) => setTimeout(r, 200));
+  const [cut, status] = await Promise.all([server.request("/command", { directory: root, timeoutMs: 300 }).catch((err: Error) => err), server.request("/session/status", { directory: root })]);
+  expect(cut).toMatchObject({ name: "TimeoutError" });
+  expect(status).toEqual({});
+  const starts = log().filter((l) => l.type === "start");
+  expect(starts).toHaveLength(2);
+  // The timed-out GET /command was not cut off: it waits for the load on the new server, so the folder is not broken there.
+  await new Promise((r) => setTimeout(r, 2000));
+  expect(await server.request("/mcp", { directory: root })).toEqual({});
+  expect(log().filter((l) => l.type === "start")).toHaveLength(2);
+  expect(server.running()).toBe(true);
+}, 30_000);
+
+it("E2E harness: with CLAUDE_UI_E2E_OPENCODE_INFO the daemon writes the url and auth of its OpenCode server there; without it nothing is written", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ocr-")));
+  const info = join(root, "opencode-server.json");
+  const make = () => createOpenCodeServer({ path: () => "", command: [process.execPath, BIN] });
+  const none = make();
+  cleanups.push(() => none.close());
+  await none.ensure();
+  expect(existsSync(info)).toBe(false);
+  process.env.CLAUDE_UI_E2E_OPENCODE_INFO = info;
+  cleanups.push(() => delete process.env.CLAUDE_UI_E2E_OPENCODE_INFO);
+  const server = make();
+  cleanups.push(() => server.close());
+  await server.ensure();
+  const written = JSON.parse(readFileSync(info, "utf8")) as { url: string; auth: string };
+  expect(written.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  expect((await fetch(`${written.url}/global/health`, { headers: { authorization: written.auth } })).ok).toBe(true);
+}, 20_000);
+});

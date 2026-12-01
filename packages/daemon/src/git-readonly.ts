@@ -10,7 +10,7 @@ import { wslPathOf } from "@claude-ui/protocol";
 import { pinEnv } from "./git.ts";
 import { runGit } from "./git-runner.ts";
 import { perf } from "./perf.ts";
-import { deniedRead, pathLow } from "./risk-tier.ts";
+import { deniedRead, readPathLow } from "./risk-paths.ts";
 import { sharedLinks, type SharedDir } from "./shared-dirs.ts";
 
 /** One option: `value` absent = takes none; else the value must match (when `optional`, the bare option is fine too). */
@@ -531,7 +531,7 @@ function positionalOk(tok: string, cwd: string, isPath: boolean): boolean {
   if (head && deniedRead(head.split("/"), true)) return false;
   if (path && deniedRead(path.split("/"))) return false;
   for (const part of [head, path]) {
-    if (part && lstatSync(resolve(cwd, part), { throwIfNoEntry: false }) && !pathLow(part, cwd, false)) return false;
+    if (part && lstatSync(resolve(cwd, part), { throwIfNoEntry: false }) && !readPathLow(part, cwd)) return false;
   }
   return true;
 }
@@ -540,7 +540,7 @@ function positionalOk(tok: string, cwd: string, isPath: boolean): boolean {
 const contentOpt = (tok: string) => /^(-p|-u|--patch|--unified(=.*)?|-U\d+|--word-diff(=.*)?|--check)$/.test(tok) || (/^-[A-Za-z]{2,}$/.test(tok) && /[pu]/.test(tok.slice(1)));
 /** Options that replace the patch with names or counts. */
 const noContentOpt = (tok: string) => /^(--stat(=.*)?|--numstat|--shortstat|--name-only|--name-status|--summary|--compact-summary|--raw|-s|--no-patch)$/.test(tok) || (/^-[A-Za-z]{2,}$/.test(tok) && tok.slice(1).includes("s"));
-const regularFile = (p: string, cwd: string) => !!lstatSync(resolve(cwd, p), { throwIfNoEntry: false })?.isFile() && pathLow(p, cwd, false);
+const regularFile = (p: string, cwd: string) => !!lstatSync(resolve(cwd, p), { throwIfNoEntry: false })?.isFile() && readPathLow(p, cwd);
 
 function segmentOk(seg: string, cwd: string, facts: () => RepoSafety): boolean {
   const w = seg.trim().split(/ +/);

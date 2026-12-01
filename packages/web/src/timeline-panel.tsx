@@ -1,5 +1,5 @@
 // Timeline (docs/spec.md "Editor"): the Local history entries and the commits of the active file, below the file tree.
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
 import type { FsReadResult, GitCommit, GitLogResult, HistoryEntry, HistoryListResult } from "@claude-ui/protocol";
 import { ChevronDownIcon, ChevronRightIcon, EllipsisIcon, GitCommitHorizontalIcon, HistoryIcon, ListFilterIcon, PlusIcon } from "lucide-react";
@@ -15,8 +15,9 @@ import { timeAgo } from "./sessions.ts";
 import { MenuEntries } from "./sidebar-menus.tsx";
 import type { MenuEntry } from "./sidebar-menus.ts";
 import { timelineRows, visibleRows, type TimelineFilter, type TimelineRow } from "./timeline.ts";
-import { ViewerDialog } from "./viewer-dialog.tsx";
 import type { ViewerTarget } from "./viewer.ts";
+
+const LazyViewerDialog = lazy(() => import("./viewer-dialog.tsx").then((m) => ({ default: m.ViewerDialog })));
 
 type Client = ReturnType<typeof connect>;
 type Compare = Extract<ViewerTarget, { kind: "compare" }>;
@@ -63,6 +64,7 @@ export function TimelinePanel({ client, cwd, path, repos, stamp, dirty, mtime }:
   const [tick, setTick] = useState(0);
   const [notice, setNotice] = useState<string>();
   const [compare, setCompare] = useState<Compare>();
+  const [viewerEver, setViewerEver] = useState(false);
   const [dialog, setDialog] = useState<{ kind: "rename" | "delete"; row: Extract<TimelineRow, { source: "history" }> } | { kind: "create" }>();
   const [name, setName] = useState("");
 
@@ -117,7 +119,7 @@ export function TimelinePanel({ client, cwd, path, repos, stamp, dirty, mtime }:
         );
   const current = () => client.request<FsReadResult>({ type: "fs.read", path: path! }).then((x) => x.content);
   const show = (old: { label: string; content: Promise<string> }, next: { label: string; content: Promise<string> }) =>
-    Promise.all([old.content, next.content]).then(([a, b]) => (setNotice(undefined), setCompare({ kind: "compare", path: path!, old: { label: old.label, content: a }, new: { label: next.label, content: b } })), fail);
+    Promise.all([old.content, next.content]).then(([a, b]) => (setNotice(undefined), setViewerEver(true), setCompare({ kind: "compare", path: path!, old: { label: old.label, content: a }, new: { label: next.label, content: b } })), fail);
   const compareCurrent = (r: TimelineRow) => show({ label: sideLabel(r), content: read(r) }, { label: tr("files.timeline.current"), content: current() });
   const comparePrevious = (r: TimelineRow) => {
     const p = previousByKey.get(r.key);
@@ -266,7 +268,11 @@ export function TimelinePanel({ client, cwd, path, repos, stamp, dirty, mtime }:
         onCancel={() => setDialog(undefined)}
         testId="timeline-delete"
       />
-      <ViewerDialog target={compare} client={client} cwd={cwd} onClose={() => setCompare(undefined)} onOpenInEditor={noop} />
+      {viewerEver && (
+        <Suspense fallback={null}>
+          <LazyViewerDialog target={compare} client={client} cwd={cwd} onClose={() => setCompare(undefined)} onOpenInEditor={noop} />
+        </Suspense>
+      )}
     </section>
   );
 }

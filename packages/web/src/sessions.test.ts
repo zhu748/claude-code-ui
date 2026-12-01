@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
 import { setLocalePref } from "./i18n.ts";
 import type { SessionListItem } from "@claude-ui/protocol";
@@ -528,10 +527,10 @@ it("keepsBranch: a detached row and a worktree-* branch with createdBranch false
 
 describe("displayTitle", () => {
   afterEach(() => setLocalePref("system"));
-  it("shows the daemon placeholder titles in the app language, any other title as is", () => {
-    setLocalePref("en");
+  it("shows the daemon placeholder titles in the app language, any other title as is", async () => {
+    await setLocalePref("en");
     expect([displayTitle("New session"), displayTitle("Untitled"), displayTitle("Fix login"), displayTitle("")]).toEqual(["New session", "Untitled", "Fix login", ""]);
-    setLocalePref("vi");
+    await setLocalePref("vi");
     expect([displayTitle("New session"), displayTitle("Untitled"), displayTitle("Fix login")]).toEqual(["Phiên mới", "Chưa đặt tên", "Fix login"]);
   });
 });

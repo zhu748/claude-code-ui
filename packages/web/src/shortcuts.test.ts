@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KEYS, SHORTCUTS, canon, defaultSpec, keyLabels, matchesKey, withKey } from "./shortcuts.ts";
 import { bindingError } from "./keymap.ts";
@@ -121,11 +123,13 @@ it("keyLabels of an unbound command is empty, not a crash", () => {
 });
 
 it("the docs page generator lists bound shortcuts and skips unbound commands", () => {
-  const out = fileURLToPath(new URL("../../../docs/site/reference/shortcuts.md", import.meta.url));
-  const before = existsSync(out) ? readFileSync(out, "utf8") : undefined;
+  const dir = mkdtempSync(join(tmpdir(), "shortcuts-doc-"));
   try {
-    execFileSync(process.execPath, [fileURLToPath(new URL("../../../node_modules/tsx/dist/cli.mjs", import.meta.url)), fileURLToPath(new URL("../../../docs/site/scripts/gen-shortcuts.ts", import.meta.url))], { stdio: "pipe" });
-    const page = readFileSync(out, "utf8");
+    execFileSync(process.execPath, [fileURLToPath(new URL("../../../node_modules/tsx/dist/cli.mjs", import.meta.url)), fileURLToPath(new URL("../../../docs/site/scripts/gen-shortcuts.ts", import.meta.url))], {
+      stdio: "pipe",
+      env: { ...process.env, SHORTCUTS_OUT_DIR: dir },
+    });
+    const page = readFileSync(join(dir, "reference", "shortcuts.md"), "utf8");
     expect(page).toContain("| Toggle sidebar |");
     expect(page).not.toContain("undefined");
     for (const t of ["Open Focus", "Show guide", "MCP servers", "Slash commands", "Manage plugins"]) expect(page).not.toContain(`| ${t} |`);
@@ -134,7 +138,45 @@ it("the docs page generator lists bound shortcuts and skips unbound commands", (
     expect(page).toContain("- Rollback");
     expect(page).toContain("- Switch Claude account");
   } finally {
-    if (before !== undefined) writeFileSync(out, before);
-    else rmSync(out, { force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+it("leader prefix arms, dispatches tmux keys, times out, and cancels on Esc/unknown", async () => {
+  const { LEADER_MS, leaderStep, prefixCommand } = await import("./leader.ts");
+  const key = (k: string, init: { ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean } = {}) => ({ key: k, ctrlKey: false, metaKey: false, altKey: false, ...init });
+  expect(leaderStep(undefined, key("a", { altKey: true }), 100, true)).toEqual({ armedAt: 100, swallow: true });
+  expect(leaderStep(undefined, key("c"), 100, false)).toEqual({ swallow: false });
+  expect(leaderStep(100, key("c"), 100 + LEADER_MS, false)).toEqual({ swallow: true, run: "session.new" });
+  expect(leaderStep(100, key("3"), 200, false).run).toBe("tab.goto3");
+  expect(leaderStep(100, key("9"), 200, false).run).toBe("tab.gotoLast");
+  expect(leaderStep(100, key("?"), 200, false).run).toBe("shortcuts.open");
+  expect(leaderStep(100, key("c"), 101 + LEADER_MS, false)).toEqual({ swallow: false });
+  expect(leaderStep(100, key("a", { altKey: true }), 101 + LEADER_MS, true)).toEqual({ armedAt: 101 + LEADER_MS, swallow: true });
+  expect(leaderStep(100, key("Escape"), 200, false)).toEqual({ swallow: true, run: undefined });
+  expect(leaderStep(100, key("q"), 200, false)).toEqual({ swallow: true, run: undefined });
+  expect(leaderStep(100, key("c", { ctrlKey: true }), 200, false)).toEqual({ swallow: true, run: undefined });
+  expect(leaderStep(100, key("Shift"), 200, false)).toEqual({ armedAt: 100, swallow: false });
+  expect(prefixCommand("N")).toBe("tab.next");
+  expect(prefixCommand("0")).toBeUndefined();
+  expect([prefixCommand("%"), prefixCommand('"'), prefixCommand("o")]).toEqual(["split.right", "split.down", "split.next"]);
+});
+
+it("every shortcut and prefix key has a catalog title equal to its English title and translates by locale", async () => {
+  const { default: en } = await import("./i18n/en/index.ts");
+  const { loadLocale, setLocalePref } = await import("./i18n.ts");
+  const { PREFIX_KEYS } = await import("./leader.ts");
+  const { groupTitle, prefixTitle, shortcutTitle } = await import("./shortcut-titles.ts");
+  try {
+    for (const s of SHORTCUTS) expect(shortcutTitle(s.id, "en"), s.id).toBe(s.title);
+    for (const p of PREFIX_KEYS) expect(prefixTitle(p.id, "en"), p.id).toBe(p.title);
+    for (const g of new Set(SHORTCUTS.map((s) => s.group))) expect(en.messages[`shortcuts.group.${g}`]).toBeTruthy();
+    await loadLocale("vi");
+    expect(shortcutTitle("palette.open", "vi")).toBe("Bảng lệnh");
+    await setLocalePref("vi");
+    expect(shortcutTitle("session.new")).toBe("Phiên mới");
+    expect(groupTitle("Tabs")).toBe("Tab");
+  } finally {
+    await setLocalePref("en");
+  }
+});

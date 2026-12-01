@@ -9,12 +9,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cuonghuunguyen/claude-code-ui.git",
+    "url": "git+https://github.com/zhu748/claude-code-ui.git",
     "directory": "packages/claude-ui"
   },
-  "homepage": "https://claudecodeui.cuonghuunguyen.app/",
+  "homepage": "https://zhu748.github.io/claude-code-ui/",
   "bugs": {
-    "url": "https://github.com/cuonghuunguyen/claude-code-ui/issues"
+    "url": "https://github.com/zhu748/claude-code-ui/issues"
   },
   "keywords": [
     "claude",
@@ -45,6 +45,7 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.285",
+    "@modelcontextprotocol/sdk": "^1.31.0",
     "fuzzysort": "^3.1.0",
     "ignore": "^5.3.2",
     "node-pty": "^1.1.0",

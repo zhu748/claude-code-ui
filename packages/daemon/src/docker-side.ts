@@ -230,7 +230,7 @@ const DEST_DIRS = ["/tmp", "/dev/shm", "HOME"];
 const CP_DIR = "/tmp";
 /** $1 dir, $2 file name, $3 expected size: a stream cut off midway (size differs) is removed, never installed. */
 const COPY_SCRIPT =
-  'd=$1; if [ "$d" = HOME ]; then d=$HOME; fi; [ -n "$d" ] || exit 3; f="$d/$2"; cat > "$f" || { rm -f "$f"; exit 1; }; n=$(wc -c < "$f" | tr -d " \t"); if [ "$n" != "$3" ]; then rm -f "$f"; echo "size mismatch: wrote ${n:-?} of $3 bytes to $f" >&2; exit 4; fi; echo "$f"';
+  'd=$1; if [ "$d" = HOME ]; then d=$HOME; fi; [ -n "$d" ] || exit 3; t=$(mktemp -d "$d/claude-ui-side.XXXXXX" 2>/dev/null) || exit 1; chmod 700 "$t" 2>/dev/null || true; f="$t/$2"; cat > "$f" || { rm -rf "$t"; exit 1; }; n=$(wc -c < "$f" | tr -d " \t"); if [ "$n" != "$3" ]; then rm -rf "$t"; echo "size mismatch: wrote ${n:-?} of $3 bytes to $f" >&2; exit 4; fi; echo "$f"';
 const INSPECT_FORMAT = '{{.HostConfig.ReadonlyRootfs}}{{"\n"}}{{range .Mounts}}{{.Destination}} {{.RW}}{{"\n"}}{{end}}{{json .HostConfig.Tmpfs}}';
 
 /** Whether `docker cp` can write CP_DIR: from the inspect output (read-only root, mounts as `<dest> <rw>` lines, the tmpfs map as JSON on the last line). undefined: not parseable. */

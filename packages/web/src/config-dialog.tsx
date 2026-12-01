@@ -5,19 +5,9 @@ import { Dialog } from "@base-ui/react/dialog";
 import { XIcon } from "lucide-react";
 import { trapTab } from "./focus-trap.ts";
 import { useT } from "./i18n.ts";
+import { shownPrompt } from "./shown-prompt.ts";
 
-/** The prompt box of the shown tab (session or new-session tab); hidden tabs' boxes have no layout box. */
-// Split view (GH-356): the prompt box of the active split only, never the other split's (focusing it would make that split active). The split has none (permission panel, subagent view): null.
-export const shownPrompt = () => {
-  const find = (root: ParentNode) => root.querySelectorAll<HTMLElement>('textarea[data-prompt]');
-  // GH-401: a docked session's prompt box is never the shown tab's.
-  const own = (root: ParentNode) => [...find(root)].filter((el) => !el.closest("[data-docked-session]"));
-  if (document.querySelector('[data-testid="split"]')) {
-    const active = document.querySelector('[data-testid="split"][data-active]');
-    return (active && own(active)[0]) || null;
-  }
-  return own(document).find((el) => el.offsetParent) ?? null;
-};
+export { shownPrompt };
 
 /** `busy`: a write runs, Esc and Close do nothing (the extension's dialog stays open while adding or removing). */
 /** `finalFocus`: where the focus goes on close (default: the shown prompt box). */

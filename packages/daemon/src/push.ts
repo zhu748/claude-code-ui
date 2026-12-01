@@ -189,10 +189,56 @@ export function osNotify(p: { title: string; body: string }, platform = process.
   return new Promise<void>((resolve, reject) => run(file, args, { timeout: 10_000, windowsHide: true }, (err) => (err ? reject(err) : resolve())));
 }
 
+function isPrivateIpv4(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
+}
+
+function isPublicPushHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return false;
+  // IPv6 literal (URL.hostname keeps brackets around IPv6 addresses).
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const ip = host.slice(1, -1);
+    if (ip === "::" || ip === "::1" || ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb") || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("ff")) return false;
+    // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+    if (ip.startsWith("::ffff:")) {
+      const tail = ip.slice(7);
+      const dotted = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+      if (dotted) return !isPrivateIpv4(Number(dotted[1]), Number(dotted[2]));
+      const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hex) {
+        const hi = parseInt(hex[1]!, 16);
+        return !isPrivateIpv4((hi >> 8) & 0xff, hi & 0xff);
+      }
+      return false;
+    }
+    return true;
+  }
+  // Standard dotted IPv4 literal (Node's URL normalizes decimal/octal/hex IPv4 forms into dotted decimal).
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const parts = v4.slice(1).map(Number);
+    if (parts.some((n) => n > 255)) return false;
+    return !isPrivateIpv4(parts[0]!, parts[1]!);
+  }
+  return host.includes(".");
+}
+
 const isSubscription = (s: unknown): s is WebPushSubscription => {
   const x = s as WebPushSubscription | null;
   try {
-    return typeof x?.keys?.p256dh === "string" && typeof x.keys.auth === "string" && new URL(x.endpoint).protocol === "https:";
+    if (typeof x?.keys?.p256dh !== "string" || typeof x.keys.auth !== "string") return false;
+    const u = new URL(x.endpoint);
+    return u.protocol === "https:" && !u.username && !u.password && isPublicPushHost(u.hostname);
   } catch {
     return false;
   }

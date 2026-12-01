@@ -227,7 +227,10 @@ if (process.platform === "win32")
 const hostnames = [...(hostname ? [hostname] : []), ...lanIps];
 // Only the launcher (dist/launcher.js, the `claude-ui` bin) starts the daemon again after an update restart.
 const launched = process.env.CLAUDE_UI_LAUNCHER === "1";
-const exitSoon = (code: number) => void setTimeout(() => process.exit(code), 200);
+const exitSoon = (code: number) => {
+  cleanup();
+  setTimeout(() => process.exit(code), 300).unref();
+};
 let stopAccepting = () => {};
 // A Hub started by an attach has no launcher: its update is a retire (update.ts); the attaching Hub then starts its own build.
 const update = startedBy ? { current: version, dir: versionsDir(), registry, exit: exitSoon, retire: { onRetire: () => stopAccepting() } } : updateCheck !== false && version !== "dev" && launched ? { current: version, dir: versionsDir(), registry, exit: exitSoon } : undefined;
@@ -248,6 +251,11 @@ const wslInterop = () => {
 };
 const openExternal = { ...(isWsl && wslInterop() && { winPath: async (p: string) => (await exec("wslpath", ["-w", p])).stdout.trim() }), run: process.env.CLAUDE_UI_OPEN_LOG ? logOpen(process.env.CLAUDE_UI_OPEN_LOG) : spawnOpen, editors: () => detectEditors({ platform: process.platform, env: process.env, exists: existsSync, home: homedir() }) };
 const server = createDaemon({ daemonId, openExternal, shortcut, addonsDir: configDir(), webRoot, token, roots, push, keepAwake, onRunning: (on) => attachRunning(on), watchSleep: {}, allowBypass, idleCloseMs: idleCloseMinutes * 60_000, ...state, hostnames, sides, update, buildInfo, desktopForcedOff: osNotify === false, attached: !!startedBy, warmUp: true });
+cleanup = () => {
+  sides?.close();
+  try { server.close(); } catch {}
+  void server.stopAll().catch(() => {});
+};
 // The attach server (ADR 0009): every POSIX Hub accepts attaching Hubs on a Unix socket (mode 0600, same user). A Hub started by an attach also
 // records its install folder in `.live` (the install sweep keeps it) and ends after its Grace period.
 const attachSock = process.platform === "win32" ? undefined : attachSocketPath(process.env, configDir());

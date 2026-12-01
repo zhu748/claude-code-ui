@@ -236,3 +236,9 @@ export function rendererFor(state: Pick<AddonsState, "addons" | "picks">, target
 
 /** The code fence languages the enabled addons draw. */
 export const fenceLanguages = (addons: AddonInfo[]): string[] => [...new Set(enabledAddons(addons).flatMap((a) => a.manifest!.renderers.flatMap((r) => ("fence" in r ? [r.fence] : []))))].sort();
+
+/** Build the URL for an addon iframe entry. */
+export const frameUrl = (addon: AddonInfo, entry: string) => addon.base + entry.split("/").map(encodeURIComponent).join("/") + (addon.dev && addon.rev !== undefined ? `?v=${addon.rev}` : "");
+
+/** Imperative handle exposed by AddonFrame to post host events into the iframe. */
+export type AddonHandle = { post: (msg: import("@claude-ui/addon-sdk").EventMessage) => void };

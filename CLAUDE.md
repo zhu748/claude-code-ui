@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-GitHub Issues on `cuonghuunguyen/claude-code-ui`, via `gh` CLI. See `docs/agents/issue-tracker.md`.
+GitHub Issues on `zhu748/claude-code-ui`, via `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

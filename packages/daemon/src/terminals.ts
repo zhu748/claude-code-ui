@@ -40,7 +40,7 @@ const RETRY_MS = 10;
 type Listener = { output: (data: string) => void; exit: (exitCode: number) => void; backlog?: () => number };
 type Terminal = TerminalInfo & {
   cwd: string;
-  owner: object;
+  ownerId: number;
   pty: IPty;
   buffer: string;
   /** Bumped on every buffer append or trim: the agent terminal tools key their scrollback cleanup cache on it (a length key
@@ -217,6 +217,13 @@ export type TerminalCommand = { file: string; args: string[]; title: string; onE
 /** Parameters after `root`: test seams. */
 export function createTerminals(root = nodePtyRoot(), platform = process.platform, spawnPty = spawn, chmod = chmodSync, forkChild: typeof fork = fork) {
   const terminals = new Map<string, Terminal>();
+  const ownerIds = new WeakMap<object, number>();
+  let nextOwnerId = 0;
+  const ownerIdOf = (owner: object) => {
+    let id = ownerIds.get(owner);
+    if (id === undefined) ownerIds.set(owner, (id = ++nextOwnerId));
+    return id;
+  };
   fixSpawnHelper(root, platform, process.arch, chmod);
 
   /** `owner`: the creating connection, for MAX_TERMINALS_PER_CLIENT. */
@@ -255,7 +262,7 @@ export function createTerminals(root = nodePtyRoot(), platform = process.platfor
       title: command?.title ?? `Terminal ${n}`,
       ...(command && { login: true as const }),
       cwd,
-      owner,
+      ownerId: ownerIdOf(owner),
       pty,
       buffer: "",
       rev: 0,
@@ -424,7 +431,8 @@ export function createTerminals(root = nodePtyRoot(), platform = process.platfor
     /** Why `owner` may not open another terminal, or undefined. */
     limit(owner: object) {
       if (terminals.size >= MAX_TERMINALS) return `at most ${MAX_TERMINALS} terminals run at once; close one`;
-      if ([...terminals.values()].filter((t) => t.owner === owner).length >= MAX_TERMINALS_PER_CLIENT)
+      const id = ownerIds.get(owner);
+      if (id !== undefined && [...terminals.values()].filter((t) => t.ownerId === id).length >= MAX_TERMINALS_PER_CLIENT)
         return `at most ${MAX_TERMINALS_PER_CLIENT} terminals per browser tab; close one`;
     },
     /** Undefined once the master closed, also while the shell process lives on (onExit has not fired). */

@@ -9,7 +9,7 @@
     "build": "npm run build -w @claude-ui/web",
     "prestart": "npm run build -w claude-code-ui",
     "start": "tsx packages/daemon/src/main.ts",
-    "dev": "npm run dev -w @claude-ui/daemon & npm run dev -w @claude-ui/web",
+    "dev": "node scripts/dev.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present && tsc -p docs/site",
     "e2e": "npm run e2e -w @claude-ui/e2e --",
     "e2e:steps": "npm run steps -w @claude-ui/e2e",

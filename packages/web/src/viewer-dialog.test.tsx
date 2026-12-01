@@ -59,7 +59,7 @@ const openFileView = async (path: string, client = fakeClient(), onOpenInEditor?
 
 it("the File view of a diff target reads the file and shows it read-only", async () => {
   await openFileView("/w/a.ts");
-  expect(q("[data-testid=code-editor]")).not.toBeNull();
+  await vi.waitFor(() => expect(q("[data-testid=code-editor]")).not.toBeNull());
   const content = q(".cm-content")!;
   expect(content.textContent).toContain("l1");
   expect(content.getAttribute("tabindex")).toBe("0");
@@ -177,6 +177,7 @@ it("the changes target shows the Changes view without writing the side panel's m
   const view = applyEvent(emptySession(), { type: "event", sessionId: "s1", seq: 1, part });
   const client = fakeClient((m) => (m.type === "git.status" ? { status: { branch: "main", added: 0, removed: 0 } } : m.type === "git.diff" ? { diff: { prefix: "", base: "b".repeat(40), files: [] } } : m.type === "git.log" ? { log: { commits: [], more: false, branches: [] } } : { content: "b\n", mtime: 1 }));
   await open({ target: { kind: "changes" }, client, view, sessionId: "s1" });
+  await vi.waitFor(() => expect(q("[data-testid=diff-mode]")).not.toBeNull());
   expect(q("[data-testid=diff-mode]")!.textContent).toContain("Uncommitted");
   await click("[data-testid=diff-mode]");
   await act(async () => (q('[data-testid="diff-mode-session"]')!.click(), undefined));
@@ -227,4 +228,26 @@ it("GH-399 the diff popup offers Open in tab next to Open in Files tab, only wit
   await open({ target, onOpenInTab });
   await click("[data-testid=viewer-open-tab]");
   expect(onOpenInTab).toHaveBeenCalledWith("/w/b.ts");
+});
+
+it("ViewerDialog Download button requests fs.download for the viewed file", async () => {
+  const nonce = "c".repeat(32);
+  const clicks: { href: string; download: string }[] = [];
+  const origClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    clicks.push({ href: this.getAttribute("href") ?? "", download: this.download });
+  };
+  try {
+    const request = vi.fn(async (m: { type: string; path?: string }) => {
+      if (m.type === "fs.download") return { url: `/media/${nonce}/b.ts`, name: "b.ts", size: 12 };
+      return {};
+    });
+    const target = { kind: "diff", call: call("Edit", { file_path: "/w/b.ts", old_string: "a", new_string: "b" }) } as const;
+    await open({ target, client: { request } as never });
+    await click("[data-testid=viewer-download]");
+    expect(request).toHaveBeenCalledWith({ type: "fs.download", path: "/w/b.ts" }, { timeoutMs: 20_000 });
+    expect(clicks).toEqual([{ href: `/media/${nonce}/b.ts`, download: "b.ts" }]);
+  } finally {
+    HTMLAnchorElement.prototype.click = origClick;
+  }
 });

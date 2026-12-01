@@ -160,6 +160,8 @@ const contextUsage = (u: SDKControlGetContextUsageResponse) => ({
 
 /** A throwaway CLI that does not answer within this time is closed (killed) and the request fails. */
 export const THROWAWAY_TIMEOUT_MS = 30_000;
+/** Timeout for non-critical live-query control requests (such as post-turn context usage) so they never linger indefinitely. */
+export const LIVE_CONTROL_TIMEOUT_MS = 10_000;
 
 /**
  * Control requests outside a live query (supportedModels(), plan usage, context usage, commands) need a query; this one
@@ -322,6 +324,8 @@ export class ClaudeSession implements EngineSession {
   private staleSeen?: { size: number; received: number };
   /** The CLI compacts the conversation (status compacting until compact_boundary or another status): a silent turn. */
   private compacting = false;
+  /** Live-query compact_boundary events whose transcript isCompactSummary entry has not yet been absorbed by syncOnce(). */
+  private ownCompactions = 0;
   /** hook_started IDs without their hook_response (includeHookEvents): a hook may run long without a message. */
   private readonly hooks = new Set<string>();
   /** A sync was asked while the session was busy: it runs at the end of the turn. */
@@ -1099,6 +1103,7 @@ export class ClaudeSession implements EngineSession {
     const hadTasks = this.tasks.size > 0;
     const hadQuery = !!this.query;
     this.generation++;
+    this.ownCompactions = 0;
     this.query?.close();
     this.query = undefined;
     this.dropApprovals();
@@ -1180,7 +1185,7 @@ export class ClaudeSession implements EngineSession {
     if (this.busy()) return void (this.syncDeferred = true);
     let t: Transcript;
     try {
-      t = await this.opts.readTranscript(this.id, this.cwd);
+      t = await this.opts.readTranscript(this.id, this.cwd, this.ownCalls);
     } catch (err) {
       return void console.error(`session ${this.id}: reading the transcript failed:`, err);
     }
@@ -1207,13 +1212,30 @@ export class ClaudeSession implements EngineSession {
     const forked = tail !== undefined && !inChain;
     const timeline = new Set(this.timeline);
     const from = forked ? lastIndex(chain, (m) => timeline.has(m.uuid)) : lastIndex(chain, (m) => this.known.has(m.uuid));
-    const fresh = chain.slice(from + 1).filter((m) => !this.known.has(m.uuid));
+    const isCompact = (m: SessionMessage) => !!(m as { isCompactSummary?: boolean }).isCompactSummary;
+    const isMetaOnly = (m: SessionMessage) => !isCompact(m) && !!((m as { is_meta?: boolean; isMeta?: boolean }).is_meta || (m as { isMeta?: boolean }).isMeta);
+    let fresh = chain.slice(from + 1).filter((m) => !this.known.has(m.uuid));
     // A run of an external Agent call; the own query's runs stream to the session (their first prompt does not).
     const runs = t.runs
       .map((run) => (run.some((m) => m.parent_tool_use_id && this.ownCalls.has(m.parent_tool_use_id)) ? [] : run.slice(lastIndex(run, (m) => this.known.has(m.uuid)) + 1).filter((m) => !this.known.has(m.uuid))))
       .filter((run) => run.length);
     // A compaction (terminal CLI /compact or auto-compact) puts its summary before the preserved messages the session knows.
-    const summaries = chain.slice(0, from + 1).filter((m) => (m as { isCompactSummary?: boolean }).isCompactSummary && !this.known.has(m.uuid));
+    let summaries = chain.slice(0, from + 1).filter((m) => isCompact(m) && !this.known.has(m.uuid));
+    // Own live CLI compaction summaries (already shown via compact_boundary) and transcript-only meta records are not
+    // external turns: absorbing them keeps the warm CLI alive instead of closing it and forcing a slow cold --resume.
+    if (this.query && !runs.length) {
+      const realFresh = fresh.filter((m) => !isMetaOnly(m) && !(this.ownCompactions > 0 && isCompact(m)));
+      if (!realFresh.length) {
+        const ownSummaries = this.ownCompactions > 0 ? [...summaries, ...fresh.filter(isCompact)] : [];
+        const ownMeta = fresh.filter(isMetaOnly);
+        if (ownSummaries.length || ownMeta.length) {
+          for (const m of [...ownSummaries, ...ownMeta]) (this.known.add(m.uuid), this.own.add(m.uuid));
+          this.ownCompactions = Math.max(0, this.ownCompactions - ownSummaries.length);
+          fresh = [];
+          if (ownSummaries.length) summaries = [];
+        }
+      }
+    }
     // External messages that open or continue a turn: a CLI turn runs. A read without new ones (a prompt's sync) only ends it.
     const last = chain.at(-1);
     const open = !!last && !this.own.has(last.uuid) && turnOpen(last);
@@ -1376,7 +1398,10 @@ export class ClaudeSession implements EngineSession {
     }
     if (m.type === "system" && m.subtype === "background_tasks_changed") this.levelChanged(m.tasks);
     if (m.type === "system" && m.subtype === "status") this.compacting = m.status === "compacting";
-    if (m.type === "system" && m.subtype === "compact_boundary") this.compacting = false;
+    if (m.type === "system" && m.subtype === "compact_boundary") {
+      this.compacting = false;
+      this.ownCompactions++;
+    }
     if (m.type === "system" && m.subtype === "hook_started") this.hooks.add(m.hook_id);
     if (m.type === "system" && m.subtype === "hook_response") this.hooks.delete(m.hook_id);
     if (m.type === "system" && m.subtype === "task_notification") {
@@ -1466,6 +1491,7 @@ export class ClaudeSession implements EngineSession {
     heir.owner = this.owner;
     if (heir.owner) heir.owner.run = heir;
     this.query = this.driving = this.owner = undefined;
+    this.ownCompactions = 0;
     this.input = new InputQueue();
     heir.session.setState(this.session.currentState());
     heir.settingsChanged([]);
@@ -1490,7 +1516,19 @@ export class ClaudeSession implements EngineSession {
       if (request === this.usageRequest) this.session.emit({ type: "context_usage", id: "context_usage", usage: contextUsage(u) });
     };
     try {
-      if (this.query) return await read(this.query);
+      if (this.query) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          return await Promise.race([
+            read(this.query),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`context usage timed out after ${LIVE_CONTROL_TIMEOUT_MS} ms`)), LIVE_CONTROL_TIMEOUT_MS).unref();
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       await queued(async () => {
         if (this.query || request !== this.usageRequest) return;
         const model = this.model === "default" ? undefined : this.model;

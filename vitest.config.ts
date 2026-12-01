@@ -18,15 +18,14 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        // Only the node setup: the web setup also loads both locale files (en and vi, ~414 KB parsed) per test file, which
-        // the daemon, protocol and sdk files never read (a locale test of the daemon imports the data file itself).
+        // Only the node setup: the web setup loads the English locale (~180 KB parsed) and jsdom shims, which
+        // daemon, protocol, sdk and static web checks in packages/*/test never need.
         test: { ...shared, setupFiles: ["vitest.env.ts"], name: "node", include: ["packages/*/test/**/*.test.ts"] },
       },
       {
         extends: true,
-        // The 223 web files (jsdom) run in worker threads, not one forked process each: on Windows a forked worker has to start within vitest's fixed 60 s, which a busy machine
-        // missed for one web file in most full runs ("Failed to start forks worker ... Timeout waiting for worker to respond"; never a daemon file). Nothing in them needs a process of its own.
-        test: { ...shared, setupFiles: ["vitest.env.ts", "packages/web/src/vitest.setup.ts"], name: "web", include: ["packages/*/src/**/*.test.{ts,tsx}"], pool: "threads" },
+        // Web files (jsdom and browser-facing helpers) run in worker threads without the git/execFileSync node setup.
+        test: { ...shared, setupFiles: ["packages/web/src/vitest.setup.ts"], name: "web", include: ["packages/web/src/**/*.test.{ts,tsx}"], pool: "threads" },
       },
     ],
   },

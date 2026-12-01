@@ -75,6 +75,9 @@ export function eventWindows(w: UnifiedWindows | undefined, now = Date.now()): P
   return rows.length ? rows : undefined;
 }
 
+/** Timeout for live-query get_usage requests so a slow or unreachable usage endpoint never lingers on the CLI control channel. */
+export const LIVE_USAGE_TIMEOUT_MS = 10_000;
+
 /**
  * Latest plan usage of the account. `refresh()` after each turn on the session's query; `rateLimit()` on each
  * `rate_limit_event` (its status shows at once, then a refresh). The status ends at its reset time; one without a
@@ -87,6 +90,7 @@ export function createPlanTracker({
   read = async () => {},
   oauthToken: oauthSetting = false,
   account = () => undefined,
+  timeoutMs = LIVE_USAGE_TIMEOUT_MS,
 }: {
   onChange: (u: PlanUsage | null) => void;
   read?: () => Promise<void>;
@@ -94,6 +98,8 @@ export function createPlanTracker({
   oauthToken?: boolean | (() => boolean);
   /** Name of the active Claude account (GH-615), absent for Default. */
   account?: () => string | undefined;
+  /** Maximum wait for one live `get_usage` control request (ms). */
+  timeoutMs?: number;
 }) {
   const oauthToken = () => (typeof oauthSetting === "function" ? oauthSetting() : oauthSetting);
   /** Dropped (its account is no longer referenced): no timer, no change message. */
@@ -108,6 +114,7 @@ export function createPlanTracker({
   let request = 0;
   let readAt = 0;
   let pending: Promise<void> | undefined;
+  let inFlight: { q: Query; n: number; run: Promise<void> } | undefined;
   let headers: UnifiedWindows | undefined;
   /** The last get_usage said plan limits are unreadable (rate_limits_available false, or none yet for an env token). */
   let fallback = false;
@@ -144,23 +151,42 @@ export function createPlanTracker({
     arm();
   }
 
-  async function refresh(q: Query) {
+  function refresh(q: Query): Promise<void> {
+    // Already confirmed non-subscription / API-key account with no plan limits: skip repeated post-turn get_usage calls until reset().
+    if (usage === null && !oauthToken()) return Promise.resolve();
+    if (inFlight && inFlight.q === q) return inFlight.run;
     const n = ++request;
     readAt = Date.now();
-    try {
-      const r = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
-      if (n !== request) return;
-      let u = planUsage(r);
-      fallback = u === null || (u === undefined && oauthToken() && (usage === undefined || fallback));
-      if (fallback) u = fromEvents(r.subscription_type);
-      if (u === undefined) return;
-      usage = u;
-      if (n > statusRead && !status.statusResetsAt) setStatus({ status: "allowed" });
-      arm();
-      emit(current()!);
-    } catch (err) {
-      console.error("plan usage failed:", err);
-    }
+    const run = (async () => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const call = q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+        const r = timeoutMs > 0
+          ? await Promise.race([
+              call,
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`plan usage timed out after ${timeoutMs} ms`)), timeoutMs).unref();
+              }),
+            ])
+          : await call;
+        if (n !== request) return;
+        let u = planUsage(r);
+        fallback = u === null || (u === undefined && oauthToken() && (usage === undefined || fallback));
+        if (fallback) u = fromEvents(r.subscription_type);
+        if (u === undefined) return;
+        usage = u;
+        if (n > statusRead && !status.statusResetsAt) setStatus({ status: "allowed" });
+        arm();
+        emit(current()!);
+      } catch (err) {
+        console.error("plan usage failed:", err);
+      } finally {
+        clearTimeout(timer);
+        if (inFlight?.n === n) inFlight = undefined;
+      }
+    })();
+    inFlight = { q, n, run };
+    return run;
   }
 
   return {
@@ -173,6 +199,7 @@ export function createPlanTracker({
       // A token account cannot read plan limits: its windows come from rate_limit_events until a read says otherwise.
       fallback = oauthToken();
       pending = undefined;
+      inFlight = undefined;
       status = { status: "allowed" };
       arm();
       if (had) {

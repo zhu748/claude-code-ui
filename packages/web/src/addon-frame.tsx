@@ -3,10 +3,12 @@
 import { useContext, useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type Ref } from "react";
 import type { ErrorCode, EventMessage, Requests } from "@claude-ui/addon-sdk";
 import type { Part } from "@claude-ui/protocol";
-import { AddonApiContext, AddonsContext, bandsOf, clampHeight, enabledAddons, gate, LOG_LEVELS, type AddonInfo, type AddonLogLevel } from "./addons.ts";
+import { AddonApiContext, AddonsContext, bandsOf, clampHeight, enabledAddons, frameUrl, gate, LOG_LEVELS, type AddonHandle, type AddonInfo, type AddonLogLevel } from "./addons.ts";
 import { usePhone } from "./lib/use-narrow.ts";
 import { useColorTheme, useDark } from "./theme.ts";
 import { wholeParts, type SessionView } from "./store.ts";
+
+export { frameUrl, type AddonHandle };
 
 export type AddonRole = "pane" | "band" | "command" | "render";
 const MAX_INSERT = 32 * 1024;
@@ -17,10 +19,6 @@ const MAX_LOG = 500;
 type Reply = { id: string; ok: true; result: unknown } | { id: string; ok: false; error: { code: ErrorCode; message: string } };
 /** Host -> frame. The only `"*"` target: an opaque-origin frame has no other one. Shapes from the addon SDK (packages/addon-sdk): a part or event it does not accept fails the typecheck. */
 export const postTo = (frame: HTMLIFrameElement | null, msg: EventMessage | Reply) => frame?.contentWindow?.postMessage({ v: 1, ...msg }, "*");
-
-export const frameUrl = (addon: AddonInfo, entry: string) => addon.base + entry.split("/").map(encodeURIComponent).join("/") + (addon.dev && addon.rev !== undefined ? `?v=${addon.rev}` : "");
-
-export type AddonHandle = { post: (msg: EventMessage) => void };
 
 /** `view`: the id of the view (or "" for a command handler); `session`/`sessionId`: the owner session, whose parts `session.read` returns. */
 export function AddonFrame({ addon, entry, role, view, sessionId, session, onHeight, className, style, hidden, handle }: { /** `post`: sends an event to the frame once it has loaded (queued before). */ handle?: Ref<AddonHandle>; addon: AddonInfo; entry: string; role: AddonRole; view: string; sessionId: string; session?: SessionView; onHeight?: (px: number) => void; className?: string; style?: CSSProperties; hidden?: boolean }) {
@@ -38,7 +36,7 @@ export function AddonFrame({ addon, entry, role, view, sessionId, session, onHei
 
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
-      if (e.source !== frame.current?.contentWindow) return;
+      if ((e.origin && e.origin !== "null") || e.source !== frame.current?.contentWindow) return;
       const m = e.data as { v?: unknown; id?: unknown; type?: unknown; text?: unknown; height?: unknown; level?: unknown };
       if (!m || m.v !== 1 || typeof m.id !== "string" || typeof m.type !== "string") return;
       const { id, type } = m;

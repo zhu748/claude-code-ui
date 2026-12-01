@@ -12,7 +12,16 @@ const subs = new Set<() => void>();
 /** Reminders that fired since the last change, newest last: the in-app cards. Only a live change fills it (not the first load or a reconnect). */
 export type Fired = { sessionId: string; mark: BackMark };
 const firedSubs = new Set<(f: Fired[]) => void>();
-export const onFired = (f: (f: Fired[]) => void) => (firedSubs.add(f), () => void firedSubs.delete(f));
+let queuedFired: Fired[] = [];
+export const onFired = (f: (f: Fired[]) => void) => {
+  firedSubs.add(f);
+  if (queuedFired.length) {
+    const batch = queuedFired;
+    queuedFired = [];
+    f(batch);
+  }
+  return () => void firedSubs.delete(f);
+};
 
 /** From settings.get (`first`: no card) and settings_changed; an older daemon has no `back`. */
 export function setBack(b: Settings["back"] | undefined, first = false) {
@@ -23,13 +32,16 @@ export function setBack(b: Settings["back"] | undefined, first = false) {
   cur = next;
   live = true;
   subs.forEach((f) => f());
-  if (fired.length) firedSubs.forEach((f) => f(fired));
+  if (fired.length) {
+    if (firedSubs.size) firedSubs.forEach((f) => f(fired));
+    else queuedFired = [...queuedFired, ...fired].slice(-12);
+  }
 }
 export const getBack = () => cur;
 export const useBack = () => useSyncExternalStore((f) => (subs.add(f), () => void subs.delete(f)), getBack);
 export const markOf = (marks: Marks, sessionId: string, partId: string) => marks[sessionId]?.find((m) => m.partId === partId);
 /** Test seam. */
-export const resetBack = () => ((cur = EMPTY), (live = false));
+export const resetBack = () => ((cur = EMPTY), (live = false), (queuedFired = []));
 
 // ---- interval ----
 export type Interval = { ms: number } | { error: "format" | "min" | "max" };

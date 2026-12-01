@@ -7,6 +7,7 @@ import { SessionList } from "./sidebar.tsx";
 import { loadSidebarView, saveSidebarView } from "./sessions.ts";
 import { setLocalePref } from "./i18n.ts";
 import { SideLabel, SideState, SideStatusLine } from "./sides.tsx";
+import { RenameInput } from "./session-actions.tsx";
 
 // One actions menu per rendered row: counts the rows' renders by title.
 const rowRenders = vi.hoisted(() => [] as string[]);
@@ -1632,12 +1633,44 @@ describe("status of a project's side (GH-458)", () => {
 describe("Vietnamese", () => {
   afterEach(() => setLocalePref("system"));
   it("renders the sidebar texts in Vietnamese and switches back", async () => {
-    setLocalePref("vi");
+    await setLocalePref("vi");
     await render();
     expect(document.querySelector<HTMLInputElement>('[data-testid="session-search"]')?.placeholder).toBe("Tìm phiên");
     expect(document.body.textContent).toContain("Dự án");
     expect(document.querySelector('[data-testid="open-project"]')?.getAttribute("aria-label")).toBe("Mở dự án");
     await reactAct(async () => setLocalePref("system"));
     expect(document.querySelector<HTMLInputElement>('[data-testid="session-search"]')?.placeholder).toBe("Search sessions");
+  });
+});
+
+describe("rename-input", () => {
+  let root: ReturnType<typeof createRoot> | undefined;
+  afterEach(() => (root?.unmount(), (document.body.innerHTML = "")));
+
+  async function mount(fromMenu: boolean) {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    const onDone = vi.fn();
+    await act(async () => root!.render(<RenameInput title="Old" onDone={onDone} fromMenu={fromMenu} />));
+    return { onDone, input: el.querySelector("input")! };
+  }
+
+  it("opened from a menu: a blur right away is the closing menu's focus return; the editor takes the focus back", async () => {
+    const { onDone, input } = await mount(true);
+    await act(async () => input.blur());
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(onDone).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("opened by a double click: a blur right away ends the edit (a typed title is saved)", async () => {
+    const { onDone, input } = await mount(false);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "New");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => input.blur());
+    expect(onDone).toHaveBeenCalledWith("New");
   });
 });

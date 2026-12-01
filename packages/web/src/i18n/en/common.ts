@@ -21,4 +21,7 @@ export default {
   "common.time.minutes": "{n}m",
   "common.time.hours": "{n}h",
   "common.time.days": "{n}d",
+  "common.error": "Something went wrong",
+  "common.retry": "Try again",
+  "common.reload": "Reload",
 } as const;

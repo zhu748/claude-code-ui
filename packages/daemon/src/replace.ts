@@ -330,8 +330,8 @@ export async function replaceInFiles(
         const data = Buffer.from(joinLines(p.lines));
         if (data.equals(p.before)) continue;
         opts.snapshot(p.file, "replace");
-        ftruncateSync(p.fd, 0);
         writeAll(p.fd, data);
+        if (data.length < st.size) ftruncateSync(p.fd, data.length);
         done.push({ rel: p.path, file: p.file, before: p.before, afterHash: sha(data), lines: p.picks.length });
         changedLines += p.picks.length;
       } catch (e) {
@@ -380,8 +380,8 @@ export async function undoReplace(cwd: string, id: string, skip: string[], opts:
         continue;
       }
       opts.snapshot(file, "restore");
-      ftruncateSync(fd, 0);
       writeAll(fd, f.before);
+      if (f.before.length < st.size) ftruncateSync(fd, f.before.length);
       files++;
       lines += f.lines;
     } catch (e) {

@@ -365,11 +365,13 @@ export function createOpenCodeServer(o: OpenCodeServerOpts) {
   async function readStream(res: Response, major: 1 | 2) {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
+    const MAX_SSE_BUF = 16 << 20;
     let buf = "";
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
       buf += decoder.decode(value, { stream: true });
+      if (buf.length > MAX_SSE_BUF) throw new Error("OpenCode SSE frame exceeded 16 MiB");
       for (let i = buf.indexOf("\n\n"); i >= 0; i = buf.indexOf("\n\n")) {
         const block = buf.slice(0, i);
         buf = buf.slice(i + 2);

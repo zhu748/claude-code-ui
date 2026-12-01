@@ -35,6 +35,8 @@ export interface StallSeams {
   warn: (line: string) => void;
   /** The page became visible again (visibilitychange, pageshow, resume); returns the unsubscribe. The timer wait of a suspended page is not lag. */
   onVisible?: (cb: () => void) => () => void;
+  /** The page became hidden (visibilitychange); pauses the 250 ms timer until visible again so idle background tabs do not wake the CPU. */
+  onHidden?: (cb: () => void) => () => void;
 }
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
@@ -44,9 +46,11 @@ export function createStallLog(seams: StallSeams) {
   let current: StallWindow = fresh(seams.now());
   const closed: StallWindow[] = [];
   let last = seams.now();
+  let started = false;
   let timer: unknown;
   let observer: ObserverLike | undefined;
   let offVisible: (() => void) | undefined;
+  let offHidden: (() => void) | undefined;
   let longTasks = false;
 
   const roll = (now: number) => {
@@ -74,13 +78,29 @@ export function createStallLog(seams: StallSeams) {
     roll(now);
   };
 
+  const startTimer = () => {
+    if (timer !== undefined) return;
+    last = seams.now();
+    timer = seams.setInterval(tick, TICK_MS);
+  };
+
+  const stopTimer = () => {
+    if (timer !== undefined) seams.clearInterval(timer);
+    timer = undefined;
+  };
+
   return {
     start() {
-      if (timer !== undefined) return;
+      if (started) return;
+      started = true;
       last = seams.now();
       current = fresh(last);
-      timer = seams.setInterval(tick, TICK_MS);
-      offVisible = seams.onVisible?.(() => (last = seams.now()));
+      if (seams.visible() || !seams.onHidden) startTimer();
+      offVisible = seams.onVisible?.(() => {
+        last = seams.now();
+        if (started) startTimer();
+      });
+      offHidden = seams.onHidden?.(() => stopTimer());
       const PO = seams.PerformanceObserver;
       if (PO?.supportedEntryTypes?.includes("longtask")) {
         try {
@@ -98,10 +118,12 @@ export function createStallLog(seams: StallSeams) {
       }
     },
     stop() {
-      if (timer !== undefined) seams.clearInterval(timer);
-      timer = undefined;
+      started = false;
+      stopTimer();
       offVisible?.();
       offVisible = undefined;
+      offHidden?.();
+      offHidden = undefined;
       observer?.disconnect();
       observer = undefined;
     },
@@ -134,5 +156,11 @@ export const stallLog = createStallLog({
     document.addEventListener("resume", cb);
     window.addEventListener("pageshow", cb);
     return () => (document.removeEventListener("visibilitychange", onVis), document.removeEventListener("resume", cb), window.removeEventListener("pageshow", cb));
+  },
+  onHidden: (cb) => {
+    if (typeof document === "undefined") return () => {};
+    const onVis = () => document.visibilityState === "hidden" && cb();
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
   },
 });

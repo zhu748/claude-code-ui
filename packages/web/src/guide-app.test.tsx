@@ -63,7 +63,7 @@ vi.mock("./client.ts", async (orig) => ({
     return { request: async (m: { type: string }) => replies[m.type] ?? {}, onFsChanged: () => () => {}, onTerminal: () => () => {}, close() {} };
   },
 }));
-const { App } = await import("./App.tsx");
+const [{ App }] = await Promise.all([import("./App.tsx"), import("./guide-tour.tsx"), import("./palette.tsx"), import("./shortcuts-dialog.tsx")]);
 
 let el: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;

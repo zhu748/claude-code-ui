@@ -66,10 +66,13 @@ const pluralRules = new Map<string, Intl.PluralRules>();
 const rulesOf = (locale: string) => pluralRules.get(locale) ?? pluralRules.set(locale, new Intl.PluralRules(locale)).get(locale)!;
 export function translate(locale: string, key: Key, vars?: Vars): string {
   const catalog = Object.hasOwn(LOCALES, locale) ? LOCALES[locale] : undefined;
-  const m: Message | undefined = catalog?.messages[key] ?? LOCALES.en!.messages[key] ?? zh.messages[key];
+  const fromCatalog = catalog?.messages[key];
+  const fromEn = LOCALES.en!.messages[key];
+  const m: Message | undefined = fromCatalog ?? fromEn ?? zh.messages[key];
   // Unreachable through the Key type; a stale key from outside the type shows nothing rather than the raw key.
   if (m === undefined) return "";
-  const text = typeof m === "string" ? m : (m[rulesOf(catalog ? locale : "en").select(Number(vars?.count ?? 0))] ?? m.other);
+  const owner = fromCatalog !== undefined ? locale : fromEn !== undefined ? "en" : DEFAULT_LOCALE;
+  const text = typeof m === "string" ? m : (m[rulesOf(owner).select(Number(vars?.count ?? 0))] ?? m.other);
   return vars ? text.replace(/\{(\w+)\}/g, (all: string, name: string) => (Object.hasOwn(vars, name) ? String(vars[name]) : all)) : text;
 }
 

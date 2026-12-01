@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, afterEach } from "vitest";
 import type { Part, ToolStatus } from "@claude-ui/protocol";
 import { applyEvent, emptySession, type SessionView } from "./store.ts";
 import { baseline, callStats, fileStats, sessionChanges } from "./changes.ts";
+import { loadDiffMode, repoRoot, saveDiffMode } from "./diff-mode.ts";
+import { parseDiffFromFile } from "@pierre/diffs";
+import { lineStats } from "./diff-stats.ts";
+import { gitRows } from "./git-changes.ts";
 
 function view(parts: Part[]): SessionView {
   return parts.reduce((s, part, i) => applyEvent(s, { type: "event", sessionId: "s", seq: i + 1, part }), emptySession());
@@ -120,5 +124,124 @@ describe("sessionChanges with aux", () => {
     const changes = sessionChanges({ ...loaded, older: { before: "u", pos: 5 }, aux });
     expect(changes.map((c) => c.path)).toEqual(["/a.ts", "/b.ts"]);
     expect(changes[0]!.original).toBe("orig");
+  });
+});
+
+describe("diff-mode", () => {
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  it("loadDiffMode defaults to uncommitted and keeps a saved mode; an unknown stored value reads as uncommitted", () => {
+    expect(loadDiffMode()).toBe("uncommitted");
+    saveDiffMode("session");
+    expect(loadDiffMode()).toBe("session");
+    localStorage.setItem("claude-ui.diffMode", "nonsense");
+    expect(loadDiffMode()).toBe("uncommitted");
+  });
+
+  it("repoRoot drops the prefix segments from cwd: POSIX, Windows with backslashes, empty prefix", () => {
+    expect(repoRoot("/r/s/t", "s/t/")).toBe("/r");
+    expect(repoRoot("C:\\r\\s", "s/")).toBe("C:\\r");
+    expect(repoRoot("/r", "")).toBe("/r");
+    expect(repoRoot("/r/s/", "s/")).toBe("/r");
+  });
+});
+
+describe("diff-stats", () => {
+  const pierre = (a: string, b: string) => {
+    const { hunks } = parseDiffFromFile({ name: "f.ts", contents: a }, { name: "f.ts", contents: b });
+    return { added: hunks.reduce((n, h) => n + h.additionLines, 0), removed: hunks.reduce((n, h) => n + h.deletionLines, 0) };
+  };
+
+  it.each([
+    ["", "a\nb\n"],
+    ["a\nb\n", ""],
+    ["a\nb\nc\n", "a\nB\nc\n"],
+    ["a\nb\nc", "a\nb\nc\n"],
+    ["x\n", "x\n"],
+    ["1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n11\n"],
+    ["+plus\n-minus\n", "-minus\n+plus\n"],
+  ])("lineStats(%j, %j) equals the diffs library's counts", (a, b) => {
+    expect(lineStats("f.ts", a, b)).toEqual(pierre(a, b));
+  });
+});
+
+describe("git-changes", () => {
+  it("gitRows makes absolute paths under the repository root, kinds from status, stats only when known", () => {
+    const rows = gitRows(
+      {
+        prefix: "s/",
+        base: "b",
+        files: [
+          { status: "M", path: "a.ts", added: 1, removed: 2 },
+          { status: "R", path: "n.ts", oldPath: "o.ts", added: 0, removed: 0 },
+          { status: "A", path: "img.png" },
+          { status: "A", path: "s/u.ts", untracked: true, added: 3, removed: 0 },
+          { status: "D", path: "gone.ts", added: 0, removed: 4 },
+        ],
+      },
+      "/r/s",
+    );
+    expect(rows).toEqual([
+      { path: "/r/a.ts", rel: "a.ts", kind: "M", stats: { added: 1, removed: 2 } },
+      { path: "/r/n.ts", rel: "n.ts", oldPath: "o.ts", kind: "R", stats: { added: 0, removed: 0 } },
+      { path: "/r/img.png", rel: "img.png", kind: "A" },
+      { path: "/r/s/u.ts", rel: "s/u.ts", kind: "A", stats: { added: 3, removed: 0 }, untracked: true },
+      { path: "/r/gone.ts", rel: "gone.ts", kind: "D", stats: { added: 0, removed: 4 } },
+    ]);
+    expect(gitRows({ prefix: "", files: [{ status: "M", path: "x/y.ts" }] }, "C:\\p")[0]!.path).toBe("C:\\p\\x\\y.ts");
+  });
+
+  it("gitEol turns the disk's CRLF into the repository's LF so unchanged lines do not differ; a CRLF repository keeps its CRLF", async () => {
+    const { gitEol } = await import("./git-changes.ts");
+    expect(gitEol("a\nb\n", "a\r\nb\r\nc\r\n")).toBe("a\nb\nc\n");
+    expect(gitEol("", "x\r\n")).toBe("x\n");
+    expect(gitEol("a\r\nb\r\n", "a\r\nb\r\nc\r\n")).toBe("a\r\nb\r\nc\r\n");
+  });
+
+  it("gitRows keeps the submodule marker and sets no stats", () => {
+    const from = "c".repeat(40);
+    expect(gitRows({ prefix: "", base: "b", files: [{ status: "M", path: "libs/lib", submodule: { from } }] }, "/p")).toEqual([{ path: "/p/libs/lib", rel: "libs/lib", kind: "M", submodule: { from } }]);
+  });
+
+  const inner = { path: "/r/tools/inner", rel: "tools/inner", kind: "nested" as const, parent: "/r", branch: "main" };
+
+  it("gitRows turns an untracked folder of a listed nested repository into a nested row without stats or untracked", () => {
+    const d = { prefix: "", base: "b", files: [{ status: "A" as const, path: "tools/inner/", untracked: true }, { status: "A" as const, path: "n.ts", untracked: true, added: 1, removed: 0 }] };
+    expect(gitRows(d, "/p", { top: "/r", repos: [inner] })).toEqual([
+      { path: "/p/tools/inner", rel: "tools/inner", kind: "A", nested: inner },
+      { path: "/p/n.ts", rel: "n.ts", kind: "A", stats: { added: 1, removed: 0 }, untracked: true },
+    ]);
+  });
+
+  it("gitRows keeps an untracked folder that is not a listed nested repository, or whose parent is another repository", () => {
+    const d = { prefix: "", base: "b", files: [{ status: "A" as const, path: "tools/inner/", untracked: true }] };
+    expect(gitRows(d, "/p", { top: "/r", repos: [] })).toEqual([{ path: "/p/tools/inner/", rel: "tools/inner/", kind: "A", untracked: true }]);
+    expect(gitRows(d, "/p", { top: "/r", repos: [{ ...inner, parent: "/other" }] })[0]!.nested).toBeUndefined();
+    expect(gitRows(d, "/p")[0]!.nested).toBeUndefined();
+  });
+
+  it("gitRows matches a nested repository on Windows without case or separator differences", () => {
+    const win = { path: "C:\\R\\tools\\inner", rel: "tools/inner", kind: "nested" as const, parent: "c:/r" };
+    const d = { prefix: "", base: "b", files: [{ status: "A" as const, path: "Tools/Inner/", untracked: true }] };
+    expect(gitRows(d, "C:\\p", { top: "C:\\r", repos: [win] })[0]!.nested).toBe(win);
+  });
+
+  it("createLimiter runs at most N jobs at once across callers and skips queued jobs that are no longer live", async () => {
+    const { createLimiter } = await import("./git-changes.ts");
+    const limit = createLimiter(2);
+    const rel: (() => void)[] = [];
+    const ran: number[] = [];
+    let live = true;
+    const job = (i: number) => async () => void (ran.push(i), await new Promise<void>((r) => rel.push(r)));
+    const all = [limit(() => live, job(1)), limit(() => live, job(2)), limit(() => live, job(3)), limit(() => true, job(4))];
+    expect(ran).toEqual([1, 2]);
+    live = false;
+    rel[0]!();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ran).toEqual([1, 2, 4]);
+    rel.forEach((r) => r());
+    await Promise.all(all);
   });
 });

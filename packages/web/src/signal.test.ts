@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import type { Part } from "@claude-ui/protocol";
 import { describe, expect, it } from "vitest";
 import { foldLabel, loadSignalOnly, saveSignalOnly, signalItems } from "./signal.ts";

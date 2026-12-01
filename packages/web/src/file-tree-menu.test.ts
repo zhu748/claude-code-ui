@@ -7,7 +7,7 @@ const ids = (s: ReturnType<typeof treeMenuSections>) => s.map((x) => x.map((e) =
 
 describe("treeMenuSections (GH-360)", () => {
   it("a file: open, prompt and copy, change", () => {
-    expect(ids(treeMenuSections({ kind: "file", entry: file, changed: false }, false))).toEqual([["open", "openTab", "viewer"], ["cut", "copy"], ["mention", "copyPath", "copyRel"], ["rename", "duplicate", "delete"]]);
+    expect(ids(treeMenuSections({ kind: "file", entry: file, changed: false }, false))).toEqual([["open", "openTab", "viewer"], ["cut", "copy"], ["mention", "copyPath", "copyRel", "download"], ["rename", "duplicate", "delete"]]);
   });
   it("the file dialog item is named so and left out where there is no dialog", () => {
     const t = { kind: "file", entry: file, changed: false } as const;

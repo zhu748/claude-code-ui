@@ -7,14 +7,13 @@ import { z } from "zod";
 import { EFFORTS, ENGINES, ORCHESTRATION_KEEPWARM, ORCHESTRATION_NOTICE, type Engine, type Event, type ModelInfo, type Part, type PermissionMode, type Settings, type Worktree } from "@claude-ui/protocol";
 import { basename } from "node:path";
 import { WorktreeError, type CreateWorktreeOptions } from "./git.ts";
-import { OPENCODE_MODES } from "./opencode-engine.ts";
+import { MAX_WAIT_MS, OPENCODE_MODES } from "./opencode-shared.ts";
 import type { Session, SessionSettings } from "./session.ts";
 import type { Link, SessionSettingsStore } from "./session-settings.ts";
 import { TargetError, checkShape, listTargets, resolveTarget, targetDir, targetLabel, type Target, type TargetDeps, type TargetInput } from "./worker-targets.ts";
 
 export const SERVER = "orchestration";
-/** Longest `worker_wait`; the coordinator's turn holds its query open meanwhile. */
-export const MAX_WAIT_MS = 30 * 60_000;
+export { MAX_WAIT_MS };
 const DEFAULT_WAIT_MS = 5 * 60_000;
 /** Undelivered events kept per coordinator; the oldest go first. */
 const MAX_QUEUE = 200;
@@ -458,8 +457,16 @@ export function createOrchestration(deps: OrchestrationDeps) {
 
   /** Follows every tracked session's live events; a worker's turn end, denied call, stall and error go to its coordinator. */
   function observe(s: Session, { part: p }: Event) {
+    lastActivity.delete(s.id);
     lastActivity.set(s.id, Date.now());
-    if (p.type === "assistant_text" && !p.parentId) return void lastText.set(s.id, { id: p.id, text: p.text });
+    if (lastActivity.size > 512) lastActivity.delete(lastActivity.keys().next().value!);
+    if (p.type === "assistant_text" && !p.parentId) {
+      if (!linkOf(s.id) && !deps.settings().enabled) return;
+      lastText.delete(s.id);
+      lastText.set(s.id, { id: p.id, text: p.text });
+      if (lastText.size > 256) lastText.delete(lastText.keys().next().value!);
+      return;
+    }
     if (p.type === "user_text" && !p.parentId) {
       // Any turn but a keep-warm one starts the count again.
       // A notice or prompt folded into a tick's turn makes it a real turn: its end is handled as usual.

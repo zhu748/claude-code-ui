@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi, describe, beforeEach } from "vitest";
 import type { AddonCandidate, AddonInfo, AddonUpdateCheck, AddonsListResult } from "@claude-ui/protocol";
 import type { Request } from "./client.ts";
 import { AddonsDialog } from "./addons-dialog.tsx";
-import { sourceKey, sourceText, type AddonLogEntry } from "./addons.ts";
+import { sourceKey, sourceText, type AddonLogEntry, AddonApiContext, LOG_KEY, useAddonLog, type AddonApi, type AddonLog, type LogOp } from "./addons.ts";
+import { AddonFrame } from "./addon-frame.tsx";
 
 const CAPS = ["session.read", "ui.pane", "render.fence:example", "net:https://api.github.com"];
 const addon = (name: string, o: Partial<AddonInfo> = {}): AddonInfo => ({
@@ -287,4 +288,146 @@ it("the log of an addon lists its entries with their level, and Clear empties it
   expect(d.all("addons-log-entry").map((e) => e.dataset.level)).toEqual(["warn", "info"]);
   await d.click(d.q("addons-log-clear"));
   expect(onClearLog).toHaveBeenCalledWith("example");
+});
+
+describe("addon-log", () => {
+  let root: ReturnType<typeof createRoot> | undefined;
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    act(() => root?.unmount());
+    root = undefined;
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+  });
+  async function mount(node: React.ReactNode) {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    await act(async () => root!.render(node));
+    return el;
+  }
+
+  const stored = () => JSON.parse(localStorage.getItem(LOG_KEY) ?? "{}") as Record<string, { text: string }[]>;
+  const entry = (text: string) => ({ at: 1, level: "info" as const, text });
+
+  async function mountLog() {
+    const h: { log: AddonLog; change: (op: LogOp) => void } = {} as never;
+    function Probe() {
+      [h.log, h.change] = useAddonLog();
+      return null;
+    }
+    await mount(<Probe />);
+    return h;
+  }
+
+  const otherTabSaves = (v: object) => {
+    localStorage.setItem(LOG_KEY, JSON.stringify(v));
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: LOG_KEY })));
+  };
+
+  it("useAddonLog applies its own lines on top of what another tab saved, in time order", async () => {
+    vi.useFakeTimers();
+    const h = await mountLog();
+    act(() => h.change({ add: "a", entry: { ...entry("mine"), at: 2 } }));
+    otherTabSaves({ a: [{ ...entry("theirs"), at: 1 }] });
+    expect(h.log.get("a")!.map((e) => e.text)).toEqual(["theirs", "mine"]);
+    act(() => void vi.advanceTimersByTime(300));
+    expect(stored().a!.map((e) => e.text)).toEqual(["theirs", "mine"]);
+  });
+
+  it("useAddonLog: a clear in another tab stays cleared when this tab saves", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem(LOG_KEY, JSON.stringify({ b: [entry("old b")] }));
+    const h = await mountLog();
+    act(() => h.change({ add: "a", entry: entry("x") }));
+    otherTabSaves({});
+    act(() => void vi.advanceTimersByTime(300));
+    expect(stored().b).toBeUndefined();
+    expect(h.log.has("b")).toBe(false);
+    expect(stored().a).toHaveLength(1);
+  });
+
+  it("useAddonLog: a clear in this tab is not undone by another tab's save of older lines", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem(LOG_KEY, JSON.stringify({ a: [entry("old")] }));
+    const h = await mountLog();
+    act(() => h.change({ drop: "a" }));
+    otherTabSaves({ a: [entry("old")] });
+    expect(h.log.has("a")).toBe(false);
+    act(() => void vi.advanceTimersByTime(300));
+    expect(stored().a).toBeUndefined();
+  });
+
+  it("useAddonLog saves on pagehide and on unmount, and leaves no timer", async () => {
+    vi.useFakeTimers();
+    const h = await mountLog();
+    act(() => h.change({ add: "a", entry: entry("x") }));
+    act(() => void window.dispatchEvent(new Event("pagehide")));
+    expect(stored().a).toHaveLength(1);
+    act(() => h.change({ add: "a", entry: entry("y") }));
+    act(() => root!.unmount());
+    root = undefined;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(stored().a).toHaveLength(2);
+  });
+
+  const addon = { name: "example", source: { kind: "local", path: "/x" }, approved: ["log"], state: "enabled", base: "/addon/n/example/", manifest: { name: "example", version: "1", description: "", capabilities: ["log"], themes: [], views: [], commands: [], renderers: [] } } as AddonInfo;
+
+  async function frame(sessionId: string) {
+    const api: AddonApi = { insert: vi.fn(), status: vi.fn(), toast: vi.fn(), refused: vi.fn(), log: vi.fn() };
+    const el = await mount(
+      <AddonApiContext value={api}>
+        <AddonFrame addon={addon} entry="pane.html" role={sessionId ? "pane" : "render"} view="v" sessionId={sessionId} />
+      </AddonApiContext>,
+    );
+    const win = el.querySelector("iframe")!.contentWindow!;
+    const send = (data: object) => act(async () => void window.dispatchEvent(new MessageEvent("message", { data: { v: 1, id: "1", type: "log", ...data }, source: win })));
+    return { api, send };
+  }
+
+  it("the log bridge call: info by default, levels checked, text capped, allowed in a render frame", async () => {
+    const { api, send } = await frame("");
+    await send({ text: "hi" });
+    await send({ level: "error", text: "bad" });
+    await send({ level: "debug", text: "x" });
+    await send({ text: "x".repeat(501) });
+    await send({ text: 5 });
+    expect(api.log).toHaveBeenCalledTimes(2);
+    expect(api.log).toHaveBeenNthCalledWith(1, "example", "info", "hi");
+    expect(api.log).toHaveBeenNthCalledWith(2, "example", "error", "bad");
+    expect(api.refused).toHaveBeenCalledTimes(3);
+  });
+
+  it("the log bridge call is refused without the log capability", async () => {
+    const api: AddonApi = { insert: vi.fn(), status: vi.fn(), toast: vi.fn(), refused: vi.fn(), log: vi.fn() };
+    const el = await mount(
+      <AddonApiContext value={api}>
+        <AddonFrame addon={{ ...addon, approved: [] }} entry="pane.html" role="pane" view="v" sessionId="s" />
+      </AddonApiContext>,
+    );
+    const win = el.querySelector("iframe")!.contentWindow!;
+    await act(async () => void window.dispatchEvent(new MessageEvent("message", { data: { v: 1, id: "1", type: "log", text: "hi" }, source: win })));
+    expect(api.log).not.toHaveBeenCalled();
+    expect(api.refused).toHaveBeenCalledWith("example", "log", "log needs capability log");
+  });
+
+  it("a pane's status and toast calls reach the app, and prompt.submit is refused even with every capability", async () => {
+    const api: AddonApi = { insert: vi.fn(), status: vi.fn(), toast: vi.fn(), refused: vi.fn(), log: vi.fn() };
+    const el = await mount(
+      <AddonApiContext value={api}>
+        <AddonFrame addon={{ ...addon, approved: ["ui.status", "ui.toast", "prompt.insert", "session.read"] }} entry="pane.html" role="pane" view="v" sessionId="s1" />
+      </AddonApiContext>,
+    );
+    const win = el.querySelector("iframe")!.contentWindow!;
+    const send = (data: object) => act(async () => void window.dispatchEvent(new MessageEvent("message", { data: { v: 1, id: "1", ...data }, source: win })));
+    await send({ type: "ui.status", text: "ready" });
+    await send({ type: "ui.toast", text: "hello" });
+    expect(api.status).toHaveBeenCalledWith("s1", "example", "ready");
+    expect(api.toast).toHaveBeenCalledWith("example", "hello");
+    expect(api.refused).not.toHaveBeenCalled();
+    await send({ type: "prompt.submit", text: "go" });
+    expect(api.refused).toHaveBeenCalledTimes(1);
+    expect(api.refused).toHaveBeenCalledWith("example", "prompt.submit", expect.any(String));
+    expect(api.insert).not.toHaveBeenCalled();
+  });
 });

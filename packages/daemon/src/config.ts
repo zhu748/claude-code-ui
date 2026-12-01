@@ -22,15 +22,8 @@ const CLI_TIMEOUT_MS = 30_000;
 const SKILLS_POLLS = 5;
 const SKILLS_POLL_MS = 1000;
 
-/** Error with the wire `code` the daemon replies. */
-export class ConfigError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+import { ConfigError } from "./config-error.ts";
+export { ConfigError };
 
 /**
  * Control requests of the CLI that `sdk.d.ts` 0.3.285 does not declare (present in `sdk.mjs` 0.3.285 and the bundled CLI 2.1.285,

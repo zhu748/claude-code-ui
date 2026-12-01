@@ -14,7 +14,7 @@ export default defineConfig({
   // One daemon, one subscription login. --workers=2 works (a daemon per worker) but is not the default.
   workers: 1,
   fullyParallel: false,
-  retries: 1,
+  retries: process.env.CI ? 1 : 0,
   // Real turns on Windows are slow: generous per-scenario timeout, explicit longer waits on turns.
   timeout: 240_000,
   expect: { timeout: 15_000 },

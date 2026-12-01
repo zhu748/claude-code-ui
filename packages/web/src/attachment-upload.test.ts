@@ -1,9 +1,11 @@
-// @vitest-environment jsdom
 import { File } from "node:buffer";
 import { CHUNK_BYTES, parsePromptImageUpload, type WorkspaceUploadResult } from "@claude-ui/protocol";
 import { expect, it } from "vitest";
 import { stagePromptImages, uploadAttachment } from "./attachment-upload.ts";
 import type { Request } from "./client.ts";
+import { installMemoryStorage } from "./test-helpers.ts";
+
+installMemoryStorage("sessionStorage");
 
 it("retries a lost attachment reply with the same id and skips confirmed bytes", async () => {
   const file = new File([new Uint8Array(CHUNK_BYTES + 11)], "notes.txt") as globalThis.File;

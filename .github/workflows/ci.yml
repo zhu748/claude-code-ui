@@ -20,5 +20,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run build -w claude-code-ui
       # The unit suites (vitest, the web and node projects); the e2e package runs separately on a desktop.
+      - run: node scripts/temp-leak.mjs before
       - run: npm test
+      - run: node scripts/temp-leak.mjs after

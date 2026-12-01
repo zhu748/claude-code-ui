@@ -1,6 +1,7 @@
 // Viewer tab for image, SVG, video and audio files (docs/spec.md "Editor"): the bytes come from the daemon's /media URL.
 import { useState } from "react";
 import type { FsMediaResult } from "@claude-ui/protocol";
+import { DownloadIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { fileSize, mediaKind } from "./files.ts";
 import { useT } from "./i18n.ts";
@@ -9,7 +10,7 @@ import { baseName } from "./paths.ts";
 const touch = "max-md:h-11 pointer-coarse:h-11";
 
 /** Keyed by the media URL by the parent: a new URL (file changed) resets the failure and the size. */
-export function MediaView({ path, media, onShowSource }: { path: string; media: FsMediaResult; onShowSource?: () => void }) {
+export function MediaView({ path, media, onShowSource, onDownload }: { path: string; media: FsMediaResult; onShowSource?: () => void; onDownload?: () => void }) {
   const t = useT();
   const kind = mediaKind(path)!;
   const [failed, setFailed] = useState(false);
@@ -35,6 +36,11 @@ export function MediaView({ path, media, onShowSource }: { path: string; media: 
         {onShowSource && (
           <Button size="xs" variant="outline" onClick={onShowSource} className={touch}>
             {t("files.media.showSource")}
+          </Button>
+        )}
+        {onDownload && (
+          <Button size="icon-sm" variant="ghost" onClick={onDownload} title={t("files.download.button")} aria-label={t("files.download.button")} className="max-md:size-11 pointer-coarse:size-11" data-testid="media-download">
+            <DownloadIcon />
           </Button>
         )}
       </div>

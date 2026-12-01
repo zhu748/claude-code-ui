@@ -840,6 +840,7 @@ async function finishCreate(main: string, path: string, branch: string, settings
         if (!inside(main, src) || src === main) throw new Error("outside the repository");
         const dst = join(path, d);
         if (exists(dst)) throw new Error("already exists in the worktree");
+        if (await escapesWorktree(dst, real(path))) throw new Error("would be written through a link out of the worktree");
         mkdirSync(dirname(dst), { recursive: true });
         symlinkSync(src, dst, process.platform === "win32" ? "junction" : undefined);
       } catch (e) {
@@ -1400,58 +1401,60 @@ export type GitLogOptions = { skip?: number; limit?: number; ref?: string; autho
 const NO_COMMITS = /does not have any commits|bad revision 'HEAD'|unknown revision or path not in the working tree/;
 /** One page of the history, newest first in topological order; null outside a git work tree. */
 export async function gitLog(cwd: string, o: GitLogOptions): Promise<GitLog | null> {
-  const skip = intIn(o.skip, 0, 1_000_000, 0, "skip");
-  const limit = intIn(o.limit, 1, GIT_LOG_MAX_LIMIT, LOG_DEFAULT, "limit");
-  const author = filterText(o.author, "author");
-  const text = filterText(o.text, "text");
-  const file = o.path === undefined ? undefined : repoPath(o.path);
-  const top = await topIn(cwd, o.allowed);
-  if (!top) return null;
-  return graphTask(async () => {
-    // Taken before any git call: a ref that moves meanwhile gives a stamp older than the data, never newer.
-    const stamp = await refsStamp(top);
-    const head = await headRef(top);
-    const first = (log: GitLog, branches: string[]): GitLog => (skip === 0 ? { ...log, branches, refs: stamp, ...optional("head", head) } : log);
-    const branches = skip === 0 && !file ? branchList(top, o.fresh ? undefined : stamp) : undefined;
-    // A rejection of the branch list would be unhandled while the ref is checked.
-    branches?.catch(() => {});
-    let ref: string | undefined;
-    if (file) ref = "HEAD";
-    else if (o.ref !== undefined) ref = o.ref === "HEAD" ? o.ref : await checkBranchRef(top, o.ref, await branches);
-    const format = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s";
-    const parse = (out: string) => out.split("\0").filter(Boolean).map((r) => commitOf(r.split("\x1f")));
-    // A hash-like filter shows that one commit when it names one; else it filters by message text.
-    if (text && /^[0-9a-f]{4,64}$/i.test(text)) {
-      try {
-        const one = parse(await g(top, ["log", "--decorate=full", "-z", format, "-1", "--no-walk", "--end-of-options", `${text}^{commit}`, "--"]));
-        if (one.length === 1) return first({ commits: one, more: false }, branches ? await branches : []);
-      } catch {
-        // Not a commit: filter by text.
-      }
-    }
-    const args = ["log", "--topo-order", "--decorate=full", "-z", format, `--skip=${skip}`, `--max-count=${limit + 1}`];
-    if (author || text) args.push("--fixed-strings", "--regexp-ignore-case");
-    if (author) args.push(`--author=${author}`);
-    if (text) args.push(`--grep=${text}`);
-    if (file) args.push("--follow");
-    args.push(...(ref ? ["--end-of-options", ref] : ["--exclude=refs/stash", "--all"]), "--", ...(file ? [file] : []));
-    const key = `${top}\0${args.join("\0")}`;
-    let out: string;
-    const hit = !o.fresh && cacheable(stamp) ? logCache.get(key) : undefined;
-    if (hit && hit.stamp === stamp) out = hit.out;
-    else {
-      try {
-        out = await g(top, args);
-      } catch (e) {
-        if (e instanceof WorktreeError && NO_COMMITS.test(e.message)) {
-          if (ref === "HEAD" || /does not have any commits/.test(e.message)) return first({ commits: [], more: false }, ref === "HEAD" ? await branches! : []);
+  return pinScope(async () => {
+    const skip = intIn(o.skip, 0, 1_000_000, 0, "skip");
+    const limit = intIn(o.limit, 1, GIT_LOG_MAX_LIMIT, LOG_DEFAULT, "limit");
+    const author = filterText(o.author, "author");
+    const text = filterText(o.text, "text");
+    const file = o.path === undefined ? undefined : repoPath(o.path);
+    const top = await topIn(cwd, o.allowed);
+    if (!top) return null;
+    return graphTask(async () => {
+      // Taken before any git call: a ref that moves meanwhile gives a stamp older than the data, never newer.
+      const stamp = await refsStamp(top);
+      const head = await headRef(top);
+      const first = (log: GitLog, branches: string[]): GitLog => (skip === 0 ? { ...log, branches, refs: stamp, ...optional("head", head) } : log);
+      const branches = skip === 0 && !file ? branchList(top, o.fresh ? undefined : stamp) : undefined;
+      // A rejection of the branch list would be unhandled while the ref is checked.
+      branches?.catch(() => {});
+      let ref: string | undefined;
+      if (file) ref = "HEAD";
+      else if (o.ref !== undefined) ref = o.ref === "HEAD" ? o.ref : await checkBranchRef(top, o.ref, await branches);
+      const format = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s";
+      const parse = (out: string) => out.split("\0").filter(Boolean).map((r) => commitOf(r.split("\x1f")));
+      // A hash-like filter shows that one commit when it names one; else it filters by message text.
+      if (text && /^[0-9a-f]{4,64}$/i.test(text)) {
+        try {
+          const one = parse(await g(top, ["log", "--decorate=full", "-z", format, "-1", "--no-walk", "--end-of-options", `${text}^{commit}`, "--"]));
+          if (one.length === 1) return first({ commits: one, more: false }, branches ? await branches : []);
+        } catch {
+          // Not a commit: filter by text.
         }
-        throw e;
       }
-      if (cacheable(stamp)) logCache.set(key, { stamp, out });
-    }
-    const all = parse(out);
-    return first({ commits: all.slice(0, limit), more: all.length > limit }, branches ? await branches : []);
+      const args = ["log", "--topo-order", "--decorate=full", "-z", format, `--skip=${skip}`, `--max-count=${limit + 1}`];
+      if (author || text) args.push("--fixed-strings", "--regexp-ignore-case");
+      if (author) args.push(`--author=${author}`);
+      if (text) args.push(`--grep=${text}`);
+      if (file) args.push("--follow");
+      args.push(...(ref ? ["--end-of-options", ref] : ["--exclude=refs/stash", "--all"]), "--", ...(file ? [file] : []));
+      const key = `${top}\0${args.join("\0")}`;
+      let out: string;
+      const hit = !o.fresh && cacheable(stamp) ? logCache.get(key) : undefined;
+      if (hit && hit.stamp === stamp) out = hit.out;
+      else {
+        try {
+          out = await g(top, args);
+        } catch (e) {
+          if (e instanceof WorktreeError && NO_COMMITS.test(e.message)) {
+            if (ref === "HEAD" || /does not have any commits/.test(e.message)) return first({ commits: [], more: false }, ref === "HEAD" && branches ? await branches : []);
+          }
+          throw e;
+        }
+        if (cacheable(stamp)) logCache.set(key, { stamp, out });
+      }
+      const all = parse(out);
+      return first({ commits: all.slice(0, limit), more: all.length > limit }, branches ? await branches : []);
+    });
   });
 }
 const optional = <K extends string, V>(k: K, v: V | undefined) => (v === undefined ? {} : ({ [k]: v } as Record<K, V>));

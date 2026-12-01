@@ -28,7 +28,7 @@ const answer: Part = { type: "assistant_text", id: "a1", text: "cached answer", 
 const replies: Record<string, unknown> = {};
 const sent: { type: string; [k: string]: unknown }[] = [];
 type Hello = { daemonId: string; logEpoch: string } | undefined;
-type Opts = { onEvents: (es: unknown[]) => void; onOpen?: (h: Hello) => void; onStatus?: (s: string) => void };
+type Opts = { onEvents: (es: unknown[]) => void; onOpen?: (h: Hello) => void; onStatus?: (s: string) => void; onStale?: (note: string) => void };
 let opts!: Opts;
 let hold = false;
 /** Whether the cached answer was in the DOM at the first microtask after connect() (before any socket event could run). */
@@ -96,8 +96,8 @@ describe("view cache in the app (GH-771)", () => {
     expect(el.textContent).toContain("cached answer");
     expect(el.textContent).toContain("cached prompt");
     expect(el.querySelector('[data-testid="tab-strip"] [data-testid="tab"]')?.textContent).toContain("Demo");
-    // The git panel of the cached view may ask for its status; nothing of the resync (list, subscribe) goes out before the hello.
-    expect(sent.filter((m) => m.type !== "git.status")).toEqual([]);
+    // Side panels of the cached view (Changes/Files) may probe status or directory listing; nothing of the resync (list, subscribe) goes out before the hello.
+    expect(sent.filter((m) => m.type !== "git.status" && m.type !== "fs.list")).toEqual([]);
   });
 
   it("the cached view is in the DOM before any socket event can run (a fast open must not batch into the first cached render)", async () => {
@@ -231,5 +231,126 @@ describe("view cache in the app (GH-771)", () => {
     await act(async () => handlers.onSessionsChanged({ type: "sessions.changed", deleted: ID }));
     await wait(100);
     expect(await stored()).toBeUndefined();
+  });
+});
+
+/** An IDBFactory whose open() answers after `ms`. */
+function slowFactory(real: IDBFactory, ms = 400) {
+  return {
+    open(name: string, v?: number) {
+      const fake: Record<string, unknown> = {};
+      setTimeout(() => {
+        const r = real.open(name, v);
+        r.onupgradeneeded = (e) => ((fake.result = r.result), (fake.onupgradeneeded as ((e: unknown) => void) | undefined)?.(e));
+        r.onsuccess = (e) => ((fake.result = r.result), (fake.onsuccess as ((e: unknown) => void) | undefined)?.(e));
+        r.onerror = (e) => ((fake.error = r.error), (fake.onerror as ((e: unknown) => void) | undefined)?.(e));
+      }, ms);
+      return fake;
+    },
+    deleteDatabase: (n: string) => real.deleteDatabase(n),
+    databases: () => real.databases(),
+    cmp: (a: unknown, b: unknown) => real.cmp(a, b),
+  };
+}
+const useSlow = (ms = 400) => {
+  const real = (globalThis as { indexedDB: IDBFactory }).indexedDB;
+  (globalThis as { indexedDB: unknown }).indexedDB = slowFactory(real, ms);
+  return () => ((globalThis as { indexedDB: unknown }).indexedDB = real);
+};
+
+describe("hello burst", () => {
+  it("cache meta known: a daemon_stale note right after the hello stays shown", async () => {
+    await seed();
+    await mount();
+    await act(async () => (opts.onStatus?.("connected"), opts.onOpen?.({ daemonId: "d1", logEpoch: "e1" }), opts.onStale?.("STALE-NOTE-X"), await new Promise((r) => setTimeout(r, 200))));
+    expect(document.body.textContent).toContain("STALE-NOTE-X");
+  });
+  it("first-ever load (meta read at the hello): a daemon_stale note right after the hello stays shown", async () => {
+    localStorage.setItem("claude-ui.token", "tok");
+    saveTabs([ID]);
+    await mount();
+    await act(async () => (opts.onStatus?.("connected"), opts.onOpen?.({ daemonId: "d1", logEpoch: "e1" }), opts.onStale?.("STALE-NOTE-X"), await new Promise((r) => setTimeout(r, 200))));
+    expect(document.body.textContent).toContain("STALE-NOTE-X");
+  });
+});
+
+describe("view cache read slower than the cap", () => {
+  it("the same daemon keeps its cache and resumes from the late view", async () => {
+    await seed();
+    const restore = useSlow();
+    await mount();
+    await wait(600);
+    restore();
+    await open({ daemonId: "d1", logEpoch: "e1" });
+    await wait(200);
+    expect((await stored())?.view.lastSeq).toBe(7);
+    expect(subs()[0]).toMatchObject({ sinceSeq: 7, logEpoch: "e1" });
+  });
+
+  it("the late result is drawn when no hello and no real list came before it", async () => {
+    await seed();
+    const restore = useSlow();
+    await mount();
+    expect(document.body.textContent).not.toContain("cached answer");
+    await wait(600);
+    restore();
+    expect(document.body.textContent).toContain("cached answer");
+  });
+
+  it("the late result is dropped after the hello: it does not bring back what the real list removed", async () => {
+    await seed();
+    replies["session.list"] = { sessions: [], projects: [], version: "v2" };
+    const restore = useSlow(1000);
+    await mount();
+    await wait(300);
+    await open({ daemonId: "d1", logEpoch: "e1" });
+    await wait(900);
+    restore();
+    expect(document.body.textContent).not.toContain("Demo");
+  });
+
+  it("another stored daemon is still cleared on its hello", async () => {
+    await seed({ daemonId: "d1" });
+    const restore = useSlow();
+    await mount();
+    await wait(600);
+    restore();
+    await open({ daemonId: "d2", logEpoch: "e9" });
+    await wait(200);
+    expect(subs()[0]).toMatchObject({ sinceSeq: 0 });
+    expect(await createViewCache().hydrate({ tokenHash: tokenHash("tok"), tabIds: [ID] }).then((h) => [h.meta?.daemonId, h.views.size])).toEqual(["d2", 0]);
+  });
+
+  it("a first-ever load (no stored meta) writes the meta", async () => {
+    localStorage.setItem("claude-ui.token", "tok");
+    saveTabs([ID]);
+    await mount();
+    await open({ daemonId: "d1", logEpoch: "e1" });
+    await wait(200);
+    expect((await createViewCache().hydrate({ tokenHash: tokenHash("tok"), tabIds: [] })).meta?.daemonId).toBe("d1");
+  });
+
+  it("another stored daemon is cleared even when the socket reconnects during the meta read", async () => {
+    await seed({ daemonId: "d1" });
+    const restore = useSlow(1500);
+    await mount();
+    await wait(350);
+    await open({ daemonId: "d2", logEpoch: "e9" });
+    await open({ daemonId: "d2", logEpoch: "e9" });
+    await wait(2000);
+    restore();
+    const h = await createViewCache().hydrate({ tokenHash: tokenHash("tok"), tabIds: [ID] });
+    expect([h.meta?.daemonId, h.views.size]).toEqual(["d2", 0]);
+  });
+});
+
+describe("page-load hash session and the cached list", () => {
+  it("the first real list does not close it when its project was removed while the page was closed", async () => {
+    await seed();
+    replies["session.list"] = { sessions: [], projects: [], version: "v2" };
+    await mount();
+    await open({ daemonId: "d1", logEpoch: "e1" });
+    await wait(200);
+    expect(location.hash).toBe(`#${ID}`);
   });
 });

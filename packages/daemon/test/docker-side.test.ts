@@ -205,7 +205,7 @@ describe("docker sides", () => {
       const ex = calls.filter((c) => c[1] === "exec");
       expect(ex.map((c) => c[c.length - 3])).toEqual(["/tmp", "/dev/shm"]);
       expect(ex[0]![ex[0]!.length - 1]).toBe("3"); // the tarball is "tgz"
-      expect(ex[0]![ex[0]!.indexOf("-c") + 1]).toMatch(/wc -c.*rm -f/);
+      expect(ex[0]![ex[0]!.indexOf("-c") + 1]).toMatch(/mktemp -d.*chmod 700.*wc -c.*rm -rf/);
     });
   });
 

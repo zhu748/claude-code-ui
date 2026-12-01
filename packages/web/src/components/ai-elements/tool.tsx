@@ -8,7 +8,6 @@ import {
 } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { DoneMark, LoaderMark } from "@/slots";
-import type { DynamicToolUIPart, ToolUIPart } from "ai";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -28,7 +27,22 @@ export const Tool = ({ className, ...props }: ToolProps) => (
   <Collapsible className={cn("group not-prose w-full", className)} {...props} />
 );
 
-export type ToolPart = ToolUIPart | DynamicToolUIPart;
+export type ToolPartState =
+  | "approval-requested"
+  | "approval-responded"
+  | "input-available"
+  | "input-streaming"
+  | "output-available"
+  | "output-denied"
+  | "output-error";
+
+export type ToolPart = {
+  type: `tool-${string}` | "dynamic-tool";
+  state: ToolPartState;
+  input?: unknown;
+  output?: unknown;
+  errorText?: string;
+};
 
 export type ToolHeaderProps = {
   title?: string;
@@ -42,10 +56,10 @@ export type ToolHeaderProps = {
   statusLabel?: string;
   className?: string;
 } & (
-  | { type: ToolUIPart["type"]; state: ToolUIPart["state"]; toolName?: never }
+  | { type: `tool-${string}`; state: ToolPartState; toolName?: never }
   | {
-      type: DynamicToolUIPart["type"];
-      state: DynamicToolUIPart["state"];
+      type: "dynamic-tool";
+      state: ToolPartState;
       toolName: string;
     }
 );

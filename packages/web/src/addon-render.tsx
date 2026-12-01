@@ -1,12 +1,13 @@
 // Addon renderers (GH-516, docs/spec.md "Addon host"): a code fence or a tool result drawn by an addon's frame instead of the built-in view.
 // The frame mounts only while the block is near the viewport (its last height stays as the placeholder), and "Show raw" returns the built-in view.
-import { use, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, use, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import type { FenceRender, ToolRender } from "@claude-ui/addon-sdk";
 import { CodeBlock } from "@/components/ai-elements/code-block";
-import { AddonFrame, type AddonHandle } from "./addon-frame.tsx";
-import { AddonsContext, fenceLanguages, rendererFor } from "./addons.ts";
+import { AddonsContext, fenceLanguages, rendererFor, type AddonHandle } from "./addons.ts";
 import { useT } from "./i18n.ts";
 import { useNear } from "./lib/use-near.ts";
+
+const AddonFrame = lazy(() => import("./addon-frame.tsx").then((m) => ({ default: m.AddonFrame })));
 
 type Payload = FenceRender | ToolRender;
 
@@ -31,7 +32,7 @@ export function AddonBlock({ target, payload, raw }: { target: string; payload: 
           {showRaw ? t("addons.showAddon", { name: r.addon.name }) : t("addons.showRaw")}
         </button>
       </div>
-      {showRaw ? raw : near ? <AddonFrame handle={send} addon={r.addon} entry={r.entry} role="render" view="" sessionId="" onHeight={setHeight} className="w-full rounded-md border" style={{ height }} /> : <div style={{ height }} aria-hidden />}
+      {showRaw ? raw : near ? <Suspense fallback={<div style={{ height }} aria-hidden />}><AddonFrame handle={send} addon={r.addon} entry={r.entry} role="render" view="" sessionId="" onHeight={setHeight} className="w-full rounded-md border" style={{ height }} /></Suspense> : <div style={{ height }} aria-hidden />}
     </div>
   );
 }

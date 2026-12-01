@@ -655,3 +655,16 @@ it("a block cut after its first line keeps the colors of the lines before the cu
   expect([...paintedLines(a.el)].sort((x, y) => x - y)).toEqual([0, 1, 2]);
   expect(cacheStats().entries).toBe(0);
 });
+
+it("tables in a chat reply cap height at 300px unless tableMaxHeight is 0, and placeholders preserve layout", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { MessageResponse } = await import("./components/ai-elements/message.tsx");
+  const { MathPlaceholderParagraph, MermaidPlaceholder } = await import("./markdown-placeholders.tsx");
+  const table = `| a | b |\n|---|---|\n${Array.from({ length: 40 }, (_, i) => `| r${i} | v${i} |`).join("\n")}\n`;
+  expect(renderToStaticMarkup(<MessageResponse mode="static">{table}</MessageResponse>)).toMatch(/max-height:\s*300px/);
+  expect(renderToStaticMarkup(<MessageResponse mode="static" tableMaxHeight={0}>{table}</MessageResponse>)).not.toMatch(/max-height:\s*300px/);
+  expect(renderToStaticMarkup(<MermaidPlaceholder />)).toContain("min-h-44");
+  expect(renderToStaticMarkup(<MathPlaceholderParagraph>{["$$", "\n", "x^2", "\n", "$$"]}</MathPlaceholderParagraph>)).toContain("min-h-14");
+  expect(renderToStaticMarkup(<MathPlaceholderParagraph>{<div {...({ node: { tagName: "img" } } as object)} />}</MathPlaceholderParagraph>)).not.toContain("<p");
+  expect(renderToStaticMarkup(<MathPlaceholderParagraph>{"so \\(a+b\\) holds"}</MathPlaceholderParagraph>)).not.toContain("min-h");
+});

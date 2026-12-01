@@ -13,6 +13,68 @@ function isDate(text: string): boolean {
   return d.getUTCFullYear() === +m[1]! && d.getUTCMonth() === +m[2]! - 1 && d.getUTCDate() === +m[3]!;
 }
 
+const MAX_PATTERN_LENGTH = 512;
+
+/** Reject untrusted regexes with nested quantifiers or excessive length that can stall the main thread (ReDoS). */
+export function isSafePattern(pattern: string): boolean {
+  if (pattern.length > MAX_PATTERN_LENGTH) return false;
+  const groupHasQuantifier: boolean[] = [];
+  let inClass = false;
+  const isQuantifier = (s: string, idx: number): number => {
+    const ch = s[idx];
+    if (ch === "+" || ch === "*") return s[idx + 1] === "?" ? 2 : 1;
+    if (ch === "{") {
+      const m = /^\{\d+(?:,\d*)?\}\??/.exec(s.slice(idx));
+      if (m) {
+        // `{0}` or `{1}` is non-repeating; `{2,}`, `{0,2}`, `{n,}` can multiply backtracking.
+        if (m[0] === "{0}" || m[0] === "{1}" || m[0] === "{0}?" || m[0] === "{1}?") return 0;
+        return m[0].length;
+      }
+    }
+    return 0;
+  };
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      // Backreference (\1..\9) can cause exponential backtracking even without nested quantifiers.
+      if (next && next >= "1" && next <= "9" && !inClass) return false;
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupHasQuantifier.push(false);
+      continue;
+    }
+    if (ch === ")") {
+      const hadInner = groupHasQuantifier.pop() ?? false;
+      const qLen = isQuantifier(pattern, i + 1);
+      if (qLen > 0) {
+        if (hadInner) return false;
+        if (groupHasQuantifier.length) groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+        i += qLen;
+      } else if (hadInner && groupHasQuantifier.length) {
+        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      }
+      continue;
+    }
+    const qLen = isQuantifier(pattern, i);
+    if (qLen > 0) {
+      if (groupHasQuantifier.length) groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      i += qLen - 1;
+    }
+  }
+  return true;
+}
+
 /** The first rule `text` breaks, undefined when it passes. `text` is not trimmed or empty-checked here: an empty optional answer is the caller's case. */
 export function checkAnswer(input: QuestionInput, text: string): InputError | undefined {
   switch (input.type) {
@@ -41,7 +103,7 @@ export function checkAnswer(input: QuestionInput, text: string): InputError | un
       const length = [...text].length;
       if (input.minLength !== undefined && length < input.minLength) return { code: "minLength", limit: input.minLength };
       if (input.maxLength !== undefined && length > input.maxLength) return { code: "maxLength", limit: input.maxLength };
-      if (input.pattern !== undefined) {
+      if (input.pattern !== undefined && isSafePattern(input.pattern)) {
         let re: RegExp | undefined;
         try {
           re = new RegExp(input.pattern, "u");

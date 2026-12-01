@@ -319,6 +319,24 @@ describe("createPush", () => {
     expect(p.subscribe({ endpoint: "http://insecure/x", keys: { p256dh: "p", auth: "a" } })).toBe(false);
     expect(p.subscribe({ endpoint: "https://x" })).toBe(false);
     expect(p.subscribe(null)).toBe(false);
+    for (const bad of [
+      "https://localhost/p",
+      "https://sub.localhost/p",
+      "https://printer.local/p",
+      "https://127.0.0.1/p",
+      "https://10.0.0.1/p",
+      "https://172.16.5.4/p",
+      "https://192.168.1.2/p",
+      "https://169.254.169.254/latest/meta-data",
+      "https://100.64.0.1/p",
+      "https://[::1]/p",
+      "https://[fe80::1]/p",
+      "https://[fc00::1]/p",
+      "https://[::ffff:127.0.0.1]/p",
+      "https://user:pass@push.example/p",
+    ]) {
+      expect(p.subscribe(sub(bad)), bad).toBe(false);
+    }
     expect(JSON.parse(readFileSync(join(dir, "push-subscriptions.json"), "utf8"))).toEqual([sub()]);
     if (posix) expect(statSync(join(dir, "push-subscriptions.json")).mode & 0o777).toBe(0o600);
   });

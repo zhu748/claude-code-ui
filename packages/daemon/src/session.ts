@@ -83,8 +83,8 @@ export type SessionOpts = Partial<Omit<SessionSettings, "agent">> & {
    * Read together with `claudeEnv` at every CLI start, so a CLI reports into the account it bills.
    */
   plan?: (cwd: string) => Pick<PlanTracker, "refresh" | "rateLimit" | "current">;
-  /** Reads the session's SDK transcript: its main chain and each subagent run's messages (sync()). */
-  readTranscript?: (id: string, cwd: string) => Promise<Transcript>;
+  /** Reads the session's SDK transcript: its main chain and each subagent run's messages (sync()). `skipCalls`: tool_use IDs already owned by the live query whose subagent files need not be parsed. */
+  readTranscript?: (id: string, cwd: string, skipCalls?: ReadonlySet<string>) => Promise<Transcript>;
   /** Whether a terminal CLI process still runs a turn of this session (its own report): the quiet time then ends no external turn. */
   cliTurnRunning?: (id: string) => boolean;
   /** The folders the CLI keeps plan files in for a session in `cwd` (plan-dirs.ts); absent: `.claude/plans`. */

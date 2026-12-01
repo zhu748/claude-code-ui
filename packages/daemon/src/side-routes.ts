@@ -3,7 +3,7 @@
 import type { ClientMessage } from "@claude-ui/protocol";
 
 /** What the router does when the destination is a Side (the Hub's own daemon always runs the message as is). */
-export type OnSide = "forward" | "unsupported" | "media" | "attachment" | "page" | "wslApp";
+export type OnSide = "forward" | "unsupported" | "media" | "attachment" | "download" | "page" | "wslApp";
 
 /**
  * `by` = how the destination is found; each class reads only its own field(s):
@@ -32,6 +32,8 @@ const PATH: Route = { by: "path" };
 const PATH_PAGE: Route = { by: "path", onSide: "page" };
 /** `fs.media`: a file on a Side is proxied in pieces (`opts.media`). */
 const PATH_MEDIA: Route = { by: "path", onSide: "media" };
+/** `fs.download`: a regular file on a Side is proxied in pieces as an attachment download (`opts.download`). */
+const PATH_DOWNLOAD: Route = { by: "path", onSide: "download" };
 /** `fs.openExternal`: only a WSL Side on this machine opens a file in an app; the custom editor command is the Hub's own. */
 const PATH_WSL_APP: Route = { by: "path", onSide: "wslApp" };
 const TERMINAL: Route = { by: "terminal" };
@@ -136,7 +138,9 @@ export const ROUTES: { readonly [T in ClientMessage["type"]]: Route } = {
   "fs.media": PATH_MEDIA,
   "fs.htmlPreview": PATH_PAGE,
   "media.read": PATH,
+  "fs.download": PATH_DOWNLOAD,
   // Hub to side only (the hub calls the side directly); a browser on the hub gets bad_request.
+  "fs.downloadRead": HUB,
   "preview.read": HUB,
   "fs.write": PATH,
   "history.list": PATH,

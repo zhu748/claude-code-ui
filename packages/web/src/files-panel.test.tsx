@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { act, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+import { expect, it, vi, describe, afterEach, beforeEach } from "vitest";
 import type { connect } from "./client.ts";
 import { createEditorStore } from "./editor-store.ts";
-import { EditorSync, FilesPanel } from "./files-panel.tsx";
+import { EditorSync, FilesPanel, FileTab } from "./files-panel.tsx";
+import { EditorView } from "@codemirror/view";
+import type { GitRepo } from "@claude-ui/protocol";
+import { askPanel } from "./panel-ask.ts";
 
 it("watches the extra paths (the changes tab's files) with its editor tabs, on its one fs.watch list", async () => {
   const request = vi.fn(async (m: { type: string }) => (m.type === "fs.list" ? { entries: [] } : {}));
@@ -739,4 +742,372 @@ it("a restored draft whose file changed on disk shows the conflict bar and Save 
   expect(el.textContent).toContain("Changed on disk while you have unsaved edits.");
   expect(el.querySelector<HTMLButtonElement>("[data-testid=editor-save]")!.disabled).toBe(true);
   act(() => root.render(null));
+});
+
+describe("files-panel-annotate", () => {
+  window.matchMedia ??= ((q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} })) as never;
+
+  const A = "a".repeat(40);
+  const B = "b".repeat(40);
+  const main: GitRepo = { path: "/p", rel: "", kind: "main" };
+  let root: ReturnType<typeof createRoot> | undefined;
+  afterEach(() => {
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+  });
+  const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+
+  async function setup(over: { repos?: { list: GitRepo[]; projectKey: string }; blame?: () => unknown; mtime?: number } = {}) {
+    const calls: { type: string; [k: string]: unknown }[] = [];
+    const request = vi.fn(async (m: { type: string; path?: string }) => {
+      calls.push(m);
+      if (m.type === "fs.list") return { entries: [{ name: "a.ts", path: "/p/a.ts", isDir: false }] };
+      if (m.type === "fs.read") return { content: "one\ntwo\nthree\n", mtime: over.mtime ?? 1 };
+      if (m.type === "git.blame") return over.blame ? over.blame() : { blame: { commits: { [A]: { author: "Ann", time: 1700000000, summary: "first" }, [B]: { author: "Bob", time: 1700100000, summary: "second" } }, lines: [A, null, B, B] } };
+      return {};
+    });
+    const client = { request, onFsChanged: () => () => {} } as unknown as ReturnType<typeof connect>;
+    const store = createEditorStore(() => client);
+    await store.open("/p/a.ts", { cwd: "/p", preview: false });
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    const onOpenCommit = vi.fn();
+    await act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} repos={"repos" in over ? over.repos : { list: [main], projectKey: "/p" }} onOpenCommit={onOpenCommit} onSend={() => {}} showTree={false} onToggleTree={() => {}} />));
+    const q = (id: string) => el.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    const marks = () => [...el.querySelectorAll<HTMLElement>(".cm-blame-mark")];
+    return { calls, q, el, store, onOpenCommit, marks, blames: () => calls.filter((c) => c.type === "git.blame") };
+  }
+
+  it("no toggle outside a repository", async () => {
+    const { q } = await setup({ repos: undefined });
+    expect(q("editor-annotate")).toBeNull();
+  });
+
+  it("toggle on sends one git.blame for the file's repository; the gutter shows hash, author and not committed; typing sends none", async () => {
+    const { q, blames, marks, el } = await setup();
+    expect(blames()).toEqual([]);
+    expect(q("editor-annotate")!.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => q("editor-annotate")!.click());
+    await flush();
+    expect(q("editor-annotate")!.getAttribute("aria-pressed")).toBe("true");
+    expect(blames()).toMatchObject([{ cwd: "/p", exact: true, path: "a.ts" }]);
+    expect(marks().map((m) => m.textContent)).toEqual([expect.stringMatching(/^aaaaaaa .+ Ann$/), "not committed", expect.stringMatching(/^bbbbbbb .+ Bob$/)]);
+    expect(marks().map((m) => m.getAttribute("aria-label"))).toEqual([expect.stringMatching(/^Commit aaaaaaa by Ann, /), "Not committed", expect.stringMatching(/^Commit bbbbbbb by Bob, /)]);
+    expect(marks().every((m) => m.tabIndex === 0 && m.getAttribute("role") === "button")).toBe(true);
+    // Typing: the markers follow the lines, no new request, a dirty tab shows no notice once annotated.
+    const view = EditorView.findFromDOM(el.querySelector<HTMLElement>(".cm-editor")!)!;
+    await act(async () => view.dispatch({ changes: { from: 0, insert: "new\n" } }));
+    expect(blames()).toHaveLength(1);
+    expect(marks()).toHaveLength(3);
+  });
+
+  it("a click and Enter / Space on a commit marker call onOpenCommit(repo, hash); not committed does nothing", async () => {
+    const { q, marks, onOpenCommit } = await setup();
+    await act(async () => q("editor-annotate")!.click());
+    await flush();
+    await act(async () => marks()[0]!.click());
+    expect(onOpenCommit).toHaveBeenLastCalledWith(main, A);
+    await act(async () => void marks()[2]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    expect(onOpenCommit).toHaveBeenLastCalledWith(main, B);
+    await act(async () => void marks()[2]!.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })));
+    expect(onOpenCommit).toHaveBeenCalledTimes(3);
+    await act(async () => (marks()[1]!.click(), marks()[1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))));
+    expect(onOpenCommit).toHaveBeenCalledTimes(3);
+    expect(marks()[1]!.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("a dirty tab gets the save notice and no request", async () => {
+    const { q, blames, el } = await setup();
+    const view = EditorView.findFromDOM(el.querySelector<HTMLElement>(".cm-editor")!)!;
+    await act(async () => view.dispatch({ changes: { from: 0, insert: "x" } }));
+    await act(async () => q("editor-annotate")!.click());
+    await flush();
+    expect(blames()).toEqual([]);
+    expect(q("annotate-notice")!.textContent).toBe("Save the file to annotate it.");
+  });
+
+  it("too_large shows the size in a notice, the editor stays", async () => {
+    const { q, el } = await setup({ blame: () => Promise.reject(Object.assign(new Error("larger than 2097152 bytes"), { code: "too_large", size: 3 * 1024 * 1024 })) });
+    await act(async () => q("editor-annotate")!.click());
+    await flush();
+    expect(q("annotate-notice")!.textContent).toBe("File too large to annotate (3 MB).");
+    expect(el.querySelector(".cm-editor")).not.toBeNull();
+    expect(el.querySelector(".cm-blame")).toBeNull();
+  });
+
+  it("an untracked file marks every line not committed", async () => {
+    const { q, marks } = await setup({ blame: () => ({ blame: { commits: {}, lines: [], untracked: true } }) });
+    await act(async () => q("editor-annotate")!.click());
+    await flush();
+    expect(marks().map((m) => m.textContent)).toEqual(["not committed"]);
+  });
+
+  it("GH-722: the palette's Annotate ask toggles Annotate for the file it names; another path leaves it", async () => {
+    const { q, blames } = await setup();
+    await act(async () => (askPanel({ kind: "annotate", path: "/p/other.ts" }), void (await new Promise((r) => setTimeout(r, 0)))));
+    expect(q("editor-annotate")!.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => (askPanel({ kind: "annotate", path: "/p/a.ts" }), void (await new Promise((r) => setTimeout(r, 0)))));
+    await flush();
+    expect(q("editor-annotate")!.getAttribute("aria-pressed")).toBe("true");
+    expect(blames()).toHaveLength(1);
+  });
+});
+
+describe("files-panel-tab", () => {
+  // CodeMirror measures text on an animation frame; jsdom has no Range geometry.
+  const rangeProto = Range.prototype as { getClientRects?: () => unknown };
+  rangeProto.getClientRects ??= () => Object.assign([], { item: () => null });
+  const FILES: Record<string, string> = { "/p/a.ts": "a", "/p/b.md": "# b", "/o/x.ts": "x", "/p/a.html": "<p>a</p>", "/p/b.htm": "<p>b</p>" };
+  let root: ReturnType<typeof createRoot> | undefined;
+  afterEach(() => {
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+  });
+
+  function setup() {
+    const request = vi.fn(async (m: { type: string; path?: string }) => {
+      if (m.type === "fs.list") return { entries: [{ name: "a.ts", path: "/p/a.ts", isDir: false }] };
+      if (m.type === "fs.read") return { content: FILES[m.path!] ?? "", mtime: 1 };
+      if (m.type === "fs.htmlPreview") return { url: `/artifact/${"a".repeat(32)}/${m.path!.split("/").pop()}?v=1`, size: 1, mtime: 1 };
+      return {};
+    });
+    const client = { request, onFsChanged: () => () => {} } as unknown as ReturnType<typeof connect>;
+    const store = createEditorStore(() => client);
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    return { client, store, el, request };
+  }
+  const q = (el: Element, id: string) => el.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+
+  it("an item tab is not an editor tab of Files, in the panel or the dialog; Files' other tabs show", async () => {
+    const { client, store, el } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", preview: false });
+    await store.open("/p/b.md", { cwd: "/p", preview: false, item: true });
+    for (const surface of ["panel", "dialog"] as const) {
+      await act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} surface={surface} onSend={() => {}} showTree onToggleTree={() => {}} />));
+      expect([...el.querySelectorAll("[data-testid=editor-tab]")].map((t) => t.getAttribute("title"))).toEqual(["/p/a.ts"]);
+    }
+  });
+
+  it("the header's Open in tab calls onOpenTab with the shown file; without the prop there is no button", async () => {
+    const { client, store, el } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", preview: false });
+    const onOpenTab = vi.fn();
+    const draw = (tab?: (p: string) => void) => act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} onOpenTab={tab} onSend={() => {}} showTree onToggleTree={() => {}} />));
+    await draw();
+    expect(q(el, "open-in-tab")).toBeNull();
+    await draw(onOpenTab);
+    await act(async () => q(el, "open-in-tab")!.click());
+    expect(onOpenTab).toHaveBeenCalledWith("/p/a.ts");
+  });
+
+  it("the editor tab's context menu: Open in tab, Close, Copy path, Copy relative path; a middle click still closes", async () => {
+    const { client, store, el } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", preview: false });
+    const onOpenTab = vi.fn();
+    const onCopy = vi.fn();
+    await act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} onOpenTab={onOpenTab} onCopy={onCopy} onSend={() => {}} showTree onToggleTree={() => {}} />));
+    const open = async () => {
+      const tab = q(el, "editor-tab")!;
+      await act(async () => void tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+      return [...document.querySelectorAll<HTMLElement>('[data-testid="editor-tab-menu"] [role=menuitem]')];
+    };
+    const items = await open();
+    expect(items.map((i) => i.textContent)).toEqual(["Open in tab", "Close", "Copy path", "Copy relative path", "Download"]);
+    await act(async () => items[2]!.click());
+    expect(onCopy).toHaveBeenCalledWith("/p/a.ts", "path");
+    const again = await open();
+    await act(async () => again[3]!.click());
+    expect(onCopy).toHaveBeenLastCalledWith("a.ts", "relative path");
+    const third = await open();
+    await act(async () => third[0]!.click());
+    expect(onOpenTab).toHaveBeenCalledWith("/p/a.ts");
+    await act(async () => void el.querySelector<HTMLElement>("[data-testid=editor-tab] button")!.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 })));
+    expect(q(el, "editor-tab")).toBeNull();
+  });
+
+  it("editor header, tab menu and binary notice offer Download and trigger fs.download", async () => {
+    const nonce = "b".repeat(32);
+    const clicks: { href: string; download: string }[] = [];
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      clicks.push({ href: this.getAttribute("href") ?? "", download: this.download });
+    };
+    try {
+      const request = vi.fn(async (m: { type: string; path?: string }) => {
+        if (m.type === "fs.list") return { entries: [{ name: "a.ts", path: "/p/a.ts", isDir: false }, { name: "out.bin", path: "/p/out.bin", isDir: false }] };
+        if (m.type === "fs.read" && m.path === "/p/out.bin") throw Object.assign(new Error("binary"), { code: "binary", size: 2048 });
+        if (m.type === "fs.read") return { content: "hi", mtime: 1 };
+        if (m.type === "fs.download") {
+          const name = m.path!.split("/").pop()!;
+          return { url: `/media/${nonce}/${name}`, name, size: 2 };
+        }
+        return {};
+      });
+      const client = { request, onFsChanged: () => () => {} } as unknown as ReturnType<typeof connect>;
+      const store = createEditorStore(() => client);
+      const el = document.createElement("div");
+      document.body.append(el);
+      root = createRoot(el);
+      await store.open("/p/a.ts", { cwd: "/p", preview: false });
+      await act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} onSend={() => {}} showTree onToggleTree={() => {}} />));
+      await act(async () => q(el, "editor-download")!.click());
+      expect(request).toHaveBeenCalledWith({ type: "fs.download", path: "/p/a.ts" }, { timeoutMs: 20_000 });
+      expect(clicks.at(-1)).toEqual({ href: `/media/${nonce}/a.ts`, download: "a.ts" });
+
+      await act(async () => void (await store.open("/p/out.bin", { cwd: "/p", preview: false })));
+      await act(async () => q(el, "file-notice-download")!.click());
+      expect(request).toHaveBeenCalledWith({ type: "fs.download", path: "/p/out.bin" }, { timeoutMs: 20_000 });
+      expect(clicks.at(-1)).toEqual({ href: `/media/${nonce}/out.bin`, download: "out.bin" });
+      act(() => root!.render(null));
+      store.dispose();
+    } finally {
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+  });
+
+  it("the tree's file menu has Open in tab and a middle click on a file row opens a tab", async () => {
+    const { client, store, el } = setup();
+    const onOpenTab = vi.fn();
+    await act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} onOpenTab={onOpenTab} onSend={() => {}} showTree onToggleTree={() => {}} />));
+    const row = () => el.querySelector<HTMLElement>('[data-testid="tree-entry"][data-path="/p/a.ts"]')!;
+    await act(async () => void row().dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 })));
+    expect(onOpenTab).toHaveBeenCalledWith("/p/a.ts");
+    await act(async () => void row().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+    const item = document.querySelector<HTMLElement>('[data-testid="tree-menu-openTab"]')!;
+    expect(item.textContent).toBe("Open in tab");
+    await act(async () => item.click());
+    expect(onOpenTab).toHaveBeenCalledTimes(2);
+  });
+
+  it("opening a path that is a file tab already calls onItem and adds no Files tab", async () => {
+    const { client, store, el } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", preview: false, item: true });
+    const onItem = vi.fn();
+    await act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} onItem={onItem} openPath="/p/a.ts" onOpened={() => {}} onSend={() => {}} showTree onToggleTree={() => {}} />));
+    expect(onItem).toHaveBeenCalledWith("/p/a.ts");
+    expect(el.querySelectorAll("[data-testid=editor-tab]")).toHaveLength(0);
+  });
+
+  it("FileTab reads the file when the store has none (reload), shows its editor and Move to Files", async () => {
+    const { client, store, el, request } = setup();
+    const onMoveToFiles = vi.fn();
+    await act(async () => root!.render(<FileTab store={store} client={client} path="/p/a.ts" cwd="/p" onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={onMoveToFiles} onFocusTab={() => {}} />));
+    expect(request).toHaveBeenCalledWith({ type: "fs.read", path: "/p/a.ts" });
+    expect(store.get().tabs["/p/a.ts"]).toMatchObject({ item: true });
+    expect(store.get().tabs["/p/a.ts"]!.preview).toBeUndefined();
+    expect(q(el, "code-editor")).not.toBeNull();
+    await act(async () => q(el, "file-tab-to-files")!.click());
+    expect(onMoveToFiles).toHaveBeenCalledWith("/p/a.ts");
+  });
+
+  it("FileTab of a loaded tab does not read again; a new focusKey calls onFocusTab without a fine pointer", async () => {
+    const { client, store, request } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", item: true });
+    request.mockClear();
+    const onFocusTab = vi.fn();
+    const draw = (focusKey: number) => act(async () => root!.render(<FileTab store={store} client={client} path="/p/a.ts" cwd="/p" focusKey={focusKey} onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={onFocusTab} />));
+    await draw(0);
+    expect(request).not.toHaveBeenCalled();
+    expect(onFocusTab).not.toHaveBeenCalled();
+    await draw(1);
+    expect(onFocusTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("a file that cannot be read shows the read error in its FileTab instead of an empty tab", async () => {
+    const { el } = setup();
+    const request = vi.fn(async () => {
+      throw Object.assign(new Error("No such file"), { code: "not_found" });
+    });
+    const c2 = { request, onFsChanged: () => () => {} } as unknown as ReturnType<typeof connect>;
+    const s2 = createEditorStore(() => c2);
+    await act(async () => root!.render(<FileTab store={s2} client={c2} path="/p/gone.ts" cwd="/p" onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={() => {}} />));
+    expect(q(el, "file-tab-loading")!.textContent).toBe("No such file");
+    expect(s2.get().tabs["/p/gone.ts"]).toBeUndefined();
+  });
+
+  it("revealPath reveals once and tells the app (onRevealed) so a later mount does not reveal it again", async () => {
+    const { client, store } = setup();
+    const onRevealed = vi.fn();
+    const draw = (seq: number) => act(async () => root!.render(<FilesPanel client={client} status="connected" cwd="/p" editors={store} revealPath={{ path: "/p/a.ts", seq }} onRevealed={onRevealed} onSend={() => {}} showTree onToggleTree={() => {}} />));
+    await draw(1);
+    expect(onRevealed).toHaveBeenCalledTimes(1);
+    await draw(1);
+    expect(onRevealed).toHaveBeenCalledTimes(1);
+  });
+
+  it("a FileTab whose store tab is a Files tab again (Reopen after Move to Files) makes it an item", async () => {
+    const { client, store } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", preview: false });
+    await act(async () => root!.render(<FileTab store={store} client={client} path="/p/a.ts" cwd="/p" onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={() => {}} />));
+    expect(store.get().tabs["/p/a.ts"]!.item).toBe(true);
+  });
+
+  it("a file tab restored with a saved draft shows the draft, dirty, and does not re-read it clean (GH-366)", async () => {
+    const { client, el, request } = setup();
+    const store = createEditorStore(() => client, { load: () => ({ tabs: [{ path: "/p/a.ts", item: true }], recent: [], drafts: { "/p/a.ts": { draft: "mine", mtime: 1 } } }), write: () => {} });
+    await act(async () => root!.render(<FileTab store={store} client={client} path="/p/a.ts" cwd="/p" onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={() => {}} />));
+    expect(store.get().tabs["/p/a.ts"]).toMatchObject({ disk: "a", draft: "mine", item: true });
+    expect(el.textContent).toContain("mine");
+    expect(request.mock.calls.filter(([m]) => m.type === "fs.read")).toHaveLength(1);
+  });
+
+  it("GH-504 a new focusKey keeps claiming the editor focus until focus sticks and the closing modal dialog is gone", async () => {
+    const { client, store, el } = setup();
+    await store.open("/p/a.ts", { cwd: "/p", item: true });
+    window.matchMedia = ((q: string) => ({ matches: q.includes("fine"), media: q, addEventListener() {}, removeEventListener() {} })) as never;
+    const real = EditorView.prototype.focus;
+    let ignored = 3;
+    const spy = vi.spyOn(EditorView.prototype, "focus").mockImplementation(function (this: EditorView) {
+      if (ignored-- > 0) return;
+      real.call(this);
+    });
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    document.body.append(modal);
+    // The modal's focus trap pulls the focus away once, then the modal unmounts.
+    setTimeout(() => (document.activeElement as HTMLElement | null)?.blur(), 60);
+    setTimeout(() => modal.remove(), 120);
+    await act(async () => root!.render(<FileTab store={store} client={client} path="/p/a.ts" cwd="/p" focusKey={1} onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={() => {}} />));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 300))));
+    expect(document.activeElement).toBe(el.querySelector(".cm-content"));
+    spy.mockRestore();
+  });
+
+  it("an HTML file tab has Source and Preview (Source by default); only .html/.htm; the choice is per tab (GH-1020)", async () => {
+    const { client, store, el, request } = setup();
+    const draw = (path: string) => act(async () => root!.render(<FileTab store={store} client={client} path={path} cwd="/p" onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={() => {}} />));
+    const pressed = (id: string) => q(el, id)!.getAttribute("aria-pressed");
+    for (const p of ["/p/a.ts", "/p/a.html", "/p/b.htm"]) await store.open(p, { cwd: "/p", preview: false, item: true });
+    await draw("/p/a.ts");
+    expect(q(el, "html-view-preview")).toBeNull();
+    await draw("/p/a.html");
+    expect([pressed("html-view-source"), pressed("html-view-preview")]).toEqual(["true", "false"]);
+    expect(el.querySelector("iframe")).toBeNull();
+    expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "fs.htmlPreview" }));
+    await act(async () => q(el, "html-view-preview")!.click());
+    expect(pressed("html-view-preview")).toBe("true");
+    expect(request).toHaveBeenCalledWith({ type: "fs.htmlPreview", path: "/p/a.html", cwd: "/p" });
+    expect(el.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(el.querySelector(".cm-editor")?.closest(".hidden")).not.toBeNull(); // the editor stays mounted
+    await draw("/p/b.htm");
+    expect(pressed("html-view-source")).toBe("true");
+    expect(el.querySelector("iframe")).toBeNull();
+    await draw("/p/a.html");
+    expect(pressed("html-view-preview")).toBe("true");
+    expect(store.get().tabs["/p/a.html"]?.htmlView).toBe("preview");
+    expect(store.get().tabs["/p/b.htm"]?.htmlView).toBeUndefined();
+  });
+
+  it("the HTML preview shows the saved file: an unsaved edit is said so (GH-1020)", async () => {
+    const { client, store, el } = setup();
+    await store.open("/p/a.html", { cwd: "/p", preview: false, item: true });
+    store.setHtmlView("/p/a.html", "preview");
+    await act(async () => root!.render(<FileTab store={store} client={client} path="/p/a.html" cwd="/p" onSend={() => {}} onFolder={() => {}} onLink={() => {}} onMoveToFiles={() => {}} onFocusTab={() => {}} />));
+    expect(el.textContent).not.toContain("Preview shows the saved file");
+    await act(async () => store.update("/p/a.html", (t) => ({ ...t, draft: "<p>edited</p>" })));
+    expect(el.textContent).toContain("Preview shows the saved file. Save to see your edits.");
+  });
 });

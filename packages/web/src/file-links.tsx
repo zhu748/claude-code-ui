@@ -129,7 +129,7 @@ function FileImage(props: ComponentProps<"img">) {
   const { base, root } = useTarget();
   const src = typeof props.src === "string" ? props.src : undefined;
   if (!src?.startsWith(FILE_LINK)) return createElement(defaultComponents.img as never, props as never);
-  const path = base ? resolveIn(decodeURIComponent(src.slice(FILE_LINK.length)), base, root) : undefined;
+  const path = base ? resolveIn(percentDecoded(src.slice(FILE_LINK.length)), base, root) : undefined;
   return path ? <LoadedImage path={path} alt={props.alt} /> : <span className="text-muted-foreground">{props.alt}</span>;
 }
 
@@ -166,7 +166,7 @@ function FileAnchor(props: ComponentProps<"a">) {
   const partId = isClaudeUrl(href) ? urls?.get(href) : undefined;
   if (partId) return <ArtifactLinkMenu url={href!} partId={partId} className="text-primary underline" />;
   if (!href?.startsWith(FILE_LINK)) return createElement(defaultComponents.a as never, props as never);
-  const target = decodeURIComponent(href.slice(FILE_LINK.length));
+  const target = percentDecoded(href.slice(FILE_LINK.length));
   const ref = open && base ? (fileRef(percentDecoded(target), base, root) ?? linkRef(target, base, root)) : undefined;
   if (!ref) return <span>{props.children}</span>;
   return (

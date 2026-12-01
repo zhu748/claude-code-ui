@@ -1,4 +1,3 @@
-// OpenCode prompting over the daemon's WebSocket: a real daemon, the fake `opencode` binary, scripted turns cut from a real recording (fixtures/opencode/turn-*.json).
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,11 +11,16 @@ import { TOKEN_PROTOCOL_PREFIX, WS_PROTOCOL, type Part, type ServerMessage } fro
 import { createProjects } from "../src/projects.ts";
 import { createSettings } from "../src/settings.ts";
 import { createDaemon } from "../src/server.ts";
-import { mcpName, type Rule } from "../src/opencode-engine.ts";
+import { mcpName, type Rule, createOpenCodeEngine } from "../src/opencode-engine.ts";
 import { visualizePluginDir, visualizeSystem } from "../src/visualize.ts";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { calls, fakeQuery } from "./fake-query.ts";
+import { StopControl } from "../src/opencode-stop.ts";
+import { limitOfApiError, limitOfFailure } from "../src/opencode-limit.ts";
+import type { Session, SessionOpts } from "../src/session.ts";
+import type { OpenCodeServer } from "../src/opencode-server.ts";
 
+describe("opencode-prompt", () => {
 const BIN = fileURLToPath(new URL("./fixtures/opencode/fake-opencode-bin.mjs", import.meta.url));
 const turn = (name: string) => fileURLToPath(new URL(`./fixtures/opencode/turn-${name}.json`, import.meta.url));
 const token = "t0ken-for-tests_abcdefghijklmnopqrstuvwxyz0";
@@ -2554,4 +2558,189 @@ describe("OpenCode auto-continue after a provider limit (GH-973)", { timeout: 30
     await new Promise((r) => setTimeout(r, 300));
     expect(stops(s)).toEqual([]);
   });
+});
+});
+
+describe("opencode-stop", () => {
+const never = new Promise<void>(() => {});
+
+it("a send that began before a Stop stays dropped when a later prompt begins its own send (the Stop is per send, not a session flag)", async () => {
+  const stops = new StopControl();
+  const a = stops.begin();
+  stops.stop();
+  const b = stops.begin(); // the next prompt
+  expect(a.phase).toBe("dropped");
+  expect(await a.prepare(Promise.resolve())).toBe(false);
+  expect(b.phase).toBe("preparing");
+  expect(await b.prepare(Promise.resolve())).toBe(true);
+});
+
+it("Stop ends every wait of a preparing send at once, steering ones included; a wait that fails after the Stop is dropped", async () => {
+  const stops = new StopControl();
+  const a = stops.begin();
+  const b = stops.begin();
+  let fail!: (e: Error) => void;
+  const waits = [a.prepare(never), b.prepare(new Promise((_, r) => (fail = r)))];
+  stops.stop();
+  expect(await Promise.all(waits)).toEqual([false, false]);
+  fail(new Error("late"));
+  await new Promise((r) => setTimeout(r, 10)); // no unhandled rejection
+});
+
+it("a wait that fails before any Stop rejects the send", async () => {
+  const stops = new StopControl();
+  await expect(stops.begin().prepare(Promise.reject(new Error("PATCH failed")))).rejects.toThrow("PATCH failed");
+});
+
+it("Stop hands over the prompt requests on their way and leaves their sends waiting; a posted send is out of Stop's reach", async () => {
+  const stops = new StopControl();
+  const posting = stops.begin();
+  let answer!: () => void;
+  const req = posting.post(new Promise<void>((r) => (answer = r)));
+  const posted = stops.begin();
+  await posted.post(Promise.resolve());
+  expect(posted.phase).toBe("posted");
+  const ways = stops.stop();
+  expect(ways).toHaveLength(1);
+  expect(posting.phase).toBe("posting");
+  answer();
+  await req;
+  expect(posting.phase).toBe("posted");
+  await ways[0];
+  expect(stops.stop()).toEqual([]);
+  expect(stops.count).toBe(2);
+});
+
+it("a prompt request that fails is still handed over as settled, never as a rejection", async () => {
+  const stops = new StopControl();
+  const run = stops.begin();
+  const req = run.post(new Promise((_, r) => setTimeout(() => r(new Error("500")), 5)));
+  const [way] = stops.stop();
+  await expect(req).rejects.toThrow("500");
+  await expect(way).resolves.toBeUndefined();
+});
+});
+
+describe("opencode-limit", () => {
+const NOW = Date.parse("2026-11-25T08:00:00Z");
+const api = (data: object, name = "APIError") => ({ name, data: { statusCode: 429, ...data } });
+
+// Package contract: the error formats of OpenCode 1 (`APIError`) and OpenCode 2 (`SessionStructuredError`) (GH-973).
+describe("opencode-limit: which failures are a limit stop, and when it resets", () => {
+  it("OpenCode 1 reset time: retry-after-ms, retry-after seconds, retry-after HTTP date, in OpenCode's order", () => {
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after-ms": "600000.5", "retry-after": "60" } }), NOW)).toEqual({ resetsAt: Math.round(NOW + 600_000.5) });
+    expect(limitOfApiError(api({ responseHeaders: { "Retry-After": "900" } }), NOW)).toEqual({ resetsAt: NOW + 900_000 });
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "Wed, 25 Nov 2026 13:00:00 GMT" } }), NOW)).toEqual({ resetsAt: Date.parse("2026-11-25T13:00:00Z") });
+  });
+
+  it("without a usage-limit marker a wait under 5 minutes is a plain error (a per-minute rate limit), 5 minutes is a limit stop; the marker needs no minimum", () => {
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "60" } }), NOW)).toBeUndefined();
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "299" } }), NOW)).toBeUndefined();
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "300" } }), NOW)).toEqual({ resetsAt: NOW + 300_000 });
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "60" }, responseBody: "FreeUsageLimitError" }), NOW)).toEqual({ resetsAt: NOW + 60_000 });
+    expect(limitOfFailure({ status: 429, retryAfterMs: 60_000 }, NOW)).toBeUndefined();
+    expect(limitOfFailure({ status: 429, retryAfterMs: 300_000 }, NOW)).toEqual({ resetsAt: NOW + 300_000 });
+  });
+
+  it("a reset time in the past or not parsable gives none", () => {
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "Wed, 25 Nov 2026 07:00:00 GMT" } }), NOW)).toBeUndefined();
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "soon" } }), NOW)).toBeUndefined();
+  });
+
+  it("a usage-limit body without a reset time is a limit stop without resetsAt; a plain 429 and other errors are none", () => {
+    expect(limitOfApiError(api({ responseBody: '{"error":{"type":"FreeUsageLimitError"}}' }), NOW)).toEqual({});
+    expect(limitOfApiError(api({ responseBody: '{"type":"error","error":{"type":"GoUsageLimitError"}}' }), NOW)).toEqual({});
+    expect(limitOfApiError(api({ responseBody: '{"error":{"type":"rate_limit_error"}}' }), NOW)).toBeUndefined();
+    expect(limitOfApiError(api({ statusCode: 500, responseHeaders: { "retry-after": "900" } }), NOW)).toBeUndefined();
+    expect(limitOfApiError(api({ responseHeaders: { "retry-after": "900" } }, "UnknownError"), NOW)).toBeUndefined();
+  });
+
+  it("OpenCode 2: status 429 or a rate-limit type; reset from retryAfterMs; body marker without it", () => {
+    expect(limitOfFailure({ type: "provider", status: 429, retryAfterMs: 500_000 }, NOW)).toEqual({ resetsAt: NOW + 500_000 });
+    expect(limitOfFailure({ type: "rate_limit" }, NOW)).toBeUndefined();
+    expect(limitOfFailure({ type: "rate_limit", response: { body: "GoUsageLimitError" } }, NOW)).toEqual({});
+    expect(limitOfFailure({ status: 429, response: { body: { error: { type: "FreeUsageLimitError" } } } }, NOW)).toEqual({});
+    expect(limitOfFailure({ type: "provider", status: 500, retryAfterMs: 500_000 }, NOW)).toBeUndefined();
+    expect(limitOfFailure(undefined, NOW)).toBeUndefined();
+  });
+});
+});
+
+describe("opencode-background", () => {
+type Payload = { type: string; properties: Record<string, any> };
+
+function rig() {
+  const handlers = new Set<{ event: (d: string | undefined, p: Payload) => void; resync: () => void }>();
+  const emit = (p: Payload) => handlers.forEach((h) => h.event("/p", p));
+  const server = {
+    request: vi.fn(async (path: string) => (path === "/agent" || path === "/command" || path.endsWith("/message") ? [] : path === "/config" ? {} : undefined)),
+    events: (h: never) => (handlers.add(h), () => handlers.delete(h)),
+    streamReady: async () => {},
+  } as unknown as OpenCodeServer;
+  const emitted: Part[] = [];
+  const states: string[] = [];
+  const asks: Record<string, any>[] = [];
+  const cancelled: string[] = [];
+  const session = { id: "ses_parent", cwd: "/p", emit: (p: Part) => emitted.push(p), currentState: () => "idle", setState: (s: string) => states.push(s), request: (a: { part: Record<string, any> }) => asks.push(a.part), pendingRequest: (id: string) => asks.find((a) => a.id === id && !cancelled.includes(id)), cancel: (id: string) => cancelled.push(id) } as unknown as Session;
+  const run = createOpenCodeEngine(server, {}).open(session, { permissionMode: "default" } as SessionOpts);
+  run.begin();
+  const call = (status: string, extra: Record<string, unknown> = {}) =>
+    emit({ type: "message.part.updated", properties: { part: { id: "prt_t", type: "tool", sessionID: "ses_parent", messageID: "msg_p", callID: "call_bg", tool: "task", state: { status, input: { description: "dig" }, metadata: { sessionId: "ses_kid", ...extra }, time: { start: 1, ...(status === "completed" && { end: 2 }) } } } } });
+  const cards = () => emitted.filter((p) => p.type === "subagent").map((p) => (p as { status: string }).status);
+  return { run, emit, call, cards, states, asks, cancelled, server };
+}
+
+describe("OpenCode background subagent", () => {
+  it("the card runs and the session is working after the call returns; the child's idle ends the card and clears working", () => {
+    const t = rig();
+    t.call("running");
+    t.call("completed", { background: true });
+    expect(t.cards().at(-1)).toBe("running");
+    expect(t.run.working()).toBe(true);
+    t.emit({ type: "session.idle", properties: { sessionID: "ses_kid" } });
+    expect(t.cards().at(-1)).toBe("done");
+    expect(t.run.working()).toBe(false);
+    expect(t.states).toEqual(["idle"]); // the clients drop `working`
+  });
+
+  it("an aborted child ends the card stopped, a failed child error; a foreground task's child changes nothing", () => {
+    const stopped = rig();
+    stopped.call("completed", { background: true });
+    stopped.emit({ type: "session.error", properties: { sessionID: "ses_kid", error: { name: "MessageAbortedError" } } });
+    expect(stopped.cards().at(-1)).toBe("stopped");
+    const failed = rig();
+    failed.call("completed", { background: true });
+    failed.emit({ type: "session.error", properties: { sessionID: "ses_kid", error: { name: "APIError", data: { message: "x" } } } });
+    expect(failed.cards().at(-1)).toBe("error");
+    const fg = rig();
+    fg.call("completed");
+    fg.emit({ type: "session.idle", properties: { sessionID: "ses_kid" } });
+    expect(fg.cards()).toEqual(["done"]);
+    expect(fg.run.working()).toBe(false);
+    expect(fg.states).toEqual([]);
+  });
+
+  it("a permission ask of a background child names the subagent; it is cancelled when the child ends, and a leftover ask of an ended child is not asked again", () => {
+    const t = rig();
+    t.call("completed", { background: true });
+    const ask = (id: string) => t.emit({ type: "permission.asked", properties: { id, sessionID: "ses_kid", permission: "bash", patterns: ["ls"], always: [], metadata: { command: "ls" } } });
+    ask("per_1");
+    expect(t.asks).toHaveLength(1);
+    expect(t.asks[0]!.title).toBe('Background subagent "dig" asks to use Bash');
+    t.emit({ type: "session.error", properties: { sessionID: "ses_kid", error: { name: "MessageAbortedError" } } });
+    expect(t.cancelled).toEqual(["per_1"]);
+    ask("per_2"); // OpenCode keeps listing the aborted child's ask
+    expect(t.asks).toHaveLength(1);
+  });
+
+  it("Stop on the idle session aborts OpenCode's session while a background subagent runs, and does nothing otherwise", async () => {
+    const t = rig();
+    await t.run.interrupt();
+    const aborts = () => (t.server.request as ReturnType<typeof vi.fn>).mock.calls.filter(([path]) => path === "/session/ses_parent/abort");
+    expect(aborts()).toHaveLength(0);
+    t.call("completed", { background: true });
+    await t.run.interrupt();
+    expect(aborts()).toHaveLength(1);
+  });
+});
 });

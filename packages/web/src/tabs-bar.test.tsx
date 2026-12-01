@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
-import { TabsBar, draggedTab, useGroupedTabs, type TabInfo } from "./tabs-bar.tsx";
-import { NEW_TAB, closeTab, moveTab } from "./tabs.ts";
+import { afterEach, expect, it, vi, describe, beforeEach } from "vitest";
+import { TabsBar, draggedTab, useGroupedTabs, type TabInfo, CHIP_HOVER_DELAY_MS } from "./tabs-bar.tsx";
+import { NEW_TAB, closeTab, moveTab, replaceTab } from "./tabs.ts";
 import { SideLabel } from "./sides.tsx";
+import { setLabels } from "./labels.ts";
+import { resetPageForTests, seen, setRecommendationHost } from "./recommendations.ts";
 
 // One context menu per rendered tab: counts the tabs' renders.
 const tabRenders = vi.hoisted(() => ({ n: 0 }));
@@ -387,20 +388,6 @@ it("Alt+Shift+Arrow on a chip moves its group; a tab does not move across groups
   expect(onMoveGroup).toHaveBeenCalledWith("/home/u/docs", -1);
   await key(el.querySelector<HTMLElement>('[data-tab-id="a"] [role="tab"]')!, "ArrowRight", { altKey: true, shiftKey: true });
   expect(onMove).not.toHaveBeenCalled();
-});
-
-it("chip text has 4.5:1 contrast on every avatar color, light and dark", () => {
-  const css = readFileSync(`${import.meta.dirname}/index.css`, "utf8");
-  const lum = (h: string) => {
-    const [r, g, b] = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
-    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-  };
-  const pairs = [...css.matchAll(/--avatar-\w+: (#\w{6}); --avatar-\w+-fg: (#\w{6})/g)];
-  expect(pairs.length).toBe(18);
-  for (const [, bg, fg] of pairs) {
-    const [a, b] = [lum(bg!), lum(fg!)];
-    expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toBeGreaterThanOrEqual(4.5);
-  }
 });
 
 it("a collapsed group with a needs-input tab shows the alert icon on its chip", async () => {
@@ -1342,4 +1329,897 @@ it("GH-402 the strip is outlined while `drop.active`, filled while `drop.over`; 
   Object.assign(e, { dataTransfer: { types: ["application/x-claude-ui-pane"], dropEffect: "" } });
   tab("b").dispatchEvent(e);
   expect(e.defaultPrevented).toBe(false);
+});
+
+describe("tabs-bar-compact", () => {
+  const A = "/p/alpha";
+  const B = "/p/beta";
+  const T = (title: string, cwd: string, extra: Partial<TabInfo> = {}): TabInfo => ({ title, cwd, group: cwd, state: "idle", unread: false, ...extra });
+  const INFO: Record<string, TabInfo> = { [NEW_TAB]: { title: "New session", unread: false }, a1: T("First", A), a2: T("Second", A), b1: T("Beta one", B) };
+
+  let root: ReturnType<typeof createRoot> | undefined;
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+  });
+
+  const noop = { onSelect: () => {}, onClose: () => {}, onMove: () => {}, onMoveGroup: () => {}, onMoveGroupTo: () => {}, onNew: () => {}, onAction: () => {}, onRenamed: () => {} };
+  const mount = async (ui: React.ReactElement) => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    await act(async () => root!.render(ui));
+    return el;
+  };
+  const chips = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>('[data-testid="tab-group-chip"]')];
+  const chip = (el: HTMLElement, key: string) => el.querySelector<HTMLElement>(`[data-group-chip="${key}"]`)!;
+  const tabIds = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>("[data-tab-id]")].map((t) => t.dataset.tabId);
+  const order = (el: HTMLElement) =>
+    [...el.querySelectorAll('[data-testid="tab-group-chip"], [role="tab"]')].map((n) => n.getAttribute("data-group-chip") ?? n.closest("[data-tab-id]")?.getAttribute("data-tab-id"));
+  const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]:not([data-menu-close])')];
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  const key = (el: Element, k: string, init: KeyboardEventInit = {}) => act(async () => void el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...init })));
+
+  it("a chip shows unread when nothing more urgent runs; needs input beats running beats unread", async () => {
+    const info = (over: Record<string, Partial<TabInfo>>) => (id: string) => ({ ...INFO[id]!, ...over[id] });
+    const view = (over: Record<string, Partial<TabInfo>>) => <TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={info(over)} />;
+    const el = await mount(view({ a1: { unread: true } }));
+    await act(async () => chip(el, A).click());
+    expect(chip(el, A).querySelector('[data-dot="unread"]')).not.toBeNull();
+    expect(chip(el, A).getAttribute("aria-label")).toMatch(/, unread$/);
+    expect(chip(el, B).querySelector('[data-dot="unread"]')).toBeNull();
+    await act(async () => root!.render(view({ a1: { unread: true }, a2: { state: "running" } })));
+    expect(chip(el, A).querySelector('[data-icon="running"]')).not.toBeNull();
+    expect(chip(el, A).querySelector('[data-dot="unread"]')).toBeNull();
+    expect(chip(el, A).getAttribute("aria-label")).toMatch(/, running$/);
+    await act(async () => root!.render(view({ a1: { state: "needs_input" }, a2: { state: "running" } })));
+    expect(chip(el, A).querySelector('[data-icon="needs_input"]')).not.toBeNull();
+    expect(chip(el, A).querySelector('[data-icon="running"]')).toBeNull();
+  });
+
+  it("compact: every group is its chip, the active tab stays after its chip, the stored collapse set is untouched", async () => {
+    localStorage.setItem("claude-ui.tab-groups-collapsed", '["/p/beta"]');
+    const el = await mount(<TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="a2" info={(id) => INFO[id]!} />);
+    expect(chips(el).map((c) => c.textContent)).toEqual(["alpha2", "beta1"]);
+    expect(tabIds(el)).toEqual(["a2"]);
+    expect(order(el)).toEqual([A, "a2", B]);
+    expect(localStorage.getItem("claude-ui.tab-groups-collapsed")).toBe('["/p/beta"]');
+    expect(chip(el, A).getAttribute("aria-haspopup")).toBe("menu");
+  });
+
+  it("compact: a single group still shows its chip", async () => {
+    const el = await mount(<TabsBar {...noop} compact tabs={["a1", "a2"]} activeId="a1" info={(id) => INFO[id]!} />);
+    expect(chips(el).map((c) => c.textContent)).toEqual(["alpha2"]);
+    expect(tabIds(el)).toEqual(["a1"]);
+  });
+
+  it("compact: a chip click lists the group's tabs; picking one selects it and the strip follows the active tab", async () => {
+    const onSelect = vi.fn();
+    const view = (activeId: string) => <TabsBar {...noop} compact onSelect={onSelect} tabs={["a1", "a2", "b1"]} activeId={activeId} info={(id) => ({ ...INFO[id]!, state: id === "a2" ? "running" : "idle" })} />;
+    const el = await mount(view("a1"));
+    await act(async () => chip(el, A).click());
+    await settle();
+    expect(items().length).toBe(2); // two tabs (GH-431: the group actions are in the context menu)
+    expect(items()[0]!.textContent).toContain("First");
+    expect(items()[0]!.getAttribute("aria-current")).toBe("true");
+    expect(items()[1]!.textContent).toContain("Second");
+    expect(items()[1]!.textContent).toContain("running");
+    // The click opened the menu; it did not touch the collapse set.
+    expect(localStorage.getItem("claude-ui.tab-groups-collapsed")).toBeNull();
+    await act(async () => items()[1]!.click());
+    expect(onSelect).toHaveBeenCalledWith("a2");
+    await settle();
+    expect(items().length).toBe(0);
+    await act(async () => root!.render(view("b1")));
+    expect(tabIds(el)).toEqual(["b1"]);
+    expect(order(el)).toEqual([A, B, "b1"]);
+  });
+
+  it("compact, keyboard: ArrowDown opens the menu on its first item, Escape closes it and focus returns to the chip, Alt+Shift+Arrow still moves the group", async () => {
+    const onMoveGroup = vi.fn();
+    const el = await mount(<TabsBar {...noop} compact onMoveGroup={onMoveGroup} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    const c = chip(el, A);
+    await act(async () => c.focus());
+    await key(c, "ArrowDown");
+    await settle();
+    expect(items().length).toBe(2); // two tabs (GH-431: the group actions are in the context menu)
+    expect(document.activeElement).toBe(items()[0]);
+    await key(document.activeElement!, "Escape");
+    await settle();
+    expect(items().length).toBe(0);
+    expect(document.activeElement).toBe(c);
+    await key(c, "ArrowRight", { altKey: true, shiftKey: true });
+    expect(onMoveGroup).toHaveBeenCalledWith(A, 1);
+  });
+
+  it("compact: a middle click on a menu item closes that tab and keeps the menu", async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const el = await mount(<TabsBar {...noop} compact onClose={onClose} onSelect={onSelect} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    await act(async () => chip(el, A).click());
+    await settle();
+    await act(async () => {
+      for (const type of ["mousedown", "mouseup", "auxclick"]) items()[1]!.dispatchEvent(new MouseEvent(type, { button: 1, bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledWith("a2");
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(items().length).toBe(2); // two tabs (GH-431: the group actions are in the context menu)
+  });
+
+  it("compact: hovering the chip opens the menu at once, with no opening animation", async () => {
+    const el = await mount(<TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    const c = chip(el, A);
+    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
+      await act(async () => void c.dispatchEvent(new (type.startsWith("pointer") ? PointerEvent : MouseEvent)(type, { bubbles: true, pointerType: "mouse" } as PointerEventInit)));
+    }
+    expect(items().length).toBe(2); // two tabs (GH-431: the group actions are in the context menu)
+    expect(CHIP_HOVER_DELAY_MS).toBe(0);
+  });
+
+  it("compact: leaving the chip closes the hover menu", async () => {
+    const el = await mount(<TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    const c = chip(el, A);
+    const fire = async (types: string[]) => {
+      for (const type of types) await act(async () => void c.dispatchEvent(new (type.startsWith("pointer") ? PointerEvent : MouseEvent)(type, { bubbles: true, pointerType: "mouse" } as PointerEventInit)));
+    };
+    await fire(["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]);
+    expect(items().length).toBe(2); // two tabs (GH-431: the group actions are in the context menu)
+    await fire(["pointerout", "pointerleave", "mouseout", "mouseleave"]);
+    await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+    expect(items().length).toBe(0);
+  });
+
+  it("not compact: a chip click still collapses the group and no menu opens", async () => {
+    const el = await mount(<TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    expect(chip(el, A).hasAttribute("aria-haspopup")).toBe(false);
+    await act(async () => chip(el, A).click());
+    await settle();
+    expect(chip(el, A).getAttribute("aria-expanded")).toBe("false");
+    expect(items().length).toBe(0);
+  });
+
+  it("a chip reflects only the hidden tabs of its group, not the visible active tab", async () => {
+    const view = (compact: boolean) => <TabsBar {...noop} compact={compact} tabs={["a1", "a2", "b1"]} activeId="a1" info={(id) => ({ ...INFO[id]!, state: id === "a1" ? "running" : "idle", unread: id === "a2" })} />;
+    const el = await mount(view(true));
+    expect(chip(el, A).querySelector('[data-icon="running"]')).toBeNull();
+    expect(chip(el, A).querySelector('[data-dot="unread"]')).not.toBeNull();
+    expect(chip(el, A).getAttribute("aria-label")).toMatch(/, unread$/);
+    // Expanded (not compact): every tab shows, so the chip adds nothing.
+    await act(async () => root!.render(view(false)));
+    expect(chip(el, A).querySelector('[data-icon="running"], [data-dot="unread"]')).toBeNull();
+  });
+
+  it("compact: re-rendering with equal props does not re-create the resize observer nor scroll the active tab again", async () => {
+    const made = vi.fn();
+    const scroll = vi.fn();
+    const RO = globalThis.ResizeObserver;
+    class FakeRO { constructor() { made(); } observe() {} disconnect() {} unobserve() {} }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeRO;
+    const proto = Element.prototype as { scrollIntoView?: unknown };
+    const had = proto.scrollIntoView;
+    proto.scrollIntoView = scroll;
+    try {
+      const view = () => <TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="a1" info={(id) => ({ ...INFO[id]! })} />;
+      await mount(view());
+      const m = made.mock.calls.length;
+      const s = scroll.mock.calls.length;
+      for (let i = 0; i < 5; i++) await act(async () => root!.render(view()));
+      expect(made.mock.calls.length).toBe(m);
+      expect(scroll.mock.calls.length).toBe(s);
+    } finally {
+      (globalThis as { ResizeObserver?: unknown }).ResizeObserver = RO;
+      proto.scrollIntoView = had;
+    }
+  });
+
+  it("compact: dragging a chip onto another reorders the groups; the press does not leave a menu or backdrop in the way", async () => {
+    const onMoveGroupTo = vi.fn();
+    const el = await mount(<TabsBar {...noop} compact onMoveGroupTo={onMoveGroupTo} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    const data = new Map<string, string>();
+    const dt = { setData: (t: string, v: string) => void data.set(t, v), getData: (t: string) => data.get(t) ?? "", get types() { return [...data.keys()]; }, effectAllowed: "", dropEffect: "" };
+    const fire = (target: Element, type: string, init: object = {}) => {
+      const e = new Event(type, { bubbles: true, cancelable: true });
+      Object.assign(e, { dataTransfer: dt }, init);
+      target.dispatchEvent(e);
+    };
+    const from = chip(el, B);
+    await act(async () => void from.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+    await settle();
+    // The press opens the menu (base-ui opens on mousedown); the drag that follows must close it.
+    await act(async () => fire(from, "dragstart"));
+    await settle();
+    expect(items().length).toBe(0);
+    expect(document.querySelectorAll('[role="presentation"]').length).toBe(0);
+    await act(async () => fire(chip(el, A), "dragover"));
+    await act(async () => fire(chip(el, A), "drop"));
+    expect(onMoveGroupTo).toHaveBeenCalledWith(B, A);
+  });
+
+  it("compact: closing the last tab of a group by middle click leaves focus on a control, not on the page body", async () => {
+    function Host() {
+      const [tabs, setTabs] = useState(["a1", "b1"]);
+      return <TabsBar {...noop} compact tabs={tabs} activeId={tabs[tabs.length - 1]} onClose={(id) => setTabs((t) => t.filter((x) => x !== id))} info={(id) => INFO[id]!} />;
+    }
+    const el = await mount(<Host />);
+    await act(async () => chip(el, A).click());
+    await settle();
+    await act(async () => {
+      for (const type of ["mousedown", "mouseup", "auxclick"]) items()[0]!.dispatchEvent(new MouseEvent(type, { button: 1, bubbles: true }));
+    });
+    await settle();
+    expect(el.querySelector('[data-group-chip="/p/alpha"]')).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  const middle = async (target: Element) =>
+    act(async () => {
+      for (const type of ["mousedown", "mouseup", "auxclick"]) target.dispatchEvent(new MouseEvent(type, { button: 1, bubbles: true, cancelable: true }));
+    });
+
+  it("close group: a middle click on a chip asks to close its tabs; compact does not open the menu, not compact does not collapse", async () => {
+    const onCloseGroup = vi.fn();
+    const el = await mount(<TabsBar {...noop} compact onCloseGroup={onCloseGroup} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    await middle(chip(el, A));
+    await settle();
+    expect(onCloseGroup).toHaveBeenCalledWith(A, ["a1", "a2"]);
+    expect(items().length).toBe(0);
+    await act(async () => root!.render(<TabsBar {...noop} onCloseGroup={onCloseGroup} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />));
+    await middle(chip(el, B));
+    expect(onCloseGroup).toHaveBeenLastCalledWith(B, ["b1"]);
+    expect(chip(el, B).getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem("claude-ui.tab-groups-collapsed")).toBeNull();
+  });
+
+  it("close group: not compact, the chip's context menu has Collapse, Move left (off at the first group), Move right and Close group", async () => {
+    const onCloseGroup = vi.fn();
+    const onMoveGroup = vi.fn();
+    const el = await mount(<TabsBar {...noop} onCloseGroup={onCloseGroup} onMoveGroup={onMoveGroup} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    await act(async () => void chip(el, A).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+    await settle();
+    expect(items().map((i) => i.textContent)).toEqual(["Collapse group", "Move group left", "Move group right", "AFirst", "ASecond", "Close group"]);
+    expect(items()[1]!.hasAttribute("data-disabled")).toBe(true);
+    await act(async () => items().at(-1)!.click());
+    expect(onCloseGroup).toHaveBeenCalledWith(A, ["a1", "a2"]);
+    await settle();
+    expect(chip(el, A).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("close group: Delete on a focused chip asks to close; Alt+Shift+Arrow still moves", async () => {
+    const onCloseGroup = vi.fn();
+    const onMoveGroup = vi.fn();
+    const el = await mount(<TabsBar {...noop} onCloseGroup={onCloseGroup} onMoveGroup={onMoveGroup} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} />);
+    await act(async () => chip(el, A).focus());
+    await key(chip(el, A), "Delete");
+    expect(onCloseGroup).toHaveBeenCalledWith(A, ["a1", "a2"]);
+    await key(chip(el, A), "ArrowRight", { altKey: true, shiftKey: true });
+    expect(onMoveGroup).toHaveBeenCalledWith(A, 1);
+  });
+});
+
+describe("tabs-bar-compact-context", () => {
+  const A = "/p/alpha";
+  const T = (title: string, cwd: string): TabInfo => ({ title, cwd, group: cwd, state: "idle", unread: false });
+  const INFO: Record<string, TabInfo> = { [NEW_TAB]: { title: "New session", unread: false }, a1: T("First", A), a2: T("Second", A), b1: T("Beta one", "/p/beta") };
+  const noop = { onSelect: () => {}, onClose: () => {}, onMove: () => {}, onMoveGroup: () => {}, onMoveGroupTo: () => {}, onNew: () => {}, onAction: () => {}, onRenamed: () => {} };
+  const cleanup = (count: number) => ({ cleanupMenu: vi.fn((scope?: string[]) => ({ items: [{ rule: "idle" as const, label: "Close idle tabs", count: scope ? count : 99 }], kept: { count: 0, text: "" } })), onCleanup: vi.fn() });
+
+  let root: ReturnType<typeof createRoot> | undefined;
+  const realMatchMedia = window.matchMedia;
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    window.matchMedia = realMatchMedia;
+  });
+
+  const mount = async (extra: Partial<React.ComponentProps<typeof TabsBar>> = {}) => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    await act(async () => root!.render(<TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO[id]!} onCloseOtherGroups={() => {}} {...cleanup(2)} {...extra} />));
+    return el;
+  };
+  const chip = (el: HTMLElement) => el.querySelector<HTMLElement>(`[data-group-chip="${A}"]`)!;
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  const labels = () => [...document.querySelectorAll('[role="menuitem"]:not([data-menu-close]):not([data-menu-tab])')].map((i) => i.textContent);
+  const rows = () => [...document.querySelectorAll<HTMLElement>("[data-menu-tab]")].map((n) => n.dataset.menuTab);
+  const byId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+  const rightClick = (c: Element) => act(async () => void c.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+  const hover = async (c: Element) => {
+    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
+      await act(async () => void c.dispatchEvent(new (type.startsWith("pointer") ? PointerEvent : MouseEvent)(type, { bubbles: true, pointerType: "mouse" } as PointerEventInit)));
+    }
+  };
+
+  it("AC1 md and up: the compact chip's hover menu shows the header and the tab rows only", async () => {
+    const el = await mount();
+    await hover(chip(el));
+    expect(rows()).toEqual(["a1", "a2"]);
+    expect(labels()).toEqual([]);
+    for (const id of ["tab-group-cleanup", "tab-group-close-others", "tab-group-close"]) expect(byId(id)).toBeNull();
+    expect(byId("tab-group-menu")!.textContent).toContain("/p/alpha");
+    expect(byId("tab-group-menu")!.querySelector('[role="separator"]')).toBeNull();
+  });
+
+  it("AC1 md and up: the click menu has no group actions either", async () => {
+    const el = await mount();
+    await act(async () => chip(el).click());
+    await settle();
+    expect(rows()).toEqual(["a1", "a2"]);
+    expect(byId("tab-group-close")).toBeNull();
+  });
+
+  it("AC2 a right click on a compact chip opens a context menu: Move left/right, separator, Clean up, Close other groups, Close group; no Collapse/Expand", async () => {
+    const el = await mount();
+    await rightClick(chip(el));
+    await settle();
+    expect(byId("tab-group-menu")).toBeNull();
+    const menu = byId("tab-group-context-menu")!;
+    expect(menu).not.toBeNull();
+    expect(labels()).toEqual(["Move group left", "Move group right", "Clean up group2", "Close other groups", "Close group"]);
+    expect(rows()).toEqual([]);
+    const sep = menu.querySelector('[role="separator"]')!;
+    expect(sep.previousElementSibling?.textContent).toBe("Move group right");
+    expect(sep.nextElementSibling?.getAttribute("data-testid")).toBe("tab-group-cleanup");
+  });
+
+  it("AC2 the context menu items keep their behaviour: move (first group: left disabled), clean up, close others, close group", async () => {
+    const onMoveGroup = vi.fn();
+    const onClose = vi.fn();
+    const onCloseGroup = vi.fn();
+    const onCloseOtherGroups = vi.fn();
+    const c = cleanup(2);
+    const el = await mount({ onClose, onMoveGroup, onCloseGroup, onCloseOtherGroups, ...c });
+    const open = async () => { await rightClick(chip(el)); await settle(); };
+    await open();
+    const items = () => [...document.querySelectorAll<HTMLElement>('[data-testid="tab-group-context-menu"] [role="menuitem"]')];
+    expect(items()[0]!.hasAttribute("data-disabled")).toBe(true);
+    await act(async () => items()[1]!.click());
+    expect(onMoveGroup).toHaveBeenCalledWith(A, 1);
+    await open();
+    await act(async () => byId("tab-group-cleanup")!.click());
+    expect(c.onCleanup).toHaveBeenCalledWith("idle", ["a1", "a2"]);
+    await open();
+    await act(async () => byId("tab-group-close-others")!.click());
+    expect(onCloseOtherGroups).toHaveBeenCalledWith(A);
+    await open();
+    await act(async () => byId("tab-group-close")!.click());
+    expect(onCloseGroup).toHaveBeenCalledWith(A, ["a1", "a2"]);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("AC2 Clean up group is disabled with nothing to clean, Close other groups with no other group", async () => {
+    const c = cleanup(0);
+    const el = await mount({ tabs: ["a1", "a2"], ...c });
+    await rightClick(chip(el));
+    await settle();
+    expect(byId("tab-group-cleanup")!.getAttribute("aria-disabled")).toBe("true");
+    expect(byId("tab-group-close-others")!.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => byId("tab-group-cleanup")!.click());
+    expect(c.onCleanup).not.toHaveBeenCalled();
+  });
+
+  it("AC2 Shift+F10 and the ContextMenu key on a focused compact chip open the context menu", async () => {
+    for (const init of [{ key: "F10", shiftKey: true }, { key: "ContextMenu" }]) {
+      const el = await mount();
+      await act(async () => chip(el).focus());
+      await act(async () => void chip(el).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init })));
+      await settle();
+      expect(byId("tab-group-context-menu")).not.toBeNull();
+      expect(byId("tab-group-menu")).toBeNull();
+      expect(byId("tab-group-context-menu")!.contains(document.activeElement)).toBe(true);
+      await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" })));
+      await settle();
+      expect(byId("tab-group-context-menu")).toBeNull();
+      expect(document.activeElement).toBe(chip(el));
+      act(() => root!.unmount());
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("AC3 opening the context menu closes the hover menu, and hovering does not open it again while the context menu is open", async () => {
+    const el = await mount();
+    await hover(chip(el));
+    expect(byId("tab-group-menu")).not.toBeNull();
+    await rightClick(chip(el));
+    await settle();
+    expect(byId("tab-group-context-menu")).not.toBeNull();
+    expect(byId("tab-group-menu")).toBeNull();
+    await hover(chip(el));
+    await settle();
+    expect(byId("tab-group-menu")).toBeNull();
+    expect(byId("tab-group-context-menu")).not.toBeNull();
+  });
+
+  it("AC4 below md there are no chips: the strip holding them is hidden below md (the switcher shows instead), so the chip menus have no phone variant", async () => {
+    const el = await mount();
+    const strip = chip(el).closest<HTMLElement>(".hidden")!;
+    expect(strip.className).toContain("md:flex");
+    expect(el.querySelector(".md\\:hidden")).not.toBeNull(); // the "Switch tab" switcher, shown below md only
+  });
+
+  it("AC3 a click-opened menu closes when the context menu opens (focus goes into it), and the click menu opens again once the context menu is closed", async () => {
+    const el = await mount();
+    await act(async () => chip(el).click());
+    await settle();
+    expect(byId("tab-group-menu")).not.toBeNull();
+    await rightClick(chip(el));
+    await settle();
+    expect(byId("tab-group-menu")).toBeNull();
+    expect(byId("tab-group-context-menu")!.contains(document.activeElement)).toBe(true);
+    await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" })));
+    await settle();
+    expect(byId("tab-group-context-menu")).toBeNull();
+    await act(async () => chip(el).click());
+    await settle();
+    expect(byId("tab-group-menu")).not.toBeNull();
+    expect(rows()).toEqual(["a1", "a2"]);
+  });
+
+  /** A matchMedia whose md query can flip while mounted (use-narrow caches one list per query). */
+  const flippable = (narrow: boolean) => {
+    const lists = new Map<string, object>();
+    const listeners = new Set<() => void>();
+    window.matchMedia = ((q: string) => {
+      if (!lists.has(q)) lists.set(q, { get matches() { return narrow && q.includes("width <"); }, media: q, addEventListener: (_: string, f: () => void) => listeners.add(f), removeEventListener: (_: string, f: () => void) => listeners.delete(f) });
+      return lists.get(q);
+    }) as unknown as typeof window.matchMedia;
+    return async (n: boolean) => { narrow = n; await act(async () => listeners.forEach((f) => f())); };
+  };
+
+  it("crossing md with the context menu open leaves the chip working: no remount, focus kept, the menus keep opening", async () => {
+    const flip = flippable(false);
+    const el = await mount();
+    await act(async () => chip(el).focus());
+    await rightClick(chip(el));
+    await settle();
+    expect(byId("tab-group-context-menu")).not.toBeNull();
+    await flip(true);
+    await settle();
+    await flip(false);
+    await settle();
+    // The chip was neither remounted nor stranded: the open context menu still works and closes, then the click menu opens.
+    expect(byId("tab-group-context-menu")).not.toBeNull();
+    await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" })));
+    await settle();
+    expect(byId("tab-group-context-menu")).toBeNull();
+    expect(document.activeElement).toBe(chip(el));
+    await act(async () => chip(el).click());
+    await settle();
+    expect(byId("tab-group-menu")).not.toBeNull();
+    expect(labels()).toEqual([]);
+    expect(rows()).toEqual(["a1", "a2"]);
+  });
+});
+
+describe("tabs-bar-grouping", () => {
+  const INFO: Record<string, TabInfo> = {
+    a: { title: "Fix login", cwd: "/home/u/web", state: "running", unread: false },
+    b: { title: "Docs", cwd: "/home/u/docs", state: "needs_input", unread: true },
+    c: { title: "Refactor", cwd: "/home/u/api", state: "idle", unread: true },
+    d: { title: "Old", cwd: "/home/u/api", state: "closed", unread: false },
+    [NEW_TAB]: { title: "New session", unread: false },
+  };
+  const W1: TabInfo = { title: "Registry", cwd: "/r/acme/.claude/worktrees/a", group: "/r/acme/.claude/worktrees/a", groupLabel: "a", groupSub: "acme · ACME-397-registry-adapt", groupColor: "/r/acme", state: "idle", unread: false };
+  const W2: TabInfo = { ...W1, title: "Adapter", cwd: "/r/acme/.claude/worktrees/b", group: "/r/acme/.claude/worktrees/b", groupLabel: "b", groupSub: "acme · ACME-400" };
+  const WINFO: Record<string, TabInfo> = { w1: W1, w2: W2, a: { ...INFO.a!, group: "/home/u/web" }, [NEW_TAB]: { title: "New session", unread: false } };
+
+  let root: ReturnType<typeof createRoot> | undefined;
+  beforeEach(() => localStorage.clear());
+  afterEach(() => setLabels(undefined));
+  afterEach(() => {
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+  });
+
+  const noop = { onSelect: () => {}, onClose: () => {}, onMove: () => {}, onMoveGroup: () => {}, onMoveGroupTo: () => {}, onNew: () => {}, onAction: () => {}, onRenamed: () => {} };
+  const mount = async (ui: React.ReactElement) => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    await act(async () => root!.render(ui));
+    return el;
+  };
+  const chips = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>('[data-testid="tab-group-chip"]')];
+  const chip = (el: HTMLElement, key: string) => el.querySelector<HTMLElement>(`[data-group-chip="${key}"]`)!;
+
+  it("by worktree: chips show the worktree name in the project color; details are in a tooltip, not a title", async () => {
+    const el = await mount(<TabsBar {...noop} tabs={["w1", "w2", "a"]} activeId="a" info={(id) => WINFO[id]!} grouping="worktree" />);
+    const c = chips(el);
+    expect(c.length).toBe(3);
+    expect(c.map((x) => x.textContent)).toEqual(["a1", "b1", "web1"]);
+    expect(c[0]!.style.getPropertyValue("--av")).toBe(c[1]!.style.getPropertyValue("--av"));
+    expect(c[0]!.getAttribute("aria-label")).toMatch(/^a \(acme · ACME-397-registry-adapt\), 1 tab/);
+    expect(document.getElementById(c[0]!.getAttribute("aria-describedby")!)?.textContent).toBe("/r/acme/.claude/worktrees/a");
+    for (const x of c) expect(x.hasAttribute("title")).toBe(false);
+    // Keyboard focus opens the tooltip with "project · branch" and the path.
+    await act(async () => c[0]!.focus());
+    await act(async () => void new Promise((r) => setTimeout(r, 50)));
+    const tip = document.querySelector('[data-slot="tooltip-content"]');
+    expect(tip?.textContent).toContain("acme · ACME-397-registry-adapt");
+    expect(tip?.textContent).toContain("/r/acme/.claude/worktrees/a");
+  });
+
+  it("by project: the chip tooltip shows the project name and path", async () => {
+    const el = await mount(<TabsBar {...noop} tabs={["a", "b"]} activeId="a" info={(id) => ({ ...INFO[id]!, group: INFO[id]!.cwd })} />);
+    const c = chip(el, "/home/u/docs");
+    expect(c.hasAttribute("title")).toBe(false);
+    expect(c.getAttribute("aria-label")).toMatch(/^docs, 1 tab/);
+    expect(document.getElementById(c.getAttribute("aria-describedby")!)?.textContent).toBe("/home/u/docs");
+    await act(async () => c.focus());
+    await act(async () => void new Promise((r) => setTimeout(r, 50)));
+    const tip = document.querySelector('[data-slot="tooltip-content"]');
+    expect(tip?.textContent).toContain("docs");
+    expect(tip?.textContent).toContain("/home/u/docs");
+  });
+
+  it("no grouping: no chips, every tab shows its avatar, and tabs move across projects", async () => {
+    localStorage.setItem("claude-ui.tab-groups-collapsed", '["/home/u/api"]');
+    const onMove = vi.fn();
+    const el = await mount(<TabsBar {...noop} onMove={onMove} tabs={["a", "b", "c", "d"]} activeId="c" info={(id) => ({ ...INFO[id]!, group: "" })} grouping="none" />);
+    const tab = (id: string) => el.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)!;
+    expect(chips(el).length).toBe(0);
+    expect(tab("c")).not.toBeNull();
+    expect(tab("d")).not.toBeNull();
+    expect(tab("d").textContent).toMatch(/^AOld/);
+    await act(async () => void tab("a").querySelector('[role="tab"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", altKey: true, shiftKey: true, bubbles: true })));
+    expect(onMove).toHaveBeenCalledWith("a", "b");
+    expect(tab("b").hasAttribute("data-first")).toBe(false);
+  });
+
+  it("switching the grouping regroups the open tabs at once and keeps every tab and the active one", async () => {
+    type Mode = "project" | "worktree" | "none";
+    const keyFn = (mode: Mode) => (id: string) => (mode === "none" ? "" : mode === "project" ? (id === "a" ? "/home/u/web" : "/r/acme") : WINFO[id]!.group);
+    function Host() {
+      const [mode, setMode] = useState<Mode>("project");
+      const [tabs, setTabs] = useState(["w1", "a", "w2"]);
+      useGroupedTabs(tabs, setTabs, keyFn(mode));
+      return (
+        <>
+          <button data-testid="flip" onClick={() => setMode((m) => (m === "project" ? "worktree" : m === "worktree" ? "none" : "project"))} />
+          <TabsBar {...noop} tabs={tabs} activeId="w2" grouping={mode} info={(id) => ({ ...WINFO[id]!, group: keyFn(mode)(id), groupSub: undefined, groupLabel: id === "a" ? "web" : "acme" })} />
+        </>
+      );
+    }
+    const el = await mount(<Host />);
+    const ids = () => [...el.querySelectorAll<HTMLElement>("[data-tab-id]")].map((t) => t.dataset.tabId);
+    const check = () => {
+      expect([...ids()].sort()).toEqual(["a", "w1", "w2"]);
+      expect(el.querySelector('[data-tab-id="w2"] [role="tab"]')!.getAttribute("aria-selected")).toBe("true");
+    };
+    expect(ids()).toEqual(["w1", "w2", "a"]);
+    expect(chips(el).map((c) => c.textContent)).toEqual(["acme2", "web1"]);
+    check();
+    await act(async () => el.querySelector<HTMLElement>('[data-testid="flip"]')!.click());
+    expect(chips(el).length).toBe(3);
+    check();
+    await act(async () => el.querySelector<HTMLElement>('[data-testid="flip"]')!.click());
+    expect(chips(el).length).toBe(0);
+    check();
+  });
+
+  it("collapsed state follows the grouping mode", async () => {
+    const Host = ({ grouping }: { grouping: "project" | "worktree" }) => (
+      <TabsBar {...noop} tabs={["w1", "w2", "a"]} activeId="a" grouping={grouping} info={(id) => (grouping === "project" && id !== "a" ? { ...WINFO[id]!, group: "/r/acme", groupSub: undefined } : WINFO[id]!)} />
+    );
+    const el = await mount(<Host grouping="project" />);
+    const show = (g: "project" | "worktree") => act(async () => root!.render(<Host grouping={g} />));
+    const expanded = () => chips(el).map((c) => c.getAttribute("aria-expanded"));
+    await act(async () => chip(el, "/r/acme").click());
+    expect(expanded()).toEqual(["false", "true"]);
+    await show("worktree");
+    expect(expanded()).toEqual(["true", "true", "true"]);
+    await show("project");
+    expect(expanded()).toEqual(["false", "true"]);
+    expect(localStorage.getItem("claude-ui.tab-groups-collapsed.worktree")).toBeNull();
+  });
+
+  // GH-277: close one session from the group chip menu (compact dropdown and chip context menu).
+  const TI = (title: string, cwd: string): TabInfo => ({ title, cwd, group: cwd, state: "idle", unread: false });
+  const INFO2: Record<string, TabInfo> = { [NEW_TAB]: { title: "New session", unread: false }, a1: TI("First", "/p/alpha"), a2: TI("Second", "/p/alpha"), a3: TI("Third", "/p/alpha"), b1: TI("Other", "/p/beta") };
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  const closers = () => [...document.querySelectorAll<HTMLElement>("[data-menu-close]")];
+  const menu = () => document.querySelector('[data-testid="tab-group-menu"]');
+  const keydown = (el: Element, k: string) => act(async () => void el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true })));
+  const A = "/p/alpha";
+  function CloseHost({ onClose = () => {}, onSelect = () => {}, onCloseGroup = () => {} }: { onClose?: (id: string) => void; onSelect?: (id: string) => void; onCloseGroup?: (k: string, ids: string[]) => void }) {
+    const [tabs, setTabs] = useState(["a1", "a2", "a3", "b1"]);
+    return <TabsBar {...noop} compact tabs={tabs} activeId="b1" info={(id) => INFO2[id]!} onSelect={onSelect} onCloseGroup={onCloseGroup} onClose={(id) => { onClose(id); setTabs((t) => t.filter((x) => x !== id)); }} />;
+  }
+
+  it("GH-277 compact: each group menu row has a visible close item labelled Close <title>", async () => {
+    const el = await mount(<TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} />);
+    await act(async () => chip(el, A).click());
+    await settle();
+    expect(closers().map((c) => c.getAttribute("aria-label"))).toEqual(["Close First", "Close Second"]);
+    for (const c of closers()) {
+      expect(c.getAttribute("role")).toBe("menuitem");
+      expect(c.querySelector("svg")).not.toBeNull();
+      expect(c.hasAttribute("hidden")).toBe(false);
+      expect(c.getAttribute("aria-hidden")).toBeNull();
+      expect(c.className).toContain("pointer-coarse:w-11");
+      expect(c.className).toContain("pointer-coarse:h-11");
+    }
+  });
+
+  it("GH-277 compact: clicking a row's close item calls onClose with that id only, not Close group, and keeps the menu open", async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const onCloseGroup = vi.fn();
+    const el = await mount(<TabsBar {...noop} compact tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} onClose={onClose} onSelect={onSelect} onCloseGroup={onCloseGroup} />);
+    await act(async () => chip(el, A).click());
+    await settle();
+    await act(async () => closers()[1]!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledWith("a2");
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onCloseGroup).not.toHaveBeenCalled();
+    expect(menu()).not.toBeNull();
+  });
+
+  it("GH-277 compact: closing one row updates the menu and the chip count drops by one", async () => {
+    const el = await mount(<CloseHost />);
+    expect(chip(el, A).textContent).toMatch(/3$/);
+    await act(async () => chip(el, A).click());
+    await settle();
+    await act(async () => closers()[0]!.click());
+    await settle();
+    expect(menu()).not.toBeNull();
+    expect([...document.querySelectorAll<HTMLElement>("[data-menu-tab]")].map((n) => n.dataset.menuTab)).toEqual(["a2", "a3"]);
+    expect(chip(el, A).textContent).toMatch(/2$/);
+    expect(chip(el, A).getAttribute("aria-label")).toMatch(/, 2 tabs/);
+  });
+
+  it("GH-277 compact, keyboard: ArrowDown reaches the close item, Enter closes that tab, focus moves to the next row's close item", async () => {
+    const el = await mount(<CloseHost />);
+    await act(async () => chip(el, A).focus());
+    await keydown(chip(el, A), "ArrowDown");
+    await settle();
+    expect((document.activeElement as HTMLElement).dataset.menuTab).toBe("a1");
+    await keydown(document.activeElement!, "ArrowDown");
+    expect(document.activeElement).toBe(closers()[0]);
+    await keydown(document.activeElement!, "Enter");
+    await settle();
+    expect([...document.querySelectorAll<HTMLElement>("[data-menu-tab]")].map((n) => n.dataset.menuTab)).toEqual(["a2", "a3"]);
+    expect((document.activeElement as HTMLElement).dataset.menuClose).toBe("a2");
+    // Navigation continues from the refocused item.
+    await keydown(document.activeElement!, "ArrowDown");
+    expect((document.activeElement as HTMLElement).dataset.menuTab).toBe("a3");
+    await keydown(document.activeElement!, "ArrowUp");
+    expect((document.activeElement as HTMLElement).dataset.menuClose).toBe("a2");
+    // Space closes too.
+    await keydown(document.activeElement!, " ");
+    await settle();
+    expect([...document.querySelectorAll<HTMLElement>("[data-menu-tab]")].map((n) => n.dataset.menuTab)).toEqual(["a3"]);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("GH-277 compact: closing the last tab of a group with its close item leaves focus on a control", async () => {
+    function Host() {
+      const [tabs, setTabs] = useState(["a1", "b1"]);
+      return <TabsBar {...noop} compact tabs={tabs} activeId={tabs[tabs.length - 1]} onClose={(id) => setTabs((t) => t.filter((x) => x !== id))} info={(id) => INFO2[id]!} />;
+    }
+    const el = await mount(<Host />);
+    await act(async () => chip(el, A).click());
+    await settle();
+    await act(async () => closers()[0]!.click());
+    await settle();
+    expect(chip(el, A)).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("GH-277 not compact: the chip context menu lists the group's tabs with close items; closing one keeps the menu open", async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const el = await mount(<TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} onClose={onClose} onSelect={onSelect} />);
+    const ctx = () => act(async () => void chip(el, A).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+    await ctx();
+    await settle();
+    expect(closers().map((c) => c.getAttribute("aria-label"))).toEqual(["Close First", "Close Second"]);
+    await act(async () => document.querySelector<HTMLElement>('[data-menu-tab="a1"]')!.click());
+    expect(onSelect).toHaveBeenCalledWith("a1");
+    await ctx();
+    await settle();
+    await act(async () => closers()[0]!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledWith("a1");
+    expect(menu()).not.toBeNull();
+  });
+
+  it("GH-277 not compact: a collapsed group's context menu still lists its tabs", async () => {
+    const el = await mount(<TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} />);
+    await act(async () => chip(el, A).click());
+    await act(async () => void chip(el, A).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+    await settle();
+    expect(closers().length).toBe(2);
+  });
+
+  // GH-359: Close other groups in the chip menus.
+  it("GH-359 not compact: the chip context menu has Close other groups before Close group and calls onCloseOtherGroups(key)", async () => {
+    const onCloseOtherGroups = vi.fn();
+    const el = await mount(<TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} onCloseOtherGroups={onCloseOtherGroups} />);
+    await act(async () => void chip(el, A).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+    await settle();
+    const labels = [...document.querySelectorAll('[data-testid="tab-group-menu"] [role="menuitem"]')].map((i) => i.textContent);
+    expect(labels.slice(-2)).toEqual(["Close other groups", "Close group"]);
+    await act(async () => document.querySelector<HTMLElement>('[data-testid="tab-group-close-others"]')!.click());
+    expect(onCloseOtherGroups).toHaveBeenCalledWith(A);
+  });
+
+  it("GH-359 Shift+F10 on a focused chip opens its context menu", async () => {
+    const el = await mount(<TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} />);
+    chip(el, A).focus();
+    await act(async () => void chip(el, A).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "F10", shiftKey: true })));
+    await settle();
+    expect(menu()).not.toBeNull();
+  });
+
+  // GH-378: Clean up group in the chip menus.
+  const cleanupFor = (count: number) => ({ cleanupMenu: vi.fn((scope?: string[]) => ({ items: [{ rule: "idle" as const, label: "Close idle tabs", count: scope ? count : 99 }], kept: { count: 0, text: "" } })), onCleanup: vi.fn() });
+
+  it("GH-378 not compact: the chip context menu has Clean up group before Close other groups and calls onCleanup('idle', group ids)", async () => {
+    const c = cleanupFor(2);
+    const el = await mount(<TabsBar {...noop} tabs={["a1", "a2", "b1"]} activeId="b1" info={(id) => INFO2[id]!} onCloseOtherGroups={() => {}} {...c} />);
+    await act(async () => void chip(el, A).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 5, clientY: 5 })));
+    await settle();
+    const labels = [...document.querySelectorAll('[data-testid="tab-group-menu"] [role="menuitem"]')].map((i) => i.textContent);
+    expect(labels.slice(-3)).toEqual(["Clean up group2", "Close other groups", "Close group"]);
+    await act(async () => document.querySelector<HTMLElement>('[data-testid="tab-group-cleanup"]')!.click());
+    expect(c.onCleanup).toHaveBeenCalledWith("idle", ["a1", "a2"]);
+  });
+
+  const chevron = (c: HTMLElement) => c.querySelector("svg.lucide-chevron-down");
+
+  it("a chip shows the project icon instead of the chevron when the project has one; without one it keeps the chevron", async () => {
+    setLabels({ projects: { "/home/u/docs": { icon: "📚" } }, sides: {} });
+    const el = await mount(<TabsBar {...noop} tabs={["a", "b"]} activeId="a" info={(id) => ({ ...INFO[id]!, group: INFO[id]!.cwd })} />);
+    const withIcon = chip(el, "/home/u/docs");
+    expect(withIcon.querySelector('[data-icon="project"]')?.textContent).toBe("📚");
+    expect(chevron(withIcon)).toBeNull();
+    const plain = chip(el, "/home/u/web");
+    expect(plain.querySelector('[data-icon="project"]')).toBeNull();
+    expect(chevron(plain)).not.toBeNull();
+  });
+
+  it("by worktree: the chip shows the icon of the project in groupColor", async () => {
+    setLabels({ projects: { "/r/acme": { icon: "🚀" } }, sides: {} });
+    const el = await mount(<TabsBar {...noop} tabs={["w1", "w2", "a"]} activeId="a" info={(id) => WINFO[id]!} grouping="worktree" />);
+    for (const c of chips(el).slice(0, 2)) {
+      expect(c.querySelector('[data-icon="project"]')?.textContent).toBe("🚀");
+      expect(chevron(c)).toBeNull();
+    }
+    expect(chevron(chips(el)[2]!)).not.toBeNull();
+  });
+});
+
+describe("tabs-bar-phone-switcher", () => {
+  const INFO: Record<string, TabInfo> = {
+    a: { title: "Alpha", cwd: "/p/a", state: "idle", unread: false },
+    b: { title: "Beta", cwd: "/p/a", state: "idle", unread: false },
+    c: { title: "Gamma", cwd: "/p/b", state: "idle", unread: false },
+    x: { title: "Untitled", cwd: "/p/a", state: "running", unread: false },
+    [NEW_TAB]: { title: "New session", unread: false },
+  };
+
+  let root: ReturnType<typeof createRoot> | undefined;
+  afterEach(() => (root?.unmount(), (root = undefined), document.body.replaceChildren(), localStorage.clear(), resetPageForTests(), setRecommendationHost(undefined), vi.unstubAllGlobals()));
+  const wait = (ms: number) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+  const rows = () => [...document.querySelectorAll<HTMLElement>("[role=option]")];
+
+  /** TabsBar on the phone; `bar(tabs, activeId)` re-renders it as App would. */
+  function mount() {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    const onSelect = vi.fn();
+    const bar = (tabs: string[], activeId: string) =>
+      act(async () => root!.render(<TabsBar tabs={tabs} activeId={activeId} info={(id) => INFO[id]!} onSelect={onSelect} onClose={() => {}} onMove={() => {}} onMoveGroup={() => {}} onMoveGroupTo={() => {}} onNew={() => {}} onAction={() => {}} onRenamed={() => {}} />));
+    const trigger = () => el.querySelector<HTMLElement>('[data-testid="tab-switcher"]')!;
+    // A tap ends with the compatibility mousedown, which is what opens base-ui's Select.
+    const openList = async () => {
+      await act(async () => void trigger().dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 })));
+      await wait(60);
+    };
+    const closeList = async () => {
+      await act(async () => void document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+      await wait(60);
+    };
+    return { onSelect, bar, openList, closeList };
+  }
+
+  it("phone: the New session tab turning into the session its first prompt created keeps that session shown", async () => {
+    const { onSelect, bar, openList, closeList } = mount();
+    await bar(["a", "b"], "a");
+    let tabs = ["a", "b", NEW_TAB];
+    await bar(tabs, NEW_TAB);
+    // The list was opened once on this page: base-ui keeps it mounted from then on.
+    await openList();
+    expect(rows().length).toBe(3);
+    await closeList();
+    onSelect.mockClear();
+    tabs = replaceTab(tabs, NEW_TAB, "x");
+    await bar(tabs, "x");
+    await wait(60);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("phone: a /clear that puts the active tab on a new session keeps that session shown", async () => {
+    const { onSelect, bar, openList, closeList } = mount();
+    // The switcher mounts on Beta, then the user goes to Alpha.
+    await bar(["a", "b", "c"], "b");
+    await bar(["a", "b", "c"], "a");
+    await openList();
+    await closeList();
+    onSelect.mockClear();
+    // App's follow(): the tab of `a` now shows its heir `x`, and `x` is opened.
+    const tabs = replaceTab(["a", "b", "c"], "a", "x");
+    await bar(tabs, "x");
+    await wait(60);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("phone: a tap on a row of the switcher still switches to its tab", async () => {
+    const { onSelect, bar, openList } = mount();
+    await bar(["a", "b", "c"], "a");
+    await openList();
+    const row = rows().find((r) => r.textContent?.includes("Gamma"))!;
+    await act(async () => {
+      row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+      row.click();
+    });
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith("c");
+  });
+
+  it("phone: Enter on a highlighted row of the switcher switches to its tab", async () => {
+    const { onSelect, bar, openList } = mount();
+    await bar(["a", "b", "c"], "a");
+    await openList();
+    const row = rows().find((r) => r.textContent?.includes("Beta"))!;
+    await act(async () => void row.focus());
+    await act(async () => void row.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    await wait(20);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith("b");
+  });
+
+  it("phone: the third pick of a neighbour tab shows the swipe tip", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("40rem"), addEventListener() {}, removeEventListener() {} }));
+    const show = vi.fn();
+    setRecommendationHost({ blocked: () => false, show });
+    const { onSelect, bar, openList } = mount();
+    await bar(["a", "b", "c"], "a");
+    const pick = async (title: string) => {
+      await openList();
+      const row = rows().find((r) => r.textContent?.includes(title))!;
+      await act(async () => {
+        row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+        row.click();
+      });
+      await wait(60);
+    };
+    await pick("Gamma"); // not a neighbour: not counted
+    await pick("Beta");
+    await pick("Beta");
+    expect(show).not.toHaveBeenCalled();
+    await pick("Beta");
+    expect(onSelect).toHaveBeenCalledTimes(4);
+    expect(seen("adjacentPick")).toBe(3);
+    expect(show).toHaveBeenCalledExactlyOnceWith("Tip: swipe up or down on the tab name to switch tabs.", undefined);
+  });
+
+  it.each([
+    ["terminal", "Terminal"],
+    ["artifact", "Sales dashboard"],
+    ["artifacts", "Artifacts"],
+  ] as const)("phone: the switcher lists a %s pane tab as a row with its title", async (kind, title) => {
+    const info = (id: string): TabInfo => (id === "pane" ? { title, kind, cwd: "/p/a", unread: false, transcript: false } : INFO[id]!);
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    await act(async () => root!.render(<TabsBar tabs={["a", "pane"]} activeId="a" info={info} onSelect={() => {}} onClose={() => {}} onMove={() => {}} onMoveGroup={() => {}} onMoveGroupTo={() => {}} onNew={() => {}} onAction={() => {}} onRenamed={() => {}} />));
+    await act(async () => void el.querySelector<HTMLElement>('[data-testid="tab-switcher"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 })));
+    await wait(60);
+    const row = rows().find((r) => r.textContent?.includes(title))!;
+    expect(row).toBeTruthy();
+  });
 });

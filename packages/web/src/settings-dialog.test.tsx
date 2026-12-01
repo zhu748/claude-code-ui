@@ -1356,7 +1356,7 @@ it("Appearance: Language offers System and the shipped languages; a pick applies
   await act(async () => q("settings-language")!.click());
   expect([...document.querySelectorAll('[data-testid^="settings-language-"][role=option]')].map((i) => i.textContent)).toEqual(["System", "简体中文", "English", "Tiếng Việt"]);
   await act(async () => q("settings-language-vi")!.click());
-  expect(document.documentElement.lang).toBe("vi");
+  await vi.waitFor(() => expect(document.documentElement.lang).toBe("vi"));
   expect(localStorage.getItem("claude-ui.locale")).toBe("vi");
   expect(q("settings-language")!.textContent).toContain("Tiếng Việt");
   expect(document.getElementById("settings-language-label")!.textContent).toBe("Ngôn ngữ");

@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
+import { ErrorBoundary } from "./error-boundary.tsx";
 import { takeFirstUseSnapshot } from "./guide.ts";
 import "./index.css";
 import { applyColorTheme, applyTheme, loadColorTheme, loadPref } from "./theme.ts";
@@ -24,7 +25,7 @@ applyColorTheme(loadColorTheme());
 applyTheme(loadPref())();
 
 // Pasting the pairing URL into an already open tab only changes the fragment; reload to reconnect with the token.
-addEventListener("hashchange", () => location.hash.includes("token=") && location.reload());
+addEventListener("hashchange", () => /(?:^|[#&])token=/.test(location.hash) && location.reload());
 
 // An installed app window that `claude-ui open` focuses gets the launch URL here (manifest launch_handler); its fragment goes through the hashchange handlers.
 consumeLaunches();
@@ -38,7 +39,9 @@ void navigator.serviceWorker?.register("/sw.js").catch((e) => console.error("ser
 void Promise.allSettled([adoptToken(), initializeLocale()]).then(() =>
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
-      <App />
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
     </StrictMode>,
   ),
 );

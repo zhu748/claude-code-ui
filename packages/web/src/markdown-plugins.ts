@@ -92,7 +92,7 @@ function inRanges(ranges: Array<[number, number]>, at: number): boolean {
  * is inline math (a block would split the row, list or quote); elsewhere in a line it becomes a `$$` block of its own. Pure, so a test can pin it.
  */
 export function backslashMathToDollars(text: string): string {
-  if (!text.includes("\\")) return text;
+  if (!((text.includes("\\(") && text.includes("\\)")) || (text.includes("\\[") && text.includes("\\]")))) return text;
   const code = indentedCodeRanges(text);
   return text.replace(BACKSLASH_MATH, (m, fence, _f, _t, inline, block, offset: number) => {
     if (fence !== undefined || inRanges(code, offset)) return m;
